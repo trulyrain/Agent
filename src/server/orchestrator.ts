@@ -939,6 +939,7 @@ export class AriOrchestrator {
         });
         await this.persistUsage(response, {
           ...options.context,
+          agentRole: options.request.role,
           latencyMs: Date.now() - startedAt,
         });
         if (options.context.runId) {
@@ -1058,6 +1059,7 @@ export class AriOrchestrator {
       threadId: string;
       runId?: string;
       taskId?: string;
+      agentRole: Role;
       latencyMs: number;
     },
   ): Promise<void> {

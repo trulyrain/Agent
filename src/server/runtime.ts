@@ -29,6 +29,21 @@ export interface ProviderUsageSummary {
   estimatedCostUsd: number;
 }
 
+export interface ModelUsageSummary {
+  provider: string;
+  model: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface AgentUsageSummary {
+  agentRole: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
 export interface UsageSummary {
   requests: number;
   inputTokens: number;
@@ -36,6 +51,8 @@ export interface UsageSummary {
   totalTokens: number;
   estimatedCostUsd: number;
   byProvider: ProviderUsageSummary[];
+  byModel: ModelUsageSummary[];
+  byAgent: AgentUsageSummary[];
 }
 
 export class AriRuntime {
@@ -353,6 +370,8 @@ export function resolveSensitivity(
 
 export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
   const byProvider = new Map<string, ProviderUsageSummary>();
+  const byModel = new Map<string, ModelUsageSummary>();
+  const byAgent = new Map<string, AgentUsageSummary>();
   const summary: UsageSummary = {
     requests: 0,
     inputTokens: 0,
@@ -360,6 +379,8 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     totalTokens: 0,
     estimatedCostUsd: 0,
     byProvider: [],
+    byModel: [],
+    byAgent: [],
   };
 
   for (const entry of entries) {
@@ -378,11 +399,38 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     provider.totalTokens += entry.totalTokens;
     provider.estimatedCostUsd += entry.estimatedCostUsd;
     byProvider.set(entry.provider, provider);
+    const modelKey = `${entry.provider}\u0000${entry.model}`;
+    const model = byModel.get(modelKey) ?? {
+      provider: entry.provider,
+      model: entry.model,
+      requests: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    model.requests += 1;
+    model.totalTokens += entry.totalTokens;
+    model.estimatedCostUsd += entry.estimatedCostUsd;
+    byModel.set(modelKey, model);
+    const agentRole = entry.agentRole ?? "unknown";
+    const agent = byAgent.get(agentRole) ?? {
+      agentRole,
+      requests: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    agent.requests += 1;
+    agent.totalTokens += entry.totalTokens;
+    agent.estimatedCostUsd += entry.estimatedCostUsd;
+    byAgent.set(agentRole, agent);
   }
 
   summary.byProvider = [...byProvider.values()].sort((left, right) =>
     left.provider.localeCompare(right.provider),
   );
+  summary.byModel = [...byModel.values()].sort(
+    (left, right) => left.provider.localeCompare(right.provider) || left.model.localeCompare(right.model),
+  );
+  summary.byAgent = [...byAgent.values()].sort((left, right) => left.agentRole.localeCompare(right.agentRole));
   return summary;
 }
 

@@ -204,6 +204,8 @@ export interface UsageEntry extends ModelUsage {
   threadId?: string;
   runId?: string;
   taskId?: string;
+  /** Ari role that issued the provider call; never user content or credentials. */
+  agentRole?: Role;
   latencyMs?: number;
   createdAt: IsoDateTime;
 }
