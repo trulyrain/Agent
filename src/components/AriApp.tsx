@@ -115,6 +115,7 @@ interface ProviderView {
   ready?: boolean;
   status: ProviderHealth;
   model?: string;
+  models?: string[];
   reason?: string;
   detail?: string;
   costClass?: number | string;
@@ -131,6 +132,7 @@ interface ProviderUsageView {
 
 interface SettingsView {
   localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
+  modelSelection?: { providerId?: string; model?: string };
 }
 
 interface BootstrapState {
@@ -269,6 +271,9 @@ export function AriApp() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [diagnosingProviders, setDiagnosingProviders] = useState(false);
   const [pendingSystemApproval, setPendingSystemApproval] = useState(false);
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadState = useCallback(async (quiet = false) => {
@@ -276,7 +281,14 @@ export function AriApp() {
     try {
       const next = await requestJson<BootstrapState>("/api/bootstrap", { cache: "no-store" });
       setState({ ...emptyState, ...next });
-      setActiveProjectId((current) => current ?? next.projects[0]?.id);
+      setActiveProjectId((current) =>
+        current && next.projects.some((project) => project.id === current)
+          ? current
+          : next.projects[0]?.id,
+      );
+      setActiveThreadId((current) =>
+        current && next.threads.some((thread) => thread.id === current) ? current : undefined,
+      );
       setError(undefined);
     } catch (loadError) {
       setError(cleanError(loadError));
@@ -290,9 +302,6 @@ export function AriApp() {
   }, [loadState]);
 
   const activeProject = state.projects.find((project) => project.id === activeProjectId);
-  const projectThreads = state.threads
-    .filter((thread) => thread.projectId === activeProjectId)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const activeThread = state.threads.find((thread) => thread.id === activeThreadId);
   const messages = state.messages
     .filter((message) => message.threadId === activeThreadId)
@@ -300,6 +309,11 @@ export function AriApp() {
   const activeRun = state.runs
     .filter((run) => run.threadId === activeThreadId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const selectableProviders = state.providers.filter((provider) => providerReady(provider) && provider.model);
+  const selectedProvider = selectableProviders.find(
+    (provider) => provider.id === state.settings?.modelSelection?.providerId,
+  ) ?? selectableProviders[0];
+  const selectedModel = state.settings?.modelSelection?.model ?? selectedProvider?.model;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -382,6 +396,27 @@ export function AriApp() {
     } catch (settingsError) {
       setError(cleanError(settingsError));
     }
+  }
+
+  async function setModelSelection(providerId?: string, model?: string) {
+    try {
+      const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ modelSelection: { providerId, model } }),
+      });
+      setState((current) => ({ ...current, settings: result.settings }));
+      setModelsOpen(false);
+    } catch (settingsError) {
+      setError(cleanError(settingsError));
+    }
+  }
+
+  function selectThread(thread: ThreadView) {
+    setPermissionsOpen(false);
+    setModelsOpen(false);
+    setActiveProjectId(thread.projectId);
+    setActiveThreadId(thread.id);
+    setMode(thread.mode);
   }
 
   async function approveRun() {
@@ -484,32 +519,38 @@ export function AriApp() {
           </div>
           <div className="project-list">
             {state.projects.map((project) => (
-              <button
-                key={project.id}
-                className={`project-row ${project.id === activeProjectId ? "active" : ""}`}
-                onClick={() => { setActiveProjectId(project.id); setActiveThreadId(undefined); }}
-              >
-                <span className="folder-glyph"><Folder size={15} /></span>
-                <span>{project.name}</span>
-                {project.id === activeProjectId && <MoreHorizontal size={15} />}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="sidebar-section conversations-section">
-          <div className="section-heading"><span>최근 대화</span></div>
-          <div className="conversation-list">
-            {projectThreads.length === 0 && <p className="empty-list">아직 대화가 없습니다.</p>}
-            {projectThreads.map((thread) => (
-              <button
-                key={thread.id}
-                className={`conversation-row ${thread.id === activeThreadId ? "active" : ""}`}
-                onClick={() => { setActiveThreadId(thread.id); setMode(thread.mode); }}
-              >
-                {thread.mode === "work" ? <Waypoints size={14} /> : <MessageSquareText size={14} />}
-                <span>{thread.title}</span>
-              </button>
+              <div className="project-tree" key={project.id}>
+                <div className={`project-row ${project.id === activeProjectId ? "active" : ""}`}>
+                  <button
+                    className="project-name-button"
+                    onClick={() => { setActiveProjectId(project.id); setActiveThreadId(undefined); }}
+                  >
+                    <span className="folder-glyph"><Folder size={15} /></span>
+                    <span>{project.name}</span>
+                  </button>
+                  <button
+                    className={`project-expand ${expandedProjects[project.id] !== false ? "expanded" : ""}`}
+                    onClick={() => setExpandedProjects((current) => ({ ...current, [project.id]: current[project.id] === false }))}
+                    aria-label={`${project.name} 대화 ${expandedProjects[project.id] !== false ? "접기" : "펼치기"}`}
+                    aria-expanded={expandedProjects[project.id] !== false}
+                  ><ChevronDown size={15} /></button>
+                </div>
+                {expandedProjects[project.id] !== false && (
+                  <div className="project-conversation-list">
+                    {state.threads.filter((thread) => thread.projectId === project.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread) => (
+                      <button
+                        key={thread.id}
+                        className={`conversation-row ${thread.id === activeThreadId ? "active" : ""}`}
+                        onClick={() => selectThread(thread)}
+                      >
+                        {thread.mode === "work" ? <Waypoints size={14} /> : <MessageSquareText size={14} />}
+                        <span>{thread.title}</span>
+                      </button>
+                    ))}
+                    {state.threads.every((thread) => thread.projectId !== project.id) && <p className="empty-list">아직 대화가 없습니다.</p>}
+                  </div>
+                )}
+              </div>
             ))}
           </div>
         </div>
@@ -617,18 +658,49 @@ export function AriApp() {
               <div className="composer-tools">
                 <button type="button" className="attach-button" aria-label="첨부 옵션" disabled title="파일 첨부는 Phase 3에서 지원됩니다."><Plus size={17} /></button>
                 <button type="button" disabled title="파일 도구는 Phase 3에서 지원됩니다."><FileText size={15} /> 파일</button>
-                <label className="local-tool-setting">
-                  PC 정보
-                  <select
-                    value={state.settings?.localTools?.systemInfo ?? "ask"}
-                    onChange={(event) => void setSystemInfoPermission(event.target.value as "ask" | "auto" | "full" | "deny")}
-                    aria-label="PC 정보 조회 권한"
-                  >
-                    <option value="ask">승인 요청</option>
-                    <option value="auto">나 대신 승인</option>
-                    <option value="full">전체 권한</option>
-                  </select>
-                </label>
+                <div className="composer-popover-anchor">
+                  <button
+                    type="button"
+                    className="composer-pill"
+                    onClick={() => { setPermissionsOpen((open) => !open); setModelsOpen(false); }}
+                    aria-expanded={permissionsOpen}
+                    aria-haspopup="menu"
+                  ><ShieldCheck size={15} />{permissionLabel(state.settings?.localTools?.systemInfo ?? "ask")}<ChevronDown size={14} /></button>
+                  {permissionsOpen && (
+                    <div className="composer-popover permission-popover" role="menu" aria-label="로컬 도구 승인 방식">
+                      <div className="popover-title"><span>로컬 도구 실행은 어떻게 승인할까요?</span></div>
+                      <PermissionOption mode="ask" current={state.settings?.localTools?.systemInfo ?? "ask"} title="승인 요청" description="PC 정보 조회 전마다 확인합니다." onSelect={() => { void setSystemInfoPermission("ask"); setPermissionsOpen(false); }} />
+                      <PermissionOption mode="auto" current={state.settings?.localTools?.systemInfo ?? "ask"} title="나 대신 승인" description="읽기 전용 PC 정보 조회는 자동으로 실행합니다." onSelect={() => { void setSystemInfoPermission("auto"); setPermissionsOpen(false); }} />
+                      <PermissionOption mode="full" current={state.settings?.localTools?.systemInfo ?? "ask"} title="전체 권한" description="현재 등록된 로컬 도구를 자동으로 실행합니다." onSelect={() => { void setSystemInfoPermission("full"); setPermissionsOpen(false); }} />
+                      <p className="popover-note">임의 명령 실행이나 파일 수정은 아직 제공하지 않습니다.</p>
+                    </div>
+                  )}
+                </div>
+                <div className="composer-popover-anchor">
+                  <button
+                    type="button"
+                    className="composer-pill model-pill"
+                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); }}
+                    aria-expanded={modelsOpen}
+                    aria-haspopup="menu"
+                  ><Bot size={15} />{selectedModel ?? "자동 선택"}<ChevronDown size={14} /></button>
+                  {modelsOpen && (
+                    <div className="composer-popover model-popover" role="menu" aria-label="모델 설정">
+                      <div className="popover-title"><span>모델</span><small>{selectedModel ?? "자동 선택"}</small></div>
+                      <div className="model-options">
+                        {selectableProviders.flatMap((provider) => Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean))).map((model) => (
+                          <button key={`${provider.id}-${model}`} type="button" className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}>
+                            <span>{provider.label}</span><strong>{model}</strong>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}
+                          </button>
+                        )))}
+                        {selectableProviders.length === 0 && <p className="empty-list">연결된 모델이 없습니다. 실행 패널에서 연결 점검을 해주세요.</p>}
+                      </div>
+                      <div className="popover-static-row"><span>추론 강도</span><small>Provider 기본값 사용</small></div>
+                      <div className="popover-static-row"><span>속도</span><small>Provider 기본값 사용</small></div>
+                      {selectableProviders[0] && <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button>}
+                    </div>
+                  )}
+                </div>
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
               </div>
               <button className="send-button" type="submit" disabled={!composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
@@ -731,7 +803,7 @@ export function AriApp() {
         <div className="modal-backdrop search-backdrop" onMouseDown={() => setSearchOpen(false)}>
           <div className="search-dialog" onMouseDown={(event) => event.stopPropagation()}>
             <Search size={19} /><input autoFocus placeholder="대화와 프로젝트 검색" /><kbd>ESC</kbd>
-          <div className="search-results"><p>최근 대화</p>{projectThreads.slice(0, 5).map((thread) => <button key={thread.id} onClick={() => { setActiveThreadId(thread.id); setMode(thread.mode); setSearchOpen(false); }}><MessageSquareText size={15} />{thread.title}</button>)}</div>
+          <div className="search-results"><p>최근 대화</p>{state.threads.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5).map((thread) => <button key={thread.id} onClick={() => { selectThread(thread); setSearchOpen(false); }}><MessageSquareText size={15} />{thread.title}</button>)}</div>
           </div>
         </div>
       )}
@@ -747,6 +819,30 @@ export function AriApp() {
         </AccessibleDialog>
       )}
     </main>
+  );
+}
+
+function permissionLabel(permission: "ask" | "auto" | "full" | "deny") {
+  return ({ ask: "승인 요청", auto: "나 대신 승인", full: "전체 권한", deny: "권한 차단" })[permission];
+}
+
+function PermissionOption({
+  mode,
+  current,
+  title,
+  description,
+  onSelect,
+}: {
+  mode: "ask" | "auto" | "full";
+  current: "ask" | "auto" | "full" | "deny";
+  title: string;
+  description: string;
+  onSelect: () => void;
+}) {
+  return (
+    <button type="button" className="permission-option" role="menuitemradio" aria-checked={current === mode} onClick={onSelect}>
+      <ShieldCheck size={24} /><span><strong>{title}</strong><small>{description}</small></span>{current === mode && <Check size={20} />}
+    </button>
   );
 }
 

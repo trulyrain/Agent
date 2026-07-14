@@ -983,6 +983,14 @@ function validateSettings(value: unknown): asserts value is AriSettings {
   ) {
     throw new StoreCorruptError("Ari local tool settings are invalid.");
   }
+  if (
+    value.modelSelection !== undefined &&
+    (!isRecord(value.modelSelection) ||
+      (value.modelSelection.providerId !== undefined && !isText(value.modelSelection.providerId)) ||
+      (value.modelSelection.model !== undefined && !isText(value.modelSelection.model)))
+  ) {
+    throw new StoreCorruptError("Ari model selection settings are invalid.");
+  }
 }
 
 function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSettings {

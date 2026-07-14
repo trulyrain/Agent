@@ -196,7 +196,7 @@ export class DeterministicModelRouter {
 
     return {
       providerId: descriptor.id,
-      model: descriptor.model,
+      model: request.preferredProvider === descriptor.id && request.preferredModel ? request.preferredModel : descriptor.model,
       eligible: true,
       score: round(score, 4),
       estimatedCostUsd,
