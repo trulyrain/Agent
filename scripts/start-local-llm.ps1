@@ -27,6 +27,14 @@ function Join-ProviderUrl([string] $Base, [string] $Path) {
 $apiKey = Get-PersistedValue 'ARI_LOCAL_LLM_API_KEY'
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) { $BaseUrl = Get-PersistedValue 'ARI_LOCAL_LLM_BASE_URL' }
 if ([string]::IsNullOrWhiteSpace($Model)) { $Model = Get-PersistedValue 'ARI_LOCAL_LLM_MODEL' }
+if ($ChatPath -eq '/v1/chat/completions') {
+  $configuredChatPath = Get-PersistedValue 'ARI_LOCAL_LLM_CHAT_PATH'
+  if (-not [string]::IsNullOrWhiteSpace($configuredChatPath)) { $ChatPath = $configuredChatPath }
+}
+if ($ModelsPath -eq '/v1/models') {
+  $configuredModelsPath = Get-PersistedValue 'ARI_LOCAL_LLM_MODELS_PATH'
+  if (-not [string]::IsNullOrWhiteSpace($configuredModelsPath)) { $ModelsPath = $configuredModelsPath }
+}
 if ([string]::IsNullOrWhiteSpace($BaseUrl) -or $BaseUrl -notmatch '^https://') { throw 'Set ARI_LOCAL_LLM_BASE_URL or pass -BaseUrl with an HTTPS URL.' }
 $bstr = [IntPtr]::Zero
 try {
@@ -38,7 +46,19 @@ try {
   if ([string]::IsNullOrWhiteSpace($apiKey)) { throw 'A non-empty API key is required.' }
 
   $headers = @{ Authorization = "Bearer $apiKey" }
-  $modelsResponse = Invoke-RestMethod -Method Get -Uri (Join-ProviderUrl $BaseUrl $ModelsPath) -Headers $headers -TimeoutSec 10
+  $modelPaths = @($ModelsPath)
+  if ($ModelsPath -eq '/v1/models') { $modelPaths += '/models' }
+  $modelsResponse = $null
+  foreach ($candidatePath in $modelPaths | Select-Object -Unique) {
+    try {
+      $modelsResponse = Invoke-RestMethod -Method Get -Uri (Join-ProviderUrl $BaseUrl $candidatePath) -Headers $headers -TimeoutSec 10
+      $ModelsPath = $candidatePath
+      break
+    } catch {
+      continue
+    }
+  }
+  if ($null -eq $modelsResponse) { throw '모델 목록 endpoint를 찾지 못했습니다. ARI_LOCAL_LLM_MODELS_PATH를 서버의 실제 경로로 설정하세요.' }
   $modelIds = @($modelsResponse.data | ForEach-Object { $_.id } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
   if ($modelIds.Count -eq 0) { throw 'The provider returned no model IDs. Confirm the models endpoint path.' }
   if ([string]::IsNullOrWhiteSpace($Model)) {
