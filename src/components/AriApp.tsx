@@ -1,0 +1,774 @@
+"use client";
+
+import {
+  Activity,
+  Archive,
+  ArrowUp,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  CircleDashed,
+  Clock3,
+  FileText,
+  Folder,
+  Gauge,
+  LoaderCircle,
+  Menu,
+  MessageSquareText,
+  MoreHorizontal,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
+  Plus,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Waypoints,
+  X,
+  XCircle,
+} from "lucide-react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+type Mode = "chat" | "work";
+type RunStatus =
+  | "planning"
+  | "awaiting_approval"
+  | "queued"
+  | "running"
+  | "verifying"
+  | "synthesizing"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+interface ProjectView {
+  id: string;
+  name: string;
+  instructions?: string;
+  updatedAt: string;
+}
+
+interface ThreadView {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: Mode;
+  status?: string;
+  updatedAt: string;
+}
+
+interface MessageView {
+  id: string;
+  threadId: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  provider?: string;
+  model?: string;
+  createdAt: string;
+}
+
+interface TaskView {
+  id: string;
+  title: string;
+  description?: string;
+  agent?: string;
+  role?: string;
+  status: string;
+  result?: string;
+}
+
+interface EventView {
+  id: string;
+  type?: string;
+  label?: string;
+  message?: string;
+  createdAt: string;
+}
+
+interface RunView {
+  id: string;
+  threadId: string;
+  objective: string;
+  status: RunStatus;
+  tasks?: TaskView[];
+  plan?: { summary?: string; tasks?: TaskView[] } | TaskView[];
+  events?: EventView[];
+  result?: string;
+  provider?: string;
+  model?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+type ProviderHealth = "ready" | "degraded" | "unavailable" | "disabled";
+
+interface ProviderView {
+  id: string;
+  label: string;
+  kind?: string;
+  available?: boolean;
+  ready?: boolean;
+  status: ProviderHealth;
+  model?: string;
+  reason?: string;
+  detail?: string;
+  costClass?: number | string;
+  latencyMs?: number;
+  checkedAt?: string;
+}
+
+interface ProviderUsageView {
+  provider: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+interface BootstrapState {
+  projects: ProjectView[];
+  threads: ThreadView[];
+  messages: MessageView[];
+  runs: RunView[];
+  providers: ProviderView[];
+  usage?: {
+    requests?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    estimatedCostUsd?: number;
+    byProvider?: ProviderUsageView[];
+  };
+}
+
+const emptyState: BootstrapState = {
+  projects: [],
+  threads: [],
+  messages: [],
+  runs: [],
+  providers: [],
+};
+
+const terminalRunStatuses = new Set<RunStatus>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
+function providerReady(provider: ProviderView) {
+  return provider.available ?? provider.ready ?? provider.status === "ready";
+}
+
+function providerStatusLabel(status: ProviderHealth) {
+  const labels: Record<ProviderHealth, string> = {
+    ready: "준비",
+    degraded: "저하",
+    unavailable: "연결 실패",
+    disabled: "꺼짐",
+  };
+  return labels[status];
+}
+
+function providerDetail(provider: ProviderView) {
+  if (provider.status === "ready") {
+    return provider.model ?? provider.detail ?? provider.reason ?? "사용 가능";
+  }
+  return provider.detail ?? provider.reason ?? provider.model ?? "설정 필요";
+}
+
+function formatCheckedAt(value?: string) {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return new Intl.DateTimeFormat("ko-KR", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function runTasks(run?: RunView) {
+  if (!run) return [];
+  if (run.tasks) return run.tasks;
+  if (Array.isArray(run.plan)) return run.plan;
+  return run.plan?.tasks ?? [];
+}
+
+function formatTime(value: string) {
+  return new Intl.DateTimeFormat("ko-KR", {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+
+function cleanError(error: unknown) {
+  return error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...init?.headers,
+    },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(body.error ?? body.message ?? `HTTP ${response.status}`);
+  }
+  return body as T;
+}
+
+function AriMark() {
+  return (
+    <div className="ari-mark" aria-label="Ari">
+      <span>A</span>
+    </div>
+  );
+}
+
+function StatusIcon({ status }: { status: string }) {
+  if (status === "completed") return <CheckCircle2 size={16} />;
+  if (status === "failed" || status === "cancelled") return <XCircle size={16} />;
+  if (status === "running") return <LoaderCircle className="spin" size={16} />;
+  if (status === "awaiting_approval" || status === "interrupted") {
+    return <Pause size={15} />;
+  }
+  return <CircleDashed size={15} />;
+}
+
+export function AriApp() {
+  const [state, setState] = useState<BootstrapState>(emptyState);
+  const [loading, setLoading] = useState(true);
+  const [mode, setMode] = useState<Mode>("chat");
+  const [activeProjectId, setActiveProjectId] = useState<string>();
+  const [activeThreadId, setActiveThreadId] = useState<string>();
+  const [composer, setComposer] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string>();
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [projectDialog, setProjectDialog] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [diagnosingProviders, setDiagnosingProviders] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const loadState = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
+    try {
+      const next = await requestJson<BootstrapState>("/api/bootstrap", { cache: "no-store" });
+      setState({ ...emptyState, ...next });
+      setActiveProjectId((current) => current ?? next.projects[0]?.id);
+      setError(undefined);
+    } catch (loadError) {
+      setError(cleanError(loadError));
+    } finally {
+      if (!quiet) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    queueMicrotask(() => void loadState());
+  }, [loadState]);
+
+  const activeProject = state.projects.find((project) => project.id === activeProjectId);
+  const projectThreads = state.threads
+    .filter((thread) => thread.projectId === activeProjectId)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const activeThread = state.threads.find((thread) => thread.id === activeThreadId);
+  const messages = state.messages
+    .filter((message) => message.threadId === activeThreadId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const activeRun = state.runs
+    .filter((run) => run.threadId === activeThreadId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, activeRun?.status]);
+
+  useEffect(() => {
+    if (!activeRun || terminalRunStatuses.has(activeRun.status) || activeRun.status === "awaiting_approval") {
+      return;
+    }
+    const timer = window.setInterval(() => void loadState(true), 1400);
+    return () => window.clearInterval(timer);
+  }, [activeRun, loadState]);
+
+  const enabledProviders = useMemo(
+    () => state.providers.filter(providerReady).length,
+    [state.providers],
+  );
+
+  async function createThread(targetMode = mode) {
+    if (!activeProjectId) throw new Error("먼저 프로젝트를 만들어 주세요.");
+    const result = await requestJson<{ thread: ThreadView }>("/api/threads", {
+      method: "POST",
+      body: JSON.stringify({ projectId: activeProjectId, mode: targetMode }),
+    });
+    setMode(targetMode);
+    setActiveThreadId(result.thread.id);
+    await loadState(true);
+    return result.thread;
+  }
+
+  async function sendMessage(event?: FormEvent) {
+    event?.preventDefault();
+    const content = composer.trim();
+    if (!content || sending) return;
+    setSending(true);
+    setError(undefined);
+    setComposer("");
+
+    try {
+      const thread = activeThread && activeThread.mode === mode ? activeThread : await createThread(mode);
+      const optimistic: MessageView = {
+        id: `optimistic-${Date.now()}`,
+        threadId: thread.id,
+        role: "user",
+        content,
+        createdAt: new Date().toISOString(),
+      };
+      setState((current) => ({ ...current, messages: [...current.messages, optimistic] }));
+      await requestJson(`/api/threads/${thread.id}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ content, sensitivity: "normal" }),
+      });
+      setActiveThreadId(thread.id);
+      await loadState(true);
+    } catch (sendError) {
+      setError(cleanError(sendError));
+      await loadState(true);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function approveRun() {
+    if (!activeRun) return;
+    setSending(true);
+    try {
+      await requestJson(`/api/runs/${activeRun.id}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ approved: true }),
+      });
+      await loadState(true);
+    } catch (approveError) {
+      setError(cleanError(approveError));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function cancelRun() {
+    if (!activeRun) return;
+    try {
+      await requestJson(`/api/runs/${activeRun.id}/cancel`, { method: "POST", body: "{}" });
+      await loadState(true);
+    } catch (cancelError) {
+      setError(cleanError(cancelError));
+    }
+  }
+
+  async function diagnoseProviders() {
+    if (diagnosingProviders) return;
+    setDiagnosingProviders(true);
+    setError(undefined);
+    try {
+      const result = await requestJson<{ providers: ProviderView[] }>(
+        "/api/providers/diagnostics",
+        { method: "POST", body: "{}" },
+      );
+      setState((current) => ({ ...current, providers: result.providers }));
+    } catch (diagnosticError) {
+      setError(cleanError(diagnosticError));
+    } finally {
+      setDiagnosingProviders(false);
+    }
+  }
+
+  async function createProject(event: FormEvent) {
+    event.preventDefault();
+    if (!projectName.trim()) return;
+    try {
+      const result = await requestJson<{ project: ProjectView }>("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({ name: projectName.trim() }),
+      });
+      setActiveProjectId(result.project.id);
+      setActiveThreadId(undefined);
+      setProjectName("");
+      setProjectDialog(false);
+      await loadState(true);
+    } catch (projectError) {
+      setError(cleanError(projectError));
+    }
+  }
+
+  const starterCards = [
+    { icon: <FileText size={18} />, title: "자료를 요약해줘", copy: "첨부한 자료를 핵심 쟁점과 다음 행동 중심으로 정리해줘." },
+    { icon: <Waypoints size={18} />, title: "업무를 계획해줘", copy: "목표를 달성하기 위한 실행 계획을 만들고 필요한 하위 업무를 나눠줘." },
+    { icon: <Gauge size={18} />, title: "선택지를 비교해줘", copy: "선택지들을 비용, 효과, 위험 기준으로 비교하고 추천해줘." },
+  ];
+
+  return (
+    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"}`}>
+      <aside className="sidebar">
+        <div className="brand-row">
+          <AriMark />
+          <div className="brand-copy">
+            <strong>Ari</strong>
+            <span>Personal agent</span>
+          </div>
+          <button className="icon-button sidebar-hide" onClick={() => setSidebarOpen(false)} aria-label="사이드바 닫기">
+            <PanelRightClose size={18} />
+          </button>
+        </div>
+
+        <button className="new-task" onClick={() => void createThread(mode)}>
+          <Plus size={17} />
+          <span>새 작업</span>
+          <kbd>Ctrl N</kbd>
+        </button>
+
+        <nav className="primary-nav">
+          <button className="nav-row" onClick={() => setSearchOpen(true)}><Search size={17} /><span>검색</span></button>
+          <button className="nav-row"><Activity size={17} /><span>활동</span></button>
+          <button className="nav-row"><Archive size={17} /><span>보관함</span></button>
+        </nav>
+
+        <div className="sidebar-section projects-section">
+          <div className="section-heading">
+            <span>프로젝트</span>
+            <button className="mini-button" onClick={() => setProjectDialog(true)} aria-label="프로젝트 추가"><Plus size={15} /></button>
+          </div>
+          <div className="project-list">
+            {state.projects.map((project) => (
+              <button
+                key={project.id}
+                className={`project-row ${project.id === activeProjectId ? "active" : ""}`}
+                onClick={() => { setActiveProjectId(project.id); setActiveThreadId(undefined); }}
+              >
+                <span className="folder-glyph"><Folder size={15} /></span>
+                <span>{project.name}</span>
+                {project.id === activeProjectId && <MoreHorizontal size={15} />}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="sidebar-section conversations-section">
+          <div className="section-heading"><span>최근 대화</span></div>
+          <div className="conversation-list">
+            {projectThreads.length === 0 && <p className="empty-list">아직 대화가 없습니다.</p>}
+            {projectThreads.map((thread) => (
+              <button
+                key={thread.id}
+                className={`conversation-row ${thread.id === activeThreadId ? "active" : ""}`}
+                onClick={() => { setActiveThreadId(thread.id); setMode(thread.mode); }}
+              >
+                {thread.mode === "work" ? <Waypoints size={14} /> : <MessageSquareText size={14} />}
+                <span>{thread.title}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="account-row">
+          <div className="avatar">L</div>
+          <div><strong>Local workspace</strong><span>{enabledProviders}개 모델 경로 준비</span></div>
+          <Settings2 size={17} />
+        </div>
+      </aside>
+
+      <section className="workspace">
+        <header className="topbar">
+          {!sidebarOpen && <button className="icon-button" onClick={() => setSidebarOpen(true)} aria-label="사이드바 열기"><Menu size={19} /></button>}
+          <button className="project-picker">
+            <span>{activeProject?.name ?? "프로젝트"}</span>
+            <ChevronDown size={15} />
+          </button>
+          <div className="mode-switch" aria-label="작업 모드">
+            <button className={mode === "chat" ? "active" : ""} onClick={() => setMode("chat")}>
+              <MessageSquareText size={15} /> Chat
+            </button>
+            <button className={mode === "work" ? "active" : ""} onClick={() => setMode("work")}>
+              <Waypoints size={15} /> Work
+            </button>
+          </div>
+          <div className="topbar-actions">
+            <span className="privacy-pill"><ShieldCheck size={14} /> 로컬 우선</span>
+            <button className="icon-button" onClick={() => setInspectorOpen((open) => !open)} aria-label="실행 패널 전환">
+              {inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+            </button>
+          </div>
+        </header>
+
+        <div className="conversation-area">
+          {loading ? (
+            <div className="center-state"><LoaderCircle className="spin" size={26} /><span>Ari를 준비하고 있습니다</span></div>
+          ) : !activeThreadId || messages.length === 0 ? (
+            <div className="welcome">
+              <div className="welcome-mark"><Sparkles size={25} /></div>
+              <h1>{mode === "chat" ? "무엇을 함께 생각해볼까요?" : "어떤 일을 맡겨볼까요?"}</h1>
+              <p>
+                {mode === "chat"
+                  ? "빠른 질문, 설명, 아이디어를 대화로 풀어보세요."
+                  : "목표를 알려주면 Ari가 계획하고, 전문 Agent에게 나누고, 검토 가능한 결과로 가져옵니다."}
+              </p>
+              <div className="starter-grid">
+                {starterCards.map((card) => (
+                  <button key={card.title} onClick={() => setComposer(card.copy)}>
+                    <span>{card.icon}</span><strong>{card.title}</strong><p>{card.copy}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="message-stream">
+              <div className="thread-title-row">
+                <div>
+                  <span>{activeThread?.mode === "work" ? "WORK" : "CHAT"}</span>
+                  <h1>{activeThread?.title}</h1>
+                </div>
+                <button className="icon-button" aria-label="대화 메뉴"><MoreHorizontal size={18} /></button>
+              </div>
+              {messages.map((message) => (
+                <article key={message.id} className={`message ${message.role}`}>
+                  <div className="message-avatar">{message.role === "assistant" ? <Bot size={17} /> : "L"}</div>
+                  <div className="message-body">
+                    <div className="message-meta">
+                      <strong>{message.role === "assistant" ? "Ari" : "나"}</strong>
+                      <time>{formatTime(message.createdAt)}</time>
+                      {message.model && <span>{message.model}</span>}
+                    </div>
+                    <div className="message-content">{message.content}</div>
+                  </div>
+                </article>
+              ))}
+              {mode === "work" && activeRun && <WorkRunCard run={activeRun} onApprove={approveRun} onCancel={cancelRun} busy={sending} />}
+              {sending && mode === "chat" && (
+                <article className="message assistant pending-message">
+                  <div className="message-avatar"><Bot size={17} /></div>
+                  <div className="message-body"><div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다</div></div>
+                </article>
+              )}
+              <div ref={bottomRef} />
+            </div>
+          )}
+        </div>
+
+        <div className="composer-wrap">
+          {error && <div className="error-banner"><XCircle size={16} /><span>{error}</span><button onClick={() => setError(undefined)} aria-label="오류 닫기"><X size={15} /></button></div>}
+          <form className="composer" onSubmit={sendMessage}>
+            <textarea
+              value={composer}
+              onChange={(event) => setComposer(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void sendMessage();
+                }
+              }}
+              placeholder={mode === "chat" ? "Ari에게 메시지 보내기" : "완료할 업무와 원하는 결과를 설명하세요"}
+              rows={1}
+            />
+            <div className="composer-footer">
+              <div className="composer-tools">
+                <button type="button" className="attach-button" aria-label="첨부 옵션"><Plus size={17} /></button>
+                <button type="button"><FileText size={15} /> 파일</button>
+                {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
+              </div>
+              <button className="send-button" type="submit" disabled={!composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
+                {sending ? <Square size={14} fill="currentColor" /> : <ArrowUp size={18} />}
+              </button>
+            </div>
+          </form>
+          <p className="composer-note">Ari는 실수할 수 있습니다. 중요한 외부 작업은 승인 후 실행됩니다.</p>
+        </div>
+      </section>
+
+      <aside className="inspector">
+        <div className="inspector-header"><div><Activity size={17} /><strong>실행 상태</strong></div><button className="icon-button" onClick={() => setInspectorOpen(false)} aria-label="실행 패널 닫기"><X size={17} /></button></div>
+        {activeRun ? (
+          <RunInspector run={activeRun} />
+        ) : (
+          <div className="inspector-empty">
+            <div><Waypoints size={22} /></div>
+            <strong>Work 실행이 없습니다</strong>
+            <p>Work 모드에서 목표를 맡기면 계획, 하위 Agent, 진행 상황이 여기에 표시됩니다.</p>
+          </div>
+        )}
+        <div className="provider-panel">
+          <div className="panel-heading provider-heading">
+            <span>모델 경로</span>
+            <div>
+              <span>{enabledProviders}/{state.providers.length}</span>
+              <button
+                type="button"
+                onClick={() => void diagnoseProviders()}
+                disabled={diagnosingProviders}
+                aria-busy={diagnosingProviders}
+              >
+                {diagnosingProviders && <LoaderCircle className="spin" size={11} />}
+                {diagnosingProviders ? "점검 중" : "연결 점검"}
+              </button>
+            </div>
+          </div>
+          {state.providers.map((provider) => {
+            const checkedAt = formatCheckedAt(provider.checkedAt);
+            const detail = providerDetail(provider);
+            return (
+              <div className="provider-row" key={provider.id}>
+                <span className={`provider-dot ${provider.status}`} aria-hidden="true" />
+                <div className="provider-copy">
+                  <strong>{provider.label}</strong>
+                  <span className="provider-detail" title={detail}>{detail}</span>
+                  {(provider.latencyMs !== undefined || checkedAt) && (
+                    <small>
+                      {provider.latencyMs !== undefined && `${provider.latencyMs.toLocaleString()}ms`}
+                      {provider.latencyMs !== undefined && checkedAt && " · "}
+                      {checkedAt && `${checkedAt} 점검`}
+                    </small>
+                  )}
+                </div>
+                <span className={`provider-state ${provider.status}`}>
+                  {providerStatusLabel(provider.status)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+        <div className="usage-card">
+          <div className="usage-title"><Gauge size={16} /><strong>이번 로컬 저장소</strong></div>
+          <dl>
+            <div><dt>요청</dt><dd>{state.usage?.requests ?? 0}</dd></div>
+            <div><dt>입력 토큰</dt><dd>{(state.usage?.inputTokens ?? 0).toLocaleString()}</dd></div>
+            <div><dt>출력 토큰</dt><dd>{(state.usage?.outputTokens ?? 0).toLocaleString()}</dd></div>
+            <div><dt>전체 토큰</dt><dd>{(state.usage?.totalTokens ?? 0).toLocaleString()}</dd></div>
+            <div><dt>예상 API 비용</dt><dd>${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}</dd></div>
+          </dl>
+          {(state.usage?.byProvider?.length ?? 0) > 0 && (
+            <div className="usage-breakdown">
+              <span>Provider별 사용량</span>
+              {state.usage?.byProvider?.map((entry) => (
+                <div className="usage-provider-row" key={entry.provider}>
+                  <div><strong>{entry.provider}</strong><small>{entry.requests.toLocaleString()}회</small></div>
+                  <span>{entry.totalTokens.toLocaleString()} tokens</span>
+                  <b>${entry.estimatedCostUsd.toFixed(3)}</b>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {projectDialog && (
+        <div className="modal-backdrop" onMouseDown={() => setProjectDialog(false)}>
+          <form className="modal" onSubmit={createProject} onMouseDown={(event) => event.stopPropagation()}>
+            <div className="modal-icon"><Folder size={21} /></div>
+            <h2>새 프로젝트</h2>
+            <p>관련 대화, 업무, 지침과 파일을 한곳에 모읍니다.</p>
+            <label>프로젝트 이름<input autoFocus value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="예: 2026 사업계획" /></label>
+            <div className="modal-actions"><button type="button" onClick={() => setProjectDialog(false)}>취소</button><button className="primary" type="submit">프로젝트 만들기</button></div>
+          </form>
+        </div>
+      )}
+
+      {searchOpen && (
+        <div className="modal-backdrop search-backdrop" onMouseDown={() => setSearchOpen(false)}>
+          <div className="search-dialog" onMouseDown={(event) => event.stopPropagation()}>
+            <Search size={19} /><input autoFocus placeholder="대화와 프로젝트 검색" /><kbd>ESC</kbd>
+          <div className="search-results"><p>최근 대화</p>{projectThreads.slice(0, 5).map((thread) => <button key={thread.id} onClick={() => { setActiveThreadId(thread.id); setMode(thread.mode); setSearchOpen(false); }}><MessageSquareText size={15} />{thread.title}</button>)}</div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function WorkRunCard({ run, onApprove, onCancel, busy }: { run: RunView; onApprove: () => void; onCancel: () => void; busy: boolean }) {
+  const tasks = runTasks(run);
+  return (
+    <section className="work-card">
+      <header>
+        <div className={`run-status-icon ${run.status}`}><StatusIcon status={run.status} /></div>
+        <div><span>ARI WORK</span><h2>{runHeadline(run.status)}</h2></div>
+        <span className={`status-badge ${run.status}`}>{statusLabel(run.status)}</span>
+      </header>
+      {run.plan && !Array.isArray(run.plan) && run.plan.summary && <p className="plan-summary">{run.plan.summary}</p>}
+      <div className="task-list">
+        {tasks.map((task, index) => (
+          <div className={`task-item ${task.status}`} key={task.id}>
+            <div className="task-index">{task.status === "completed" ? <Check size={14} /> : index + 1}</div>
+            <div><strong>{task.title}</strong><p>{task.description}</p><span>{task.agent ?? task.role ?? "specialist"}</span></div>
+            <StatusIcon status={task.status} />
+          </div>
+        ))}
+      </div>
+      {run.status === "awaiting_approval" && (
+        <div className="approval-row">
+          <div><ShieldCheck size={17} /><span>계획만 승인합니다. 외부 변경은 별도 승인을 요청합니다.</span></div>
+          <button onClick={onApprove} disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />} 승인하고 실행</button>
+        </div>
+      )}
+      {!terminalRunStatuses.has(run.status) && run.status !== "awaiting_approval" && <button className="cancel-run" onClick={onCancel}><Square size={12} fill="currentColor" /> 실행 중지</button>}
+    </section>
+  );
+}
+
+function RunInspector({ run }: { run: RunView }) {
+  const tasks = runTasks(run);
+  return (
+    <div className="run-inspector">
+      <div className="run-overview">
+        <span className={`status-badge ${run.status}`}>{statusLabel(run.status)}</span>
+        <h3>{run.objective}</h3>
+        <p>{tasks.filter((task) => task.status === "completed").length}/{tasks.length} 단계 완료</p>
+        <div className="progress"><span style={{ width: `${tasks.length ? (tasks.filter((task) => task.status === "completed").length / tasks.length) * 100 : 8}%` }} /></div>
+      </div>
+      <div className="timeline">
+        <div className="panel-heading"><span>타임라인</span><Clock3 size={14} /></div>
+        {(run.events ?? []).slice().reverse().map((event) => (
+          <div className="timeline-event" key={event.id}>
+            <span className="timeline-dot" />
+            <div><strong>{event.label ?? event.type ?? "진행"}</strong><p>{event.message}</p><time>{formatTime(event.createdAt)}</time></div>
+          </div>
+        ))}
+        {(run.events ?? []).length === 0 && <p className="empty-list">첫 실행 이벤트를 기다리고 있습니다.</p>}
+      </div>
+    </div>
+  );
+}
+
+function statusLabel(status: RunStatus) {
+  const labels: Record<RunStatus, string> = {
+    planning: "계획 중",
+    awaiting_approval: "승인 대기",
+    queued: "대기 중",
+    running: "실행 중",
+    verifying: "검증 중",
+    synthesizing: "정리 중",
+    completed: "완료",
+    failed: "실패",
+    cancelled: "취소됨",
+    interrupted: "중단됨",
+  };
+  return labels[status];
+}
+
+function runHeadline(status: RunStatus) {
+  if (status === "awaiting_approval") return "실행 계획을 준비했습니다";
+  if (status === "completed") return "업무를 완료했습니다";
+  if (status === "failed") return "업무를 완료하지 못했습니다";
+  if (status === "cancelled") return "업무가 취소되었습니다";
+  if (status === "interrupted") return "업무 실행이 중단되었습니다";
+  return "업무를 진행하고 있습니다";
+}

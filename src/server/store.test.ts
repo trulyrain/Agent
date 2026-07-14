@@ -1,0 +1,353 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import type {
+  ModelResponse,
+  ProviderReadiness,
+  UsageEntry,
+  WorkRunStatus,
+} from "@/core/types";
+import { AriRuntime, summarizeUsage } from "./runtime";
+import { ProviderGateway } from "./providers/gateway";
+import type {
+  CompleteRequest,
+  ModelProvider,
+  ProviderDescriptor,
+  ReadinessOptions,
+} from "./providers/types";
+import { AriJsonStore, StoreCorruptError } from "./store";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  for (const directory of tempDirs.splice(0)) {
+    const resolved = path.resolve(directory);
+    if (!resolved.startsWith(path.resolve(os.tmpdir()))) {
+      throw new Error(`Refusing to clean non-temp test directory: ${resolved}`);
+    }
+    await rm(resolved, { recursive: true, force: true });
+  }
+});
+
+async function createStore() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ari-store-"));
+  tempDirs.push(directory);
+  const store = new AriJsonStore({ dataDir: directory, defaultProjectName: "Test workspace" });
+  await store.initialize();
+  return store;
+}
+
+describe("AriJsonStore", () => {
+  it("seeds a default project and persists project/thread/message state", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    expect(project.name).toBe("Test workspace");
+
+    const thread = await store.createThread({ projectId: project.id, mode: "chat" });
+    const message = await store.appendMessage({
+      threadId: thread.id,
+      role: "user",
+      content: "hello",
+    });
+
+    expect(message.status).toBe("completed");
+    expect(await store.listMessages(thread.id)).toHaveLength(1);
+    expect((await store.getThread(thread.id))?.lastMessageAt).toBeDefined();
+  });
+
+  it("serializes concurrent writes without losing messages", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "chat" });
+
+    await Promise.all(
+      Array.from({ length: 20 }, (_, index) =>
+        store.appendMessage({
+          threadId: thread.id,
+          role: "user",
+          content: `message-${index}`,
+        }),
+      ),
+    );
+
+    const messages = await store.listMessages(thread.id);
+    expect(messages).toHaveLength(20);
+    expect(new Set(messages.map((message) => message.content)).size).toBe(20);
+  });
+
+  it("keeps snapshots readable while writes replace the file", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "chat" });
+
+    const writes = Array.from({ length: 30 }, (_, index) =>
+      store.appendMessage({ threadId: thread.id, role: "user", content: `write-${index}` }),
+    );
+    const reads = Array.from({ length: 60 }, () => store.snapshot());
+    await expect(Promise.all([...writes, ...reads])).resolves.toHaveLength(90);
+    expect(await store.listMessages(thread.id)).toHaveLength(30);
+  });
+
+  it("does not overwrite a corrupt data file", async () => {
+    const store = await createStore();
+    const corrupt = "{ definitely-not-json";
+    await writeFile(store.filePath, corrupt, "utf8");
+
+    await expect(store.snapshot()).rejects.toBeInstanceOf(StoreCorruptError);
+    expect(await readFile(store.filePath, "utf8")).toBe(corrupt);
+  });
+
+  it("atomically normalizes active work after restart and lets cancellation win", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    const activeStatuses = [
+      "planning",
+      "queued",
+      "running",
+      "verifying",
+      "synthesizing",
+    ] as const satisfies readonly WorkRunStatus[];
+    const activeTaskStatuses = ["pending", "queued", "running"] as const;
+    const activeRuns = [];
+
+    for (const [index, status] of activeStatuses.entries()) {
+      const run = await store.createRun({
+        projectId: project.id,
+        threadId: thread.id,
+        objective: `Recover ${status}`,
+        status,
+      });
+      const task = await store.createRunTask({
+        runId: run.id,
+        title: `${status} task`,
+        description: "active before restart",
+        role: "coder",
+        status: activeTaskStatuses[index % activeTaskStatuses.length],
+      });
+      activeRuns.push({ run, task });
+    }
+
+    const alreadyCompletedTask = await store.createRunTask({
+      runId: activeRuns[0].run.id,
+      title: "completed task",
+      description: "completed before restart",
+      role: "verifier",
+      status: "completed",
+    });
+    const cancellationRun = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Finish cancellation",
+      status: "running",
+    });
+    await store.updateRun(cancellationRun.id, {
+      cancelRequestedAt: new Date().toISOString(),
+    });
+    const cancellationTasks = await Promise.all(
+      activeTaskStatuses.map((status) =>
+        store.createRunTask({
+          runId: cancellationRun.id,
+          title: `cancel ${status}`,
+          description: "cancellation requested before restart",
+          role: "coder",
+          status,
+        }),
+      ),
+    );
+    const waitingRun = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Still waiting for approval",
+      status: "awaiting_approval",
+    });
+    const waitingTask = await store.createRunTask({
+      runId: waitingRun.id,
+      title: "not started",
+      description: "approval is still pending",
+      role: "planner",
+      status: "pending",
+    });
+
+    const normalized = await store.normalizeInterruptedRuns();
+
+    expect(normalized.interruptedRunIds).toEqual(
+      expect.arrayContaining(activeRuns.map(({ run }) => run.id)),
+    );
+    expect(normalized.interruptedRunIds).toHaveLength(activeRuns.length);
+    expect(normalized.cancelledRunIds).toEqual([cancellationRun.id]);
+    for (const { run, task } of activeRuns) {
+      expect((await store.getRun(run.id))?.status).toBe("interrupted");
+      expect((await store.listRunTasks(run.id)).find((item) => item.id === task.id)?.status).toBe(
+        "interrupted",
+      );
+      expect((await store.listRunEvents(run.id)).map((event) => event.type)).toEqual([
+        "run.interrupted",
+      ]);
+    }
+    expect((await store.getRun(cancellationRun.id))?.status).toBe("cancelled");
+    expect((await store.listRunTasks(cancellationRun.id)).map((task) => task.status)).toEqual(
+      cancellationTasks.map(() => "cancelled"),
+    );
+    expect((await store.listRunEvents(cancellationRun.id)).map((event) => event.type)).toEqual([
+      "run.cancelled",
+    ]);
+    expect(
+      (await store.listRunTasks(activeRuns[0].run.id)).find(
+        (task) => task.id === alreadyCompletedTask.id,
+      )?.status,
+    ).toBe("completed");
+    expect((await store.getRun(waitingRun.id))?.status).toBe("awaiting_approval");
+    expect((await store.listRunTasks(waitingRun.id)).find((task) => task.id === waitingTask.id)?.status).toBe(
+      "pending",
+    );
+
+    const eventCount = (await store.snapshot()).runEvents.length;
+    await expect(store.normalizeInterruptedRuns()).resolves.toEqual({
+      interruptedRunIds: [],
+      cancelledRunIds: [],
+      interruptedTaskIds: [],
+      cancelledTaskIds: [],
+    });
+    expect((await store.snapshot()).runEvents).toHaveLength(eventCount);
+  });
+});
+
+describe("AriRuntime reliability", () => {
+  it("performs restart recovery once across concurrent initialize calls", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    const run = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Recover once",
+      status: "running",
+    });
+    const runtime = new AriRuntime({ store, gateway: new ProviderGateway([]) });
+
+    await Promise.all([runtime.initialize(), runtime.initialize(), runtime.initialize()]);
+    await runtime.initialize();
+
+    expect((await store.getRun(run.id))?.status).toBe("interrupted");
+    expect(await store.listRunEvents(run.id)).toHaveLength(1);
+  });
+
+  it("keeps bootstrap status checks probe-free and persists explicit diagnostics safely", async () => {
+    const store = await createStore();
+    const provider = new DiagnosticProvider();
+    const runtime = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([provider]),
+    });
+
+    const beforeDiagnostics = await runtime.providerStatuses();
+    expect(provider.probeCalls).toBe(0);
+    expect(beforeDiagnostics[0]).toMatchObject({
+      id: "diagnostic",
+      configured: true,
+      available: true,
+      status: "degraded",
+    });
+    expect(beforeDiagnostics[0].checkedAt).toBeUndefined();
+
+    const diagnosed = await runtime.diagnoseProviders();
+    expect(provider.probeCalls).toBe(1);
+    expect(diagnosed[0]).toMatchObject({
+      id: "diagnostic",
+      available: false,
+      status: "unavailable",
+    });
+    expect(diagnosed[0].latencyMs).toBeGreaterThanOrEqual(0);
+    expect(diagnosed[0].checkedAt).toBeDefined();
+    expect(diagnosed[0].detail).not.toContain(DiagnosticProvider.secret);
+    expect(diagnosed[0].detail).toContain("[redacted]");
+
+    const afterDiagnostics = await runtime.providerStatuses();
+    expect(provider.probeCalls).toBe(1);
+    expect(afterDiagnostics[0]).toMatchObject({
+      status: "unavailable",
+      checkedAt: diagnosed[0].checkedAt,
+      latencyMs: diagnosed[0].latencyMs,
+    });
+    expect((await store.snapshot()).providerStatuses[0].detail).not.toContain(
+      DiagnosticProvider.secret,
+    );
+  });
+
+  it("summarizes total tokens and usage by provider", () => {
+    const entries: UsageEntry[] = [
+      usageEntry("openai", 100, 30, 0.02),
+      usageEntry("local", 50, 10, 0),
+      usageEntry("openai", 20, 5, 0.01),
+    ];
+
+    const summary = summarizeUsage(entries);
+
+    expect(summary).toMatchObject({
+      requests: 3,
+      inputTokens: 170,
+      outputTokens: 45,
+      totalTokens: 215,
+    });
+    expect(summary.estimatedCostUsd).toBeCloseTo(0.03);
+    expect(summary.byProvider).toEqual([
+      { provider: "local", requests: 1, totalTokens: 60, estimatedCostUsd: 0 },
+      { provider: "openai", requests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
+    ]);
+  });
+});
+
+class DiagnosticProvider implements ModelProvider {
+  static readonly secret = "sk-test-diagnostic-secret-123456";
+  readonly descriptor: ProviderDescriptor = {
+    id: "diagnostic",
+    label: "Diagnostic provider",
+    model: "diagnostic-model",
+    remote: true,
+    costClass: 1,
+    maxSensitivity: "confidential",
+    capabilities: new Set(["text"]),
+    roles: new Set(["main"]),
+    qualityByRole: { main: 1 },
+  };
+  probeCalls = 0;
+
+  async readiness(options: ReadinessOptions = {}): Promise<ProviderReadiness> {
+    if (!options.probe) {
+      return { id: this.descriptor.id, configured: true, ready: true };
+    }
+    this.probeCalls += 1;
+    return {
+      id: this.descriptor.id,
+      configured: true,
+      ready: false,
+      reason: `Probe rejected Bearer ${DiagnosticProvider.secret}`,
+    };
+  }
+
+  async complete(_request: CompleteRequest): Promise<ModelResponse> {
+    throw new Error("Diagnostic provider completion is not used by this test.");
+  }
+}
+
+function usageEntry(
+  provider: string,
+  inputTokens: number,
+  outputTokens: number,
+  estimatedCostUsd: number,
+): UsageEntry {
+  return {
+    id: crypto.randomUUID(),
+    provider,
+    model: `${provider}-model`,
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    estimatedCostUsd,
+    createdAt: new Date().toISOString(),
+  };
+}

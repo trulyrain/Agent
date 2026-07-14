@@ -1,0 +1,30 @@
+# dependencies and build output
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# secrets
+.env*
+!.env.example
+
+# local runtime data
+data/*
+!data/.gitkeep
+storage/workspaces/*
+!storage/workspaces/.gitkeep
+*.log
+
+# test and agent output
+test-results/
+playwright-report/
+blob-report/
+.playwright/
+.codex-log/
+
+# editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,182 @@
+# Ari Agent
+
+Ari는 개인 PC에서 실행하는 로컬 우선(local-first) 개인 업무 에이전트입니다. 브라우저에서 프로젝트를 만들고, `Chat`으로 빠르게 대화하거나 `Work`로 목표를 맡기면 Main Agent가 계획을 세우고 하위 Agent를 조정해 진행 상황과 결과물을 보여주는 것을 목표로 합니다.
+
+> 현재 버전은 **단일 사용자용 MVP**입니다. 하나의 Next.js 프로세스 안에서 UI, API, 오케스트레이션, 작업 실행을 처리하고 상태는 로컬 JSON 저장소에 기록합니다. PostgreSQL, 외부 작업 큐, 강한 OS 수준 샌드박스는 아직 사용하지 않습니다. 인터넷이나 사내 LAN에 그대로 공개하지 마세요.
+
+## Chat과 Work
+
+| 모드 | 알맞은 요청 | 동작 방식 |
+| --- | --- | --- |
+| Chat | 질문, 아이디어 정리, 짧은 분석, 이어지는 대화 | 하나의 대화 흐름에서 낮은 지연시간과 단일 모델 응답을 우선합니다. 필요한 경우 제한된 도구를 호출할 수 있습니다. |
+| Work | 조사, 구현, 문서 작성, 여러 단계가 필요한 목표 | 지속되는 Run을 만들고 계획, 하위 작업, Agent 실행, 승인, 결과물과 사용량을 추적합니다. 작업은 중간 상태와 근거를 남깁니다. |
+
+두 모드는 같은 프로젝트와 대화 기록을 사용하지만 완료 기준이 다릅니다. Chat은 답변이 결과이고, Work는 검증 가능한 작업 상태와 결과물(artifact)이 결과입니다. 자세한 구분은 [아키텍처 문서](docs/architecture.md)를 참고하세요.
+
+## 현재 MVP 구조
+
+```text
+브라우저
+   │ HTTP JSON / polling
+   ▼
+단일 Next.js 프로세스
+   ├─ UI와 Route Handler
+   ├─ Main Agent 오케스트레이터
+   ├─ 인프로세스 하위 Agent 스케줄러
+   ├─ Provider Gateway와 비용 라우터
+   └─ 승인·이벤트·사용량 기록
+          │
+          ├─ 로컬 JSON 저장소 (ARI_DATA_DIR)
+          └─ 작업 디렉터리 (storage/workspaces)
+```
+
+이 경계는 의도적인 MVP 선택입니다. 한 대의 PC에서 빠르게 검증하기에는 단순하지만, 프로세스가 종료되면 실행 중인 메모리 작업은 중단되고 여러 Next.js 인스턴스가 같은 JSON 파일을 안전하게 공유할 수 없습니다. 확장 시 교체할 경계는 [로드맵](docs/roadmap.md)에 정리되어 있습니다.
+
+## 모델 공급자에 관한 중요한 사실
+
+- ChatGPT Plus와 OpenAI API는 별도 상품이며 API 사용은 별도로 청구됩니다. [ChatGPT Plus 안내](https://help.openai.com/en/articles/6950777-what-is-chatgpt), [ChatGPT와 API의 별도 결제 안내](https://help.openai.com/en/articles/9039756-managing-billing-settings-on-chatgpt-web-and-platform)
+- Codex는 지원되는 ChatGPT 플랜으로 로그인해 사용할 수 있지만, Ari에서는 범용 LLM API가 아니라 코드 작업에 특화된 선택적 Worker로 취급합니다. [ChatGPT 플랜으로 Codex 사용](https://help.openai.com/en/articles/11369540-using-codex-with-chatgpt)
+- Google AI Pro의 Gemini 앱·Antigravity 혜택과 Gemini Developer API의 프로젝트·API 과금은 같은 것이 아닙니다. Ari에서 Gemini를 직접 호출하려면 별도의 Gemini API 키와 해당 프로젝트의 사용 한도가 필요합니다. [Google AI Pro 혜택](https://support.google.com/googleone/answer/14534406), [Gemini API 결제](https://ai.google.dev/gemini-api/docs/billing)
+- ChatGPT나 Gemini 웹 세션의 쿠키를 재사용하거나 브라우저 자동화로 구독 사용량을 API처럼 우회하지 않습니다.
+
+Main Agent 자체는 특정 회사 모델이 아닙니다. 애플리케이션 코드가 상태, 보안 정책, 승인과 재시도를 결정하고 사용량을 기록하며, Provider Gateway가 작업에 맞는 모델을 선택합니다. OpenAI API가 구성된 경우 기본 예시는 비용과 성능의 균형 모델이며, 단순 작업은 더 저렴한 모델이나 로컬 모델로, 복잡한 작업은 상위 모델로 승격할 수 있습니다. 현재 모델별 특성은 [OpenAI 모델 문서](https://developers.openai.com/api/docs/models)처럼 공급자의 공식 카탈로그를 기준으로 관리해야 합니다.
+
+## 로컬 실행
+
+### 요구 사항
+
+- Node.js 20.9 이상
+- npm
+- Windows PowerShell 또는 동등한 셸
+- 실제 모델을 사용할 경우 회전된 새 공급자 키
+
+### 1. 환경 파일 준비
+
+PowerShell에서 다음을 실행합니다.
+
+```powershell
+Copy-Item .env.example .env.local
+```
+
+`.env.local`에는 예시 값만 바꾸어 입력합니다. 대화, 이슈, 문서, 소스 코드에 한 번이라도 노출된 키는 재사용하지 마세요. 실제 URL이나 API 키를 README 또는 저장소에 기록하지 않습니다.
+
+공급자 없이 UI만 확인하려면 다음 값을 유지합니다.
+
+```dotenv
+ARI_DEMO_MODE=true
+```
+
+로컬 LLM을 사용할 때는 운영자가 제공한 base URL, endpoint path, 새 키, 검증된 모델 ID를 입력하고 데모 모드를 끕니다.
+
+```dotenv
+ARI_DEMO_MODE=false
+LOCAL_LLM_ENABLED=true
+LOCAL_LLM_BASE_URL=<local-llm-base-url>
+LOCAL_LLM_API_KEY=<newly-rotated-secret>
+LOCAL_LLM_MODEL=<validated-model-id>
+```
+
+위 값은 형식을 보여주는 자리표시자이며 실제 값이 아닙니다.
+
+### 2. 설치 및 실행
+
+```powershell
+npm install
+npm run dev
+```
+
+브라우저에서 `http://127.0.0.1:3000`을 엽니다. 운영 형태로 실행할 때도 기본 `start` 스크립트는 loopback 주소에만 바인딩합니다.
+
+```powershell
+npm run build
+npm start
+```
+
+### 3. 검증 명령
+
+```powershell
+npm run check
+npm run test:e2e
+```
+
+`check`는 값 비노출 secret scan, typecheck, lint, unit test와 production build를 순서대로 실행합니다. E2E는 Playwright Chromium을 사용하며 Demo 모드, loopback 주소와 운영 데이터가 아닌 임시 `ARI_DATA_DIR`에서 desktop·tablet·mobile 기준선을 검사합니다. 처음 실행할 때 browser binary가 없다면 `npx playwright install chromium`이 필요합니다.
+
+### 4. 공급자 연결 진단과 복구 상태
+
+- `GET /api/bootstrap`은 앱 시작 때 공급자를 호출하지 않습니다. 설정 상태와 마지막으로 저장된 진단 결과를 조합해 표시하며, 아직 명시적 진단을 실행하지 않은 공급자는 `degraded`로 표시합니다.
+- 사용자가 UI의 진단 버튼을 누르면 `POST /api/providers/diagnostics`가 실제 연결을 점검하고 latency, 확인 시각과 비밀이 제거된 결과를 JSON 저장소에 갱신합니다. 요청 본문에 URL이나 키를 보내지 않습니다.
+- 공급자 호출의 재시도 가능한 실패가 연속 3회 발생하면 회로 차단기가 60초 동안 열려 추가 호출을 빠르게 거절합니다. 정상 호출 또는 성공한 명시적 진단은 해당 공급자의 회로 상태를 초기화합니다.
+- 앱 재시작 때 실행 중이던 Run과 Task는 `interrupted`로 정규화되고 `run.interrupted` 이벤트가 남습니다. 부작용의 중복 실행을 막기 위해 자동으로 다시 실행하지 않으며, 결과물을 검토한 뒤 새로 시도해야 합니다.
+- 사용량 화면은 전체 요청 수, 입력·출력·전체 token, 예상 비용과 함께 공급자별 요청 수·전체 token·예상 비용을 표시합니다.
+
+## 환경 변수
+
+| 변수 | 역할 | 기본 보안 원칙 |
+| --- | --- | --- |
+| `ARI_DATA_DIR` | 프로젝트, 대화, Run, 이벤트, 사용량을 기록할 JSON 저장 위치 | 사용자 전용 권한을 적용하고 외부 동기화 폴더를 피합니다. |
+| `ARI_DEFAULT_PROJECT_NAME` | 처음 생성할 로컬 프로젝트 이름 | 비밀을 넣지 않습니다. |
+| `ARI_MAX_PARALLEL_AGENTS` | 인프로세스 동시 Agent 수 | 로컬 LLM 용량과 PC 자원을 넘지 않게 설정합니다. |
+| `LOCAL_LLM_ENABLED` | 사내 로컬 LLM adapter 활성화 | 민감 데이터의 기본 경로입니다. |
+| `LOCAL_LLM_BASE_URL` | 로컬 LLM base URL | 관리자 설정만 허용하고 TLS 검증을 끄지 않습니다. |
+| `LOCAL_LLM_CHAT_PATH` | OpenAI-compatible chat endpoint path | 실제 서버 명세로 확인합니다. 추정하지 않습니다. |
+| `LOCAL_LLM_MODELS_PATH` | 모델 조회 endpoint path | discovery 결과를 검증한 뒤 모델을 활성화합니다. |
+| `LOCAL_LLM_API_KEY` | 로컬 LLM 인증 키 | 브라우저로 전달하거나 로그에 남기지 않습니다. |
+| `LOCAL_LLM_MODEL` | 검증된 로컬 모델 ID | 도구 호출·JSON·스트리밍 capability를 먼저 시험합니다. |
+| `LOCAL_LLM_TIMEOUT_MS` | 로컬 모델 요청 제한시간 | 무한 대기를 허용하지 않습니다. |
+| `OPENAI_API_KEY` | 선택적 OpenAI 개발자 API 키 | ChatGPT Plus 구독과 별개입니다. |
+| `OPENAI_MODEL` | OpenAI API 모델 ID | 가격과 capability를 versioned catalog로 관리합니다. |
+| `GEMINI_API_KEY` | 선택적 Gemini Developer API 키 | Google AI Pro 구독과 별개입니다. |
+| `GEMINI_MODEL` | Gemini API 모델 ID | 공식 모델 목록과 현재 프로젝트 quota를 확인합니다. |
+| `CODEX_WORKER_ENABLED` | 선택적 Codex 전문 Worker 활성화 | health check와 작업 경계 검증 전에는 `false`를 유지합니다. |
+| `CODEX_WORKER_MODEL` | Codex Worker 모델 선택 | 일반 Chat provider로 사용하지 않습니다. |
+| `CODEX_WORKSPACE_ROOT` | Codex가 접근할 workspace 루트 | 항상 허용된 루트 내부인지 정규화해 검사합니다. |
+| `ARI_DEMO_MODE` | 실제 공급자 없이 UI용 응답 사용 | 실제 업무 결과로 오인하지 않게 표시합니다. |
+
+## 데이터와 결과물
+
+- JSON 상태는 `ARI_DATA_DIR` 아래에 저장됩니다.
+- Work 결과물과 임시 작업 공간은 `storage/workspaces` 아래에 둡니다.
+- 두 위치 모두 현재는 로컬 파일시스템이며 자동 암호화, 다중 사용자 격리, 원격 백업을 제공하지 않습니다.
+- 민감한 원문을 사용량·오류 로그에 복제하지 않습니다.
+- 디렉터리를 삭제하거나 이동하기 전에는 필요한 결과물을 별도로 백업합니다.
+
+## 보안 우선 원칙
+
+1. 이미 메시지, 로그, 코드 또는 문서에 입력한 키는 노출된 것으로 간주해 즉시 폐기하고 새 키로 교체합니다.
+2. 민감·제한 데이터는 local-only입니다. 로컬 공급자가 실패해도 클라우드 모델로 자동 fallback하지 않습니다.
+3. API 키는 서버 프로세스만 읽습니다. 브라우저 번들, 응답, SSE 이벤트에 키를 포함하지 않습니다.
+4. MVP에는 강한 실행 샌드박스가 없습니다. 신뢰하지 않는 명령과 저장소를 실행하지 말고, 파괴적·외부 부작용 작업은 반드시 사용자 승인을 받습니다.
+5. 현재 서버는 로컬 loopback에서만 사용합니다. 인증·TLS 종료·다중 사용자 격리가 준비되기 전에는 LAN이나 인터넷에 공개하지 않습니다.
+6. OpenAI와 Gemini adapter는 각각 공식 API origin에 고정됩니다. 사내·로컬 endpoint는 HTTPS만 허용하고, HTTP 예외는 loopback뿐이며 공급자 요청의 redirect는 거부합니다.
+7. 공급자 오류와 서버 오류는 중앙 redaction을 거쳐 표시·저장합니다. Codex 자식 프로세스에는 전체 서버 환경이 아니라 운영체제 실행에 필요한 allowlist 환경 변수만 전달합니다.
+
+키 관리, 데이터 분류, 공급자별 보존 정책과 사고 대응은 [보안 문서](docs/security.md)를 먼저 읽으세요.
+
+## 문서
+
+- [아키텍처](docs/architecture.md): Main Agent, Chat/Work, Provider Gateway, JSON 저장소와 전환 경계
+- [보안](docs/security.md): 키 회전, local-only 정책, 도구 실행, 현재 MVP 제한
+- [ChatGPT Web 기능 동등성 감사](docs/chatgpt-parity-audit.md): 현재 ChatGPT Chat/Work 화면·설정과 Ari의 기능 격차
+- [로드맵](docs/roadmap.md): UI 동등성부터 Project 지식, Work 산출물, Scheduled, 샌드박스와 선택적 확장까지의 순서
+- [Terra Phase 1 구현 인수인계](docs/implementation/terra-phase-1/README.md): Terra 실행 범위, 작업 분해, 완료 기준과 보고 형식
+
+## 현재 MVP의 의도적 제한
+
+- 단일 사용자, 단일 PC, 단일 Next.js 프로세스
+- 로컬 JSON 저장소; 트랜잭션 DB 없음
+- 인프로세스 동시 실행; 외부 queue/worker 없음
+- 프로세스 재시작 중 실행 중이던 작업은 `interrupted` 처리되며 자동 재개하지 않음
+- host와 분리된 컨테이너/VM 샌드박스 없음
+- 구독형 웹 UI를 범용 API로 사용하지 않음
+- 모델 품질과 capability는 배포 환경에서 별도 평가가 필요함
+- 현재 비용은 호출별 추정치와 누적 표시만 제공하며, 전역·프로젝트·Thread·Run 누적 예산의 hard stop은 아직 없음
+
+이 제한은 숨겨진 기술 부채가 아니라 검증 가능한 MVP를 위한 경계입니다. 저장소, dispatcher, executor 인터페이스를 유지해 다음 단계에서 구현체만 교체하는 것이 원칙입니다.
+
+## 공식 참고 자료
+
+- [OpenAI API 키 안전 수칙](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)
+- [OpenAI API 데이터 제어와 보존](https://platform.openai.com/docs/models/default-usage-policies-by-endpoint)
+- [Gemini API 결제](https://ai.google.dev/gemini-api/docs/billing)
+- [Gemini API 가격과 데이터 사용 구분](https://ai.google.dev/gemini-api/docs/pricing)
+- [Gemini의 OpenAI 호환 API](https://ai.google.dev/gemini-api/docs/openai)
