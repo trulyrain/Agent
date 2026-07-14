@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 
 import type {
+  AriSettings,
   AriStoreData,
   Message,
   Project,
@@ -18,9 +19,26 @@ import type {
 
 type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity">> &
   Pick<Project, "name">;
-type ProjectUpdate = Partial<Pick<Project, "name" | "description" | "instructions" | "sensitivity">>;
-type ThreadCreate = Pick<Thread, "projectId" | "mode"> & Partial<Pick<Thread, "title" | "status">>;
-type ThreadUpdate = Partial<Pick<Thread, "title" | "mode" | "status" | "lastMessageAt">>;
+type ProjectUpdate = Partial<
+  Pick<Project, "name" | "description" | "instructions" | "sensitivity" | "status" | "pinnedAt">
+>;
+type ThreadCreate = Pick<Thread, "projectId" | "mode"> &
+  Partial<Pick<Thread, "title" | "status" | "temporary" | "expiresAt">>;
+type ThreadUpdate = Partial<
+  Pick<
+    Thread,
+    "projectId" | "title" | "mode" | "status" | "pinnedAt" | "temporary" | "expiresAt" | "lastMessageAt"
+  >
+>;
+export type AriSettingsUpdate = Partial<{
+  theme: AriSettings["theme"];
+  language: AriSettings["language"];
+  timezone: string;
+  accessibility: Partial<AriSettings["accessibility"]>;
+  routing: Partial<AriSettings["routing"]>;
+  usage: Partial<AriSettings["usage"]>;
+  dataControls: Partial<AriSettings["dataControls"]>;
+}>;
 type MessageCreate = Pick<Message, "threadId" | "role" | "content"> &
   Partial<Omit<Message, "id" | "threadId" | "role" | "content" | "createdAt" | "updatedAt">>;
 type MessageUpdate = Partial<Omit<Message, "id" | "threadId" | "createdAt">>;
@@ -41,6 +59,27 @@ export interface StoreOptions {
   filePath?: string;
   defaultProjectName?: string;
 }
+
+export const DEFAULT_ARI_SETTINGS: AriSettings = {
+  theme: "system",
+  language: "ko-KR",
+  timezone: "UTC",
+  accessibility: {
+    reducedMotion: false,
+    highContrast: false,
+    fontScale: "normal",
+  },
+  routing: {
+    profile: "auto",
+    localOnly: false,
+  },
+  usage: {
+    monthlyCostWarningUsd: 20,
+  },
+  dataControls: {
+    temporaryChatRetentionHours: 24,
+  },
+};
 
 export interface RecoveryNormalizationResult {
   interruptedRunIds: string[];
@@ -64,7 +103,7 @@ const RESTART_ACTIVE_TASK_STATUSES = new Set<RunTask["status"]>([
 ]);
 
 const EMPTY_DATA: AriStoreData = {
-  version: 1,
+  version: 2,
   projects: [],
   threads: [],
   messages: [],
@@ -73,10 +112,12 @@ const EMPTY_DATA: AriStoreData = {
   runEvents: [],
   usageEntries: [],
   providerStatuses: [],
+  settings: structuredClone(DEFAULT_ARI_SETTINGS),
 };
 
 export class AriJsonStore {
   readonly filePath: string;
+  lastMigrationBackupPath?: string;
   private readonly dataDir: string;
   private readonly defaultProjectName: string;
   private initialized = false;
@@ -97,7 +138,13 @@ export class AriJsonStore {
       if (this.initialized) return;
       await mkdir(path.dirname(this.filePath), { recursive: true });
       try {
-        await this.readFromDisk();
+        const loaded = await this.loadFromDisk();
+        if (loaded.migrated) {
+          const backupPath = `${this.filePath}.v1-backup-${backupTimestamp()}-${randomUUID()}.json`;
+          await writeFile(backupPath, loaded.source, { encoding: "utf8", flag: "wx" });
+          await this.writeAtomic(loaded.data);
+          this.lastMigrationBackupPath = backupPath;
+        }
       } catch (error) {
         if (!isMissingFile(error)) throw error;
         const now = isoNow();
@@ -110,6 +157,7 @@ export class AriJsonStore {
               description: "Ari의 기본 로컬 프로젝트",
               instructions: "중요한 외부 작업 전에는 승인을 요청하고, 민감한 정보는 로컬에서 처리합니다.",
               sensitivity: "internal",
+              status: "active",
               createdAt: now,
               updatedAt: now,
             },
@@ -123,7 +171,11 @@ export class AriJsonStore {
 
   async snapshot(): Promise<AriStoreData> {
     await this.initialize();
-    return this.readFromDisk();
+    const loaded = await this.loadFromDisk();
+    if (loaded.migrated) {
+      throw new StoreCorruptError("Ari data requires migration. Reinitialize before reading it.");
+    }
+    return loaded.data;
   }
 
   /**
@@ -209,6 +261,7 @@ export class AriJsonStore {
       description: input.description?.trim() ?? "",
       instructions: input.instructions?.trim() ?? "",
       sensitivity: input.sensitivity ?? "internal",
+      status: "active",
       createdAt: now,
       updatedAt: now,
     };
@@ -233,6 +286,17 @@ export class AriJsonStore {
       if (patch.description !== undefined) project.description = patch.description.trim();
       if (patch.instructions !== undefined) project.instructions = patch.instructions.trim();
       if (patch.sensitivity !== undefined) project.sensitivity = patch.sensitivity;
+      if (patch.status !== undefined) {
+        if (
+          patch.status === "archived" &&
+          project.status === "active" &&
+          data.projects.filter((item) => item.status === "active" && item.id !== id).length === 0
+        ) {
+          throw new StoreConflictError("At least one active project must remain.");
+        }
+        project.status = patch.status;
+      }
+      if (patch.pinnedAt !== undefined) project.pinnedAt = patch.pinnedAt || undefined;
       project.updatedAt = isoNow();
       return project;
     });
@@ -242,31 +306,57 @@ export class AriJsonStore {
     await this.mutate((data) => {
       const index = data.projects.findIndex((project) => project.id === id);
       if (index < 0) throw new StoreNotFoundError("Project", id);
-      const threadIds = new Set(data.threads.filter((thread) => thread.projectId === id).map((thread) => thread.id));
-      const runIds = new Set(data.runs.filter((run) => run.projectId === id).map((run) => run.id));
+      if (data.projects.filter((project) => project.status === "active" && project.id !== id).length === 0) {
+        throw new StoreConflictError("At least one active project must remain.");
+      }
+      const threadIds = new Set(
+        data.threads.filter((thread) => thread.projectId === id).map((thread) => thread.id),
+      );
+      const runIds = new Set(
+        data.runs
+          .filter((run) => run.projectId === id || threadIds.has(run.threadId))
+          .map((run) => run.id),
+      );
+      const taskIds = new Set(
+        data.runTasks.filter((task) => runIds.has(task.runId)).map((task) => task.id),
+      );
+      assertNoActiveRuns(data, runIds, "A project with active Work cannot be deleted.");
       data.projects.splice(index, 1);
       data.threads = data.threads.filter((thread) => thread.projectId !== id);
       data.messages = data.messages.filter((message) => !threadIds.has(message.threadId));
-      data.runs = data.runs.filter((run) => run.projectId !== id);
+      data.runs = data.runs.filter((run) => !runIds.has(run.id));
       data.runTasks = data.runTasks.filter((task) => !runIds.has(task.runId));
       data.runEvents = data.runEvents.filter((event) => !runIds.has(event.runId));
+      anonymizeUsage(data, threadIds, runIds, taskIds);
       return undefined;
     });
   }
 
   async createThread(input: ThreadCreate): Promise<Thread> {
-    await this.requireProject(input.projectId);
     const now = isoNow();
-    const thread: Thread = {
-      id: randomUUID(),
-      projectId: input.projectId,
-      title: input.title?.trim() || (input.mode === "work" ? "새 업무" : "새 대화"),
-      mode: input.mode,
-      status: input.status ?? "active",
-      createdAt: now,
-      updatedAt: now,
-    };
     return this.mutate((data) => {
+      const project = required(data.projects.find((item) => item.id === input.projectId), "Project", input.projectId);
+      if (project.status !== "active") {
+        throw new StoreConflictError("Threads can only be created in an active project.");
+      }
+      const temporary = input.temporary ?? false;
+      const thread: Thread = {
+        id: randomUUID(),
+        projectId: input.projectId,
+        title: input.title?.trim() || (input.mode === "work" ? "새 업무" : "새 대화"),
+        mode: input.mode,
+        status: input.status ?? "active",
+        temporary,
+        ...(temporary
+          ? {
+              expiresAt:
+                input.expiresAt ??
+                addHours(now, data.settings.dataControls.temporaryChatRetentionHours),
+            }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
       data.threads.push(thread);
       touchProject(data, thread.projectId, now);
       return thread;
@@ -287,8 +377,39 @@ export class AriJsonStore {
   async updateThread(id: string, patch: ThreadUpdate): Promise<Thread> {
     return this.mutate((data) => {
       const thread = required(data.threads.find((item) => item.id === id), "Thread", id);
-      Object.assign(thread, patch, { updatedAt: isoNow() });
+      const now = isoNow();
+      const previousProjectId = thread.projectId;
+      if (patch.projectId !== undefined && patch.projectId !== previousProjectId) {
+        const targetProject = required(
+          data.projects.find((item) => item.id === patch.projectId),
+          "Project",
+          patch.projectId,
+        );
+        if (targetProject.status !== "active") {
+          throw new StoreConflictError("Threads can only be moved to an active project.");
+        }
+        const runIds = new Set(data.runs.filter((run) => run.threadId === id).map((run) => run.id));
+        assertNoActiveRuns(data, runIds, "A thread with active Work cannot be moved.");
+        thread.projectId = patch.projectId;
+        for (const run of data.runs) {
+          if (run.threadId === id) {
+            run.projectId = patch.projectId;
+            run.updatedAt = now;
+          }
+        }
+        touchProject(data, previousProjectId, now);
+      }
       if (patch.title !== undefined) thread.title = requiredText(patch.title, "Thread title");
+      if (patch.mode !== undefined) thread.mode = patch.mode;
+      if (patch.status !== undefined) thread.status = patch.status;
+      if (patch.pinnedAt !== undefined) thread.pinnedAt = patch.pinnedAt || undefined;
+      if (patch.lastMessageAt !== undefined) thread.lastMessageAt = patch.lastMessageAt;
+      if (patch.temporary !== undefined) {
+        thread.temporary = patch.temporary;
+        if (!patch.temporary) thread.expiresAt = undefined;
+      }
+      if (patch.expiresAt !== undefined) thread.expiresAt = patch.expiresAt || undefined;
+      thread.updatedAt = now;
       touchProject(data, thread.projectId, thread.updatedAt);
       return thread;
     });
@@ -299,12 +420,33 @@ export class AriJsonStore {
       const index = data.threads.findIndex((thread) => thread.id === id);
       if (index < 0) throw new StoreNotFoundError("Thread", id);
       const runIds = new Set(data.runs.filter((run) => run.threadId === id).map((run) => run.id));
+      assertNoActiveRuns(data, runIds, "A thread with active Work cannot be deleted.");
       data.threads.splice(index, 1);
-      data.messages = data.messages.filter((message) => message.threadId !== id);
-      data.runs = data.runs.filter((run) => run.threadId !== id);
-      data.runTasks = data.runTasks.filter((task) => !runIds.has(task.runId));
-      data.runEvents = data.runEvents.filter((event) => !runIds.has(event.runId));
+      removeThreadCascade(data, id, runIds);
       return undefined;
+    });
+  }
+
+  async closeTemporaryThread(id: string): Promise<void> {
+    const thread = await this.getThread(id);
+    if (!thread) throw new StoreNotFoundError("Thread", id);
+    if (!thread.temporary) throw new StoreConflictError("Only a temporary chat can be closed this way.");
+    await this.deleteThread(id);
+  }
+
+  async purgeExpiredTemporaryThreads(now = isoNow()): Promise<string[]> {
+    return this.mutate((data) => {
+      const expired = data.threads.filter(
+        (thread) => thread.temporary && Boolean(thread.expiresAt) && (thread.expiresAt ?? "") <= now,
+      );
+      const expiredIds: string[] = [];
+      for (const thread of expired) {
+        const runIds = new Set(data.runs.filter((run) => run.threadId === thread.id).map((run) => run.id));
+        assertNoActiveRuns(data, runIds, "An expired temporary chat still has active Work.");
+        removeThreadCascade(data, thread.id, runIds);
+        expiredIds.push(thread.id);
+      }
+      return expiredIds;
     });
   }
 
@@ -410,9 +552,11 @@ export class AriJsonStore {
     await this.mutate((data) => {
       const index = data.runs.findIndex((run) => run.id === id);
       if (index < 0) throw new StoreNotFoundError("Run", id);
+      const taskIds = new Set(data.runTasks.filter((task) => task.runId === id).map((task) => task.id));
       data.runs.splice(index, 1);
       data.runTasks = data.runTasks.filter((task) => task.runId !== id);
       data.runEvents = data.runEvents.filter((event) => event.runId !== id);
+      anonymizeUsage(data, new Set(), new Set([id]), taskIds);
       return undefined;
     });
   }
@@ -492,6 +636,17 @@ export class AriJsonStore {
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   }
 
+  async getSettings(): Promise<AriSettings> {
+    return structuredClone((await this.snapshot()).settings);
+  }
+
+  async updateSettings(patch: AriSettingsUpdate): Promise<AriSettings> {
+    return this.mutate((data) => {
+      data.settings = mergeSettings(data.settings, patch);
+      return data.settings;
+    });
+  }
+
   async upsertProviderStatus(input: ProviderStatusInput): Promise<ProviderStatus> {
     const status: ProviderStatus = { ...input, checkedAt: input.checkedAt ?? isoNow() };
     return this.mutate((data) => {
@@ -527,7 +682,7 @@ export class AriJsonStore {
   private async mutate<T>(mutation: (data: AriStoreData) => T | Promise<T>): Promise<T> {
     await this.initialize();
     return this.serial(async () => {
-      const data = await this.readFromDisk();
+      const data = await this.readCurrentData();
       const result = await mutation(data);
       validateData(data);
       await this.writeAtomic(data);
@@ -541,7 +696,15 @@ export class AriJsonStore {
     return next;
   }
 
-  private async readFromDisk(): Promise<AriStoreData> {
+  private async readCurrentData(): Promise<AriStoreData> {
+    const loaded = await this.loadFromDisk();
+    if (loaded.migrated) {
+      throw new StoreCorruptError("Ari data requires migration. Reinitialize before writing it.");
+    }
+    return loaded.data;
+  }
+
+  private async loadFromDisk(): Promise<LoadedStoreData> {
     const source = await readFile(this.filePath, "utf8");
     let parsed: unknown;
     try {
@@ -549,8 +712,9 @@ export class AriJsonStore {
     } catch (cause) {
       throw new StoreCorruptError(`Ari data at '${this.filePath}' is not valid JSON.`, cause);
     }
-    validateData(parsed);
-    return parsed;
+    const migrated = migrateStoreData(parsed);
+    validateData(migrated.data);
+    return { ...migrated, source };
   }
 
   private async writeAtomic(data: AriStoreData): Promise<void> {
@@ -572,6 +736,13 @@ export class StoreNotFoundError extends Error {
   }
 }
 
+export class StoreConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreConflictError";
+  }
+}
+
 export class StoreCorruptError extends Error {
   constructor(message: string, cause?: unknown) {
     super(message, { cause });
@@ -581,8 +752,61 @@ export class StoreCorruptError extends Error {
 
 export const store = new AriJsonStore();
 
+interface MigratedStoreData {
+  data: AriStoreData;
+  migrated: boolean;
+}
+
+interface LoadedStoreData extends MigratedStoreData {
+  source: string;
+}
+
+function migrateStoreData(value: unknown): MigratedStoreData {
+  if (!isRecord(value)) throw new StoreCorruptError("Unsupported or missing Ari data version.");
+  if (value.version === 2) return { data: value as unknown as AriStoreData, migrated: false };
+  if (value.version !== 1) throw new StoreCorruptError("Unsupported Ari data version.");
+
+  const legacy = value as Record<string, unknown>;
+  const projects = requiredArray(legacy, "projects").map((item) => {
+    const project = requiredRecord(item, "project");
+    return {
+      ...project,
+      status: project.status === "archived" ? "archived" : "active",
+      ...(typeof project.pinnedAt === "string" ? { pinnedAt: project.pinnedAt } : {}),
+    };
+  });
+  const threads = requiredArray(legacy, "threads").map((item) => {
+    const thread = requiredRecord(item, "thread");
+    const temporary = thread.temporary === true;
+    return {
+      ...thread,
+      status: thread.status === "archived" ? "archived" : "active",
+      temporary,
+      ...(typeof thread.pinnedAt === "string" ? { pinnedAt: thread.pinnedAt } : {}),
+      ...(temporary && typeof thread.expiresAt === "string" ? { expiresAt: thread.expiresAt } : {}),
+    };
+  });
+
+  return {
+    data: {
+      ...legacy,
+      version: 2,
+      projects,
+      threads,
+      messages: requiredArray(legacy, "messages"),
+      runs: requiredArray(legacy, "runs"),
+      runTasks: requiredArray(legacy, "runTasks"),
+      runEvents: requiredArray(legacy, "runEvents"),
+      usageEntries: requiredArray(legacy, "usageEntries"),
+      providerStatuses: requiredArray(legacy, "providerStatuses"),
+      settings: structuredClone(DEFAULT_ARI_SETTINGS),
+    } as unknown as AriStoreData,
+    migrated: true,
+  };
+}
+
 function validateData(value: unknown): asserts value is AriStoreData {
-  if (!isRecord(value) || value.version !== 1) {
+  if (!isRecord(value) || value.version !== 2) {
     throw new StoreCorruptError("Unsupported or missing Ari data version.");
   }
   const arrays = [
@@ -595,11 +819,209 @@ function validateData(value: unknown): asserts value is AriStoreData {
     "usageEntries",
     "providerStatuses",
   ] as const;
-  for (const field of arrays) {
-    if (!Array.isArray(value[field])) {
-      throw new StoreCorruptError(`Ari data field '${field}' must be an array.`);
+  for (const field of arrays) requiredArray(value, field);
+  const data = value as unknown as AriStoreData;
+  validateSettings(data.settings);
+
+  const projectIds = new Set<string>();
+  let activeProjectCount = 0;
+  for (const item of data.projects) {
+    const project = requiredRecord(item, "project");
+    assertId(project.id, "project");
+    if (projectIds.has(project.id as string)) throw new StoreCorruptError("Duplicate project ID.");
+    projectIds.add(project.id as string);
+    if (project.status !== "active" && project.status !== "archived") {
+      throw new StoreCorruptError("Project status is invalid.");
+    }
+    if (project.status === "active") activeProjectCount += 1;
+  }
+  if (data.projects.length > 0 && activeProjectCount === 0) {
+    throw new StoreCorruptError("At least one active project is required.");
+  }
+
+  const threadIds = new Set<string>();
+  for (const item of data.threads) {
+    const thread = requiredRecord(item, "thread");
+    assertId(thread.id, "thread");
+    assertId(thread.projectId, "thread project");
+    if (!projectIds.has(thread.projectId as string)) throw new StoreCorruptError("Thread project is missing.");
+    if (threadIds.has(thread.id as string)) throw new StoreCorruptError("Duplicate thread ID.");
+    threadIds.add(thread.id as string);
+    if (thread.status !== "active" && thread.status !== "archived") {
+      throw new StoreCorruptError("Thread status is invalid.");
+    }
+    if (typeof thread.temporary !== "boolean") {
+      throw new StoreCorruptError("Thread temporary flag is invalid.");
+    }
+    if (thread.expiresAt !== undefined && typeof thread.expiresAt !== "string") {
+      throw new StoreCorruptError("Thread expiry is invalid.");
     }
   }
+
+  for (const item of data.messages) {
+    const message = requiredRecord(item, "message");
+    assertId(message.threadId, "message thread");
+    if (!threadIds.has(message.threadId as string)) throw new StoreCorruptError("Message thread is missing.");
+  }
+
+  const runIds = new Set<string>();
+  for (const item of data.runs) {
+    const run = requiredRecord(item, "run");
+    assertId(run.id, "run");
+    assertId(run.threadId, "run thread");
+    assertId(run.projectId, "run project");
+    if (!threadIds.has(run.threadId as string) || !projectIds.has(run.projectId as string)) {
+      throw new StoreCorruptError("Run reference is missing.");
+    }
+    const thread = data.threads.find((candidate) => candidate.id === run.threadId);
+    if (!thread || thread.projectId !== run.projectId) {
+      throw new StoreCorruptError("Run project and thread do not match.");
+    }
+    if (runIds.has(run.id as string)) throw new StoreCorruptError("Duplicate run ID.");
+    runIds.add(run.id as string);
+  }
+
+  const taskIds = new Set<string>();
+  for (const item of data.runTasks) {
+    const task = requiredRecord(item, "run task");
+    assertId(task.id, "run task");
+    assertId(task.runId, "run task run");
+    if (!runIds.has(task.runId as string)) throw new StoreCorruptError("Run task run is missing.");
+    if (taskIds.has(task.id as string)) throw new StoreCorruptError("Duplicate run task ID.");
+    taskIds.add(task.id as string);
+  }
+
+  for (const item of data.runEvents) {
+    const event = requiredRecord(item, "run event");
+    assertId(event.runId, "run event run");
+    if (!runIds.has(event.runId as string)) throw new StoreCorruptError("Run event run is missing.");
+  }
+
+  for (const item of data.usageEntries) {
+    const entry = requiredRecord(item, "usage entry");
+    if (entry.threadId !== undefined && (!isText(entry.threadId) || !threadIds.has(entry.threadId))) {
+      throw new StoreCorruptError("Usage thread reference is missing.");
+    }
+    if (entry.runId !== undefined && (!isText(entry.runId) || !runIds.has(entry.runId))) {
+      throw new StoreCorruptError("Usage run reference is missing.");
+    }
+    if (entry.taskId !== undefined && (!isText(entry.taskId) || !taskIds.has(entry.taskId))) {
+      throw new StoreCorruptError("Usage task reference is missing.");
+    }
+  }
+}
+
+function validateSettings(value: unknown): asserts value is AriSettings {
+  if (!isRecord(value)) throw new StoreCorruptError("Ari settings are missing.");
+  if (value.theme !== "system" && value.theme !== "light" && value.theme !== "dark") {
+    throw new StoreCorruptError("Ari theme setting is invalid.");
+  }
+  if (value.language !== "ko-KR" && value.language !== "en-US") {
+    throw new StoreCorruptError("Ari language setting is invalid.");
+  }
+  if (!isText(value.timezone)) throw new StoreCorruptError("Ari timezone setting is invalid.");
+  const accessibility = requiredRecord(value.accessibility, "accessibility settings");
+  const routing = requiredRecord(value.routing, "routing settings");
+  const usage = requiredRecord(value.usage, "usage settings");
+  const dataControls = requiredRecord(value.dataControls, "data control settings");
+  if (
+    typeof accessibility.reducedMotion !== "boolean" ||
+    typeof accessibility.highContrast !== "boolean" ||
+    !["normal", "large", "larger"].includes(String(accessibility.fontScale))
+  ) {
+    throw new StoreCorruptError("Ari accessibility settings are invalid.");
+  }
+  if (
+    !["auto", "local-first", "fast", "deep"].includes(String(routing.profile)) ||
+    typeof routing.localOnly !== "boolean"
+  ) {
+    throw new StoreCorruptError("Ari routing settings are invalid.");
+  }
+  if (!isNonNegativeFiniteNumber(usage.monthlyCostWarningUsd)) {
+    throw new StoreCorruptError("Ari usage settings are invalid.");
+  }
+  if (
+    !Number.isInteger(dataControls.temporaryChatRetentionHours) ||
+    !isNonNegativeFiniteNumber(dataControls.temporaryChatRetentionHours) ||
+    dataControls.temporaryChatRetentionHours > 24 * 365
+  ) {
+    throw new StoreCorruptError("Ari temporary chat retention is invalid.");
+  }
+}
+
+function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSettings {
+  const next: AriSettings = {
+    theme: patch.theme ?? current.theme,
+    language: patch.language ?? current.language,
+    timezone: patch.timezone?.trim() || current.timezone,
+    accessibility: {
+      ...current.accessibility,
+      ...patch.accessibility,
+    },
+    routing: {
+      ...current.routing,
+      ...patch.routing,
+    },
+    usage: {
+      ...current.usage,
+      ...patch.usage,
+    },
+    dataControls: {
+      ...current.dataControls,
+      ...patch.dataControls,
+    },
+  };
+  validateSettings(next);
+  return next;
+}
+
+function assertNoActiveRuns(data: AriStoreData, runIds: ReadonlySet<string>, message: string) {
+  if (data.runs.some((run) => runIds.has(run.id) && !isTerminalRun(run))) {
+    throw new StoreConflictError(message);
+  }
+}
+
+function isTerminalRun(run: WorkRun) {
+  return (
+    run.status === "completed" ||
+    run.status === "failed" ||
+    run.status === "cancelled" ||
+    run.status === "interrupted"
+  );
+}
+
+function removeThreadCascade(data: AriStoreData, threadId: string, runIds?: ReadonlySet<string>) {
+  const relatedRunIds = new Set(runIds ?? data.runs.filter((run) => run.threadId === threadId).map((run) => run.id));
+  const taskIds = new Set(
+    data.runTasks.filter((task) => relatedRunIds.has(task.runId)).map((task) => task.id),
+  );
+  data.threads = data.threads.filter((thread) => thread.id !== threadId);
+  data.messages = data.messages.filter((message) => message.threadId !== threadId);
+  data.runs = data.runs.filter((run) => !relatedRunIds.has(run.id));
+  data.runTasks = data.runTasks.filter((task) => !relatedRunIds.has(task.runId));
+  data.runEvents = data.runEvents.filter((event) => !relatedRunIds.has(event.runId));
+  anonymizeUsage(data, new Set([threadId]), relatedRunIds, taskIds);
+}
+
+function anonymizeUsage(
+  data: AriStoreData,
+  threadIds: ReadonlySet<string>,
+  runIds: ReadonlySet<string>,
+  taskIds: ReadonlySet<string> = new Set(),
+) {
+  for (const entry of data.usageEntries) {
+    if (entry.threadId && threadIds.has(entry.threadId)) entry.threadId = undefined;
+    if (entry.runId && runIds.has(entry.runId)) entry.runId = undefined;
+    if (entry.taskId && taskIds.has(entry.taskId)) entry.taskId = undefined;
+  }
+}
+
+function addHours(iso: string, hours: number) {
+  return new Date(new Date(iso).getTime() + hours * 60 * 60 * 1_000).toISOString();
+}
+
+function backupTimestamp() {
+  return isoNow().replace(/[:.]/g, "-");
 }
 
 function required<T>(value: T | undefined, entity: string, id: string): T {
@@ -624,6 +1046,29 @@ function byUpdatedDesc<T extends { updatedAt: string }>(left: T, right: T) {
 
 function isoNow() {
   return new Date().toISOString();
+}
+
+function requiredArray(value: Record<string, unknown>, field: string): unknown[] {
+  const candidate = value[field];
+  if (!Array.isArray(candidate)) throw new StoreCorruptError(`Ari data field '${field}' must be an array.`);
+  return candidate;
+}
+
+function requiredRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new StoreCorruptError(`Ari ${label} must be an object.`);
+  return value;
+}
+
+function assertId(value: unknown, label: string): asserts value is string {
+  if (!isText(value)) throw new StoreCorruptError(`Ari ${label} ID is invalid.`);
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

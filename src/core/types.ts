@@ -67,10 +67,13 @@ export interface Project {
   description: string;
   instructions: string;
   sensitivity: Sensitivity;
+  status: ProjectStatus;
+  pinnedAt?: IsoDateTime;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
 }
 
+export type ProjectStatus = "active" | "archived";
 export type ThreadStatus = "active" | "archived";
 
 export interface Thread {
@@ -79,6 +82,9 @@ export interface Thread {
   title: string;
   mode: RunMode;
   status: ThreadStatus;
+  pinnedAt?: IsoDateTime;
+  temporary: boolean;
+  expiresAt?: IsoDateTime;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   lastMessageAt?: IsoDateTime;
@@ -216,8 +222,38 @@ export interface ProviderStatus extends ProviderReadiness {
   checkedAt?: IsoDateTime;
 }
 
+export type ThemePreference = "system" | "light" | "dark";
+export type UiLanguage = "ko-KR" | "en-US";
+export type FontScale = "normal" | "large" | "larger";
+export type RoutingProfile = "auto" | "local-first" | "fast" | "deep";
+
+/**
+ * Safe, local UI preferences. Provider credentials and endpoint secrets are
+ * intentionally not represented here and must never be persisted in Ari data.
+ */
+export interface AriSettings {
+  theme: ThemePreference;
+  language: UiLanguage;
+  timezone: string;
+  accessibility: {
+    reducedMotion: boolean;
+    highContrast: boolean;
+    fontScale: FontScale;
+  };
+  routing: {
+    profile: RoutingProfile;
+    localOnly: boolean;
+  };
+  usage: {
+    monthlyCostWarningUsd: number;
+  };
+  dataControls: {
+    temporaryChatRetentionHours: number;
+  };
+}
+
 export interface AriStoreData {
-  version: 1;
+  version: 2;
   projects: Project[];
   threads: Thread[];
   messages: Message[];
@@ -226,4 +262,5 @@ export interface AriStoreData {
   runEvents: RunEvent[];
   usageEntries: UsageEntry[];
   providerStatuses: ProviderStatus[];
+  settings: AriSettings;
 }

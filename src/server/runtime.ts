@@ -318,6 +318,7 @@ export class AriRuntime {
   private async initializeOnce(): Promise<void> {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
+    await this.store.purgeExpiredTemporaryThreads();
   }
 }
 

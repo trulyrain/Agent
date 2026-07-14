@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -18,7 +18,11 @@ import type {
   ProviderDescriptor,
   ReadinessOptions,
 } from "./providers/types";
-import { AriJsonStore, StoreCorruptError } from "./store";
+import {
+  AriJsonStore,
+  StoreConflictError,
+  StoreCorruptError,
+} from "./store";
 
 const tempDirs: string[] = [];
 
@@ -98,6 +102,171 @@ describe("AriJsonStore", () => {
 
     await expect(store.snapshot()).rejects.toBeInstanceOf(StoreCorruptError);
     expect(await readFile(store.filePath, "utf8")).toBe(corrupt);
+  });
+
+  it("migrates a v1 file to v2 with a backup and preserves it across restart", async () => {
+    const { directory, filePath, source } = await createLegacyV1Store();
+    const store = new AriJsonStore({ dataDir: directory });
+
+    await store.initialize();
+
+    const migrated = await store.snapshot();
+    expect(migrated.version).toBe(2);
+    expect(migrated.projects[0]).toMatchObject({ status: "active" });
+    expect(migrated.threads[0]).toMatchObject({ temporary: false, status: "active" });
+    expect(migrated.settings).toMatchObject({
+      theme: "system",
+      routing: { profile: "auto", localOnly: false },
+      dataControls: { temporaryChatRetentionHours: 24 },
+    });
+    expect(store.lastMigrationBackupPath).toBeDefined();
+    expect(await readFile(store.lastMigrationBackupPath!, "utf8")).toBe(source);
+
+    const restarted = new AriJsonStore({ dataDir: directory });
+    await restarted.initialize();
+    expect((await restarted.snapshot()).version).toBe(2);
+    expect(restarted.lastMigrationBackupPath).toBeUndefined();
+    expect(await readFile(filePath, "utf8")).not.toBe(source);
+  });
+
+  it("fails closed for unknown schema versions without changing the original file", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-store-unknown-"));
+    tempDirs.push(directory);
+    const filePath = path.join(directory, "ari.json");
+    const source = JSON.stringify({ version: 999, projects: [] });
+    await writeFile(filePath, source, "utf8");
+
+    await expect(new AriJsonStore({ dataDir: directory }).initialize()).rejects.toBeInstanceOf(
+      StoreCorruptError,
+    );
+    expect(await readFile(filePath, "utf8")).toBe(source);
+  });
+
+  it("keeps the original v1 file when the migrated atomic write fails", async () => {
+    const { directory, filePath, source } = await createLegacyV1Store();
+    const store = new AriJsonStore({ dataDir: directory });
+    const writable = store as unknown as { writeAtomic: (data: unknown) => Promise<void> };
+    writable.writeAtomic = async () => {
+      throw new Error("simulated migration write failure");
+    };
+
+    await expect(store.initialize()).rejects.toThrow("simulated migration write failure");
+    expect(await readFile(filePath, "utf8")).toBe(source);
+    expect((await readdir(directory)).some((name) => name.includes("v1-backup"))).toBe(true);
+  });
+
+  it("moves a completed Work thread and all of its runs atomically", async () => {
+    const store = await createStore();
+    const [sourceProject] = await store.listProjects();
+    const targetProject = await store.createProject({ name: "Target" });
+    const thread = await store.createThread({ projectId: sourceProject.id, mode: "work" });
+    const run = await store.createRun({
+      projectId: sourceProject.id,
+      threadId: thread.id,
+      objective: "Move after completion",
+      status: "completed",
+    });
+
+    const moved = await store.updateThread(thread.id, { projectId: targetProject.id });
+
+    expect(moved.projectId).toBe(targetProject.id);
+    expect((await store.getRun(run.id))?.projectId).toBe(targetProject.id);
+  });
+
+  it("rejects moving or deleting a thread with active Work", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const targetProject = await store.createProject({ name: "Target" });
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Still running",
+      status: "awaiting_approval",
+    });
+
+    await expect(store.updateThread(thread.id, { projectId: targetProject.id })).rejects.toBeInstanceOf(
+      StoreConflictError,
+    );
+    await expect(store.deleteThread(thread.id)).rejects.toBeInstanceOf(StoreConflictError);
+  });
+
+  it("cascades a thread delete while retaining anonymized usage totals", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    const run = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Delete safely",
+      status: "completed",
+    });
+    const task = await store.createRunTask({
+      runId: run.id,
+      title: "Done",
+      description: "completed task",
+      role: "verifier",
+      status: "completed",
+    });
+    await store.appendMessage({ threadId: thread.id, role: "user", content: "delete me" });
+    await store.appendRunEvent({ runId: run.id, type: "run.completed" });
+    await store.appendUsage({
+      provider: "demo",
+      model: "demo-model",
+      inputTokens: 10,
+      outputTokens: 4,
+      totalTokens: 14,
+      estimatedCostUsd: 0.01,
+      threadId: thread.id,
+      runId: run.id,
+      taskId: task.id,
+    });
+
+    await store.deleteThread(thread.id);
+
+    const snapshot = await store.snapshot();
+    expect(snapshot.messages).toHaveLength(0);
+    expect(snapshot.runs).toHaveLength(0);
+    expect(snapshot.runTasks).toHaveLength(0);
+    expect(snapshot.runEvents).toHaveLength(0);
+    expect(snapshot.usageEntries).toMatchObject([{ totalTokens: 14, estimatedCostUsd: 0.01 }]);
+    expect(snapshot.usageEntries[0]).not.toHaveProperty("threadId");
+    expect(snapshot.usageEntries[0]).not.toHaveProperty("runId");
+    expect(snapshot.usageEntries[0]).not.toHaveProperty("taskId");
+  });
+
+  it("protects the last active project and purges expired temporary chats on startup", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    await expect(store.deleteProject(project.id)).rejects.toBeInstanceOf(StoreConflictError);
+
+    const temporary = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      temporary: true,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    });
+    const runtime = new AriRuntime({ store, gateway: new ProviderGateway([]) });
+    await runtime.initialize();
+
+    expect(await store.getThread(temporary.id)).toBeUndefined();
+  });
+
+  it("persists safe settings through a store restart", async () => {
+    const store = await createStore();
+    const settings = await store.updateSettings({
+      theme: "dark",
+      language: "en-US",
+      timezone: "Asia/Seoul",
+      accessibility: { highContrast: true, fontScale: "large" },
+      routing: { profile: "local-first", localOnly: true },
+      usage: { monthlyCostWarningUsd: 7.5 },
+      dataControls: { temporaryChatRetentionHours: 12 },
+    });
+    const restarted = new AriJsonStore({ dataDir: path.dirname(store.filePath) });
+    await restarted.initialize();
+
+    expect(await restarted.getSettings()).toEqual(settings);
   });
 
   it("atomically normalizes active work after restart and lets cancellation win", async () => {
@@ -350,4 +519,44 @@ function usageEntry(
     estimatedCostUsd,
     createdAt: new Date().toISOString(),
   };
+}
+
+async function createLegacyV1Store() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ari-store-v1-"));
+  tempDirs.push(directory);
+  const filePath = path.join(directory, "ari.json");
+  const now = "2026-07-14T00:00:00.000Z";
+  const source = JSON.stringify({
+    version: 1,
+    projects: [
+      {
+        id: "project-v1",
+        name: "Legacy",
+        description: "",
+        instructions: "",
+        sensitivity: "internal",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    threads: [
+      {
+        id: "thread-v1",
+        projectId: "project-v1",
+        title: "Legacy chat",
+        mode: "chat",
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    messages: [],
+    runs: [],
+    runTasks: [],
+    runEvents: [],
+    usageEntries: [],
+    providerStatuses: [],
+  });
+  await writeFile(filePath, source, "utf8");
+  return { directory, filePath, source };
 }
