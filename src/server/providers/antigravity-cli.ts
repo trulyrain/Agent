@@ -28,7 +28,7 @@ export class AntigravityCliProvider implements ModelProvider {
       const result = await run(this.config.executable, ["models"], this.workspaceRoot, 15_000);
       const models = result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       return { id: "antigravity", configured: true, ready: result.code === 0 && models.length > 0, models, reason: result.code === 0 ? undefined : redactText(result.stderr).slice(0, 300) };
-    } catch { return { id: "antigravity", configured: true, ready: false, reason: "Antigravity CLI diagnostics failed." }; }
+    } catch (error) { return { id: "antigravity", configured: true, ready: false, reason: redactText(error instanceof Error ? error.message : "Antigravity CLI diagnostics failed.").slice(0, 300) }; }
   }
 
   async complete(request: CompleteRequest) {
