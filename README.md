@@ -78,6 +78,12 @@ LOCAL_LLM_MODEL=<validated-model-id>
 
 위 값은 형식을 보여주는 자리표시자이며 실제 값이 아닙니다.
 
+테스트용으로 키를 디스크에 남기고 싶지 않다면 아래 스크립트를 사용합니다. 키는 실행 중인 PowerShell과 Ari 프로세스에만 존재하며 `.env.local`에는 쓰지 않습니다. 스크립트는 `/v1/models`에서 모델 ID를 확인한 뒤 선택한 모델로 Ari를 시작합니다.
+
+```powershell
+.\scripts\start-local-llm.ps1 -BaseUrl <approved-local-llm-url>
+```
+
 ### 2. 설치 및 실행
 
 ```powershell
