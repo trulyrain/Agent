@@ -7,7 +7,9 @@ param(
   [ValidateRange(1024, 65535)]
   [int] $Port = 3100,
   [string] $ChatPath = '/v1/chat/completions',
-  [string] $ModelsPath = '/v1/models'
+  [string] $ModelsPath = '/v1/models',
+  [bool] $EnableCodex = $true,
+  [string] $WorkspaceRoot = './storage/workspaces'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,7 +43,21 @@ try {
   $env:LOCAL_LLM_API_KEY = $apiKey
   $env:LOCAL_LLM_MODEL = $Model
 
-  Write-Host "Local LLM model '$Model' verified. Open http://127.0.0.1:$Port after startup."
+  if ($EnableCodex) {
+    if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
+      throw "Codex CLI를 찾을 수 없습니다. -EnableCodex `$false로 실행하거나 Codex CLI를 설치하세요."
+    }
+    $status = & codex login status 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $status -notmatch 'Logged in') {
+      throw "Codex CLI 로그인 상태를 확인하지 못했습니다. 'codex login' 후 다시 실행하세요."
+    }
+    $env:CODEX_WORKER_ENABLED = 'true'
+    $env:CODEX_EXECUTABLE = (Get-Command codex).Source
+    $env:CODEX_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
+  }
+
+  $workers = if ($EnableCodex) { 'Local LLM + Codex CLI' } else { 'Local LLM' }
+  Write-Host "$workers verified. Open http://127.0.0.1:$Port after startup."
   & .\node_modules\.bin\next.cmd dev -H 127.0.0.1 -p $Port
 } finally {
   if ($bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
