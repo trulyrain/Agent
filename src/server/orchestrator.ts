@@ -97,6 +97,7 @@ export interface ChatInput {
   sensitivity?: Sensitivity;
   history?: readonly ChatMessage[];
   preferredProvider?: ProviderId;
+  preferredModel?: string;
   policy?: RoutingPolicy;
   budgetUsd?: number;
   signal?: AbortSignal;
@@ -275,6 +276,7 @@ export class AriOrchestrator {
         mode: "chat",
         sensitivity,
         preferredProvider: input.preferredProvider,
+        preferredModel: input.preferredModel,
         policy: input.policy,
         budgetUsd: input.budgetUsd,
         estimatedInputTokens: estimateMessages(messages),

@@ -17,6 +17,7 @@ export interface RouteRequest {
   maxOutputTokens?: number;
   budgetUsd?: number;
   preferredProvider?: ProviderId;
+  preferredModel?: string;
   excludedProviders?: readonly ProviderId[];
   policy?: RoutingPolicy;
 }
@@ -130,7 +131,7 @@ export class DeterministicModelRouter {
     const reasons: string[] = [];
     const reject = (reason: string): RouteCandidate => ({
       providerId: descriptor.id,
-      model: descriptor.model,
+      model: request.preferredProvider === descriptor.id && request.preferredModel ? request.preferredModel : descriptor.model,
       eligible: false,
       reasons: [reason, ...reasons],
     });

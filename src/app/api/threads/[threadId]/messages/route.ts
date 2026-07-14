@@ -32,6 +32,7 @@ export async function POST(
     if (!project) throw new StoreNotFoundError("Project", thread.projectId);
     const existingMessages = await ariRuntime.store.listMessages(threadId);
     const sensitivity = resolveSensitivity(input.sensitivity, project.sensitivity);
+    const modelSelection = (await ariRuntime.store.getSettings()).modelSelection;
     let trustedSystemContext: string | undefined;
     let systemInfoFallback: string | undefined;
     if (requestsSystemInfo(input.content)) {
@@ -62,6 +63,8 @@ export async function POST(
           userMessage: input.content,
           sensitivity,
           preferredProvider: input.preferredProvider,
+          ...(modelSelection?.providerId ? { preferredProvider: modelSelection.providerId } : {}),
+          ...(modelSelection?.model ? { preferredModel: modelSelection.model } : {}),
           trustedSystemContext,
         });
         return NextResponse.json({

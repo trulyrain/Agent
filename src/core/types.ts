@@ -254,8 +254,9 @@ export interface AriSettings {
   };
   /** Read-only local tools only; an absent value keeps older v2 data on "ask". */
   localTools?: {
-    systemInfo: "ask" | "allow" | "deny";
+    systemInfo: "ask" | "auto" | "full" | "deny";
   };
+  modelSelection?: { providerId?: string; model?: string };
 }
 
 export interface AriStoreData {

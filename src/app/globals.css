@@ -28,7 +28,7 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
-body { font-family: Inter, Pretendard, "Noto Sans KR", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+body { font-family: Inter, Pretendard, "Noto Sans KR", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; font-size: 15px; }
 button, input, textarea { font: inherit; }
 button { color: inherit; }
 
@@ -56,17 +56,17 @@ button { color: inherit; }
 .new-task kbd { margin-left: auto; color: var(--muted-2); font-size: 10px; font-weight: 500; }
 .primary-nav { padding: 0 8px 10px; border-bottom: 1px solid var(--line); }
 .nav-row, .project-row, .conversation-row { border: 0; background: transparent; cursor: pointer; width: 100%; display: flex; align-items: center; text-align: left; color: #4f4f4b; }
-.nav-row { gap: 10px; height: 34px; padding: 0 9px; border-radius: 7px; font-size: 12px; }
+.nav-row { gap: 10px; height: 38px; padding: 0 9px; border-radius: 7px; font-size: 14px; }
 .nav-row:hover { background: rgba(0,0,0,.045); color: var(--text); }
 .sidebar-section { padding: 13px 8px 0; }
 .section-heading { height: 25px; padding: 0 6px 0 8px; display: flex; align-items: center; justify-content: space-between; color: #898984; text-transform: uppercase; letter-spacing: .055em; font-size: 9.5px; font-weight: 700; }
-.project-row { height: 34px; border-radius: 7px; padding: 0 8px; gap: 8px; font-size: 12px; }
+.project-row { height: 38px; border-radius: 7px; padding: 0 8px; gap: 8px; font-size: 14px; }
 .project-row > span:nth-child(2) { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .project-row:hover, .project-row.active { background: #e8e8e5; color: var(--text); }
 .folder-glyph { width: 22px; height: 22px; border-radius: 5px; display: grid; place-items: center; background: #e2e0fa; color: var(--purple); }
 .conversations-section { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: 10px; }
 .conversation-list { overflow: auto; }
-.conversation-row { gap: 8px; height: 31px; padding: 0 9px; border-radius: 7px; font-size: 11.5px; }
+.conversation-row { gap: 8px; height: 34px; padding: 0 9px; border-radius: 7px; font-size: 13px; }
 .conversation-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-row:hover, .conversation-row.active { background: #e8e8e5; color: var(--text); }
 .empty-list { color: var(--muted-2); font-size: 11px; padding: 2px 9px; }
@@ -113,7 +113,7 @@ button { color: inherit; }
 .message-meta strong { font-size: 11.5px; }
 .message-meta time { color: var(--muted-2); font-size: 9.5px; margin-top: 1px; }
 .message-meta span { margin-left: auto; color: var(--muted-2); background: var(--surface-soft); border-radius: 4px; padding: 2px 5px; font-size: 8.5px; }
-.message-content { white-space: pre-wrap; line-height: 1.75; font-size: 13px; color: #343431; overflow-wrap: anywhere; }
+.message-content { white-space: pre-wrap; line-height: 1.75; font-size: 15px; color: #343431; overflow-wrap: anywhere; }
 .message.user .message-content { background: #f0f0ed; padding: 12px 14px; border-radius: 4px 13px 13px 13px; display: inline-block; }
 .thinking { height: 30px; display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; }
 .thinking span { width: 4px; height: 4px; border-radius: 50%; background: var(--purple); animation: pulse 1.2s infinite; }
@@ -158,7 +158,7 @@ button { color: inherit; }
 .composer-wrap { position: absolute; z-index: 4; bottom: 0; left: 0; right: 0; padding: 20px max(24px, calc((100% - 740px) / 2)) 11px; background: linear-gradient(to top, #fbfbfa 72%, rgba(251,251,250,0)); }
 .composer { min-height: 93px; background: white; border: 1px solid #d8d8d4; border-radius: 14px; padding: 13px 13px 9px; box-shadow: 0 7px 30px rgba(0,0,0,.075); }
 .composer:focus-within { border-color: #b9b4dd; box-shadow: 0 7px 30px rgba(0,0,0,.075), 0 0 0 2px rgba(105,87,232,.08); }
-.composer textarea { border: 0; outline: 0; resize: none; width: 100%; min-height: 34px; max-height: 120px; background: transparent; font-size: 12.5px; color: var(--text); }
+.composer textarea { border: 0; outline: 0; resize: none; width: 100%; min-height: 34px; max-height: 120px; background: transparent; font-size: 15px; color: var(--text); }
 .composer textarea::placeholder { color: #aaa9a4; }
 .composer-footer { display: flex; align-items: center; justify-content: space-between; }
 .composer-tools { display: flex; align-items: center; gap: 3px; }

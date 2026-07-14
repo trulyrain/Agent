@@ -45,6 +45,7 @@ export type AriSettingsUpdate = Partial<{
   usage: Partial<AriSettings["usage"]>;
   dataControls: Partial<AriSettings["dataControls"]>;
   localTools: Partial<NonNullable<AriSettings["localTools"]>>;
+  modelSelection: Partial<NonNullable<AriSettings["modelSelection"]>>;
 }>;
 type MessageCreate = Pick<Message, "threadId" | "role" | "content"> &
   Partial<Omit<Message, "id" | "threadId" | "role" | "content" | "createdAt" | "updatedAt">>;
@@ -87,6 +88,7 @@ export const DEFAULT_ARI_SETTINGS: AriSettings = {
     temporaryChatRetentionHours: 24,
   },
   localTools: { systemInfo: "ask" },
+  modelSelection: {},
 };
 
 export interface RecoveryNormalizationResult {
@@ -977,7 +979,7 @@ function validateSettings(value: unknown): asserts value is AriSettings {
   if (
     value.localTools !== undefined &&
     (!isRecord(value.localTools) ||
-      !["ask", "allow", "deny"].includes(String(value.localTools.systemInfo)))
+      !["ask", "auto", "full", "deny"].includes(String(value.localTools.systemInfo)))
   ) {
     throw new StoreCorruptError("Ari local tool settings are invalid.");
   }
@@ -1010,6 +1012,7 @@ function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSetti
         current.localTools?.systemInfo ??
         DEFAULT_ARI_SETTINGS.localTools!.systemInfo,
     },
+    modelSelection: { ...current.modelSelection, ...patch.modelSelection },
   };
   validateSettings(next);
   return next;

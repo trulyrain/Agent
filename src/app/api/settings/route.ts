@@ -34,9 +34,10 @@ const settingsPatchSchema = z
       .partial()
       .optional(),
     localTools: z
-      .object({ systemInfo: z.enum(["ask", "allow", "deny"]).optional() })
+      .object({ systemInfo: z.enum(["ask", "auto", "full", "deny"]).optional() })
       .strict()
       .optional(),
+    modelSelection: z.object({ providerId: z.string().trim().min(1).max(60).optional(), model: z.string().trim().min(1).max(160).optional() }).strict().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "변경할 설정 값을 입력하세요.");

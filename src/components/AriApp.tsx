@@ -130,7 +130,7 @@ interface ProviderUsageView {
 }
 
 interface SettingsView {
-  localTools?: { systemInfo: "ask" | "allow" | "deny" };
+  localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
 }
 
 interface BootstrapState {
@@ -372,7 +372,7 @@ export function AriApp() {
     }
   }
 
-  async function setSystemInfoPermission(permission: "ask" | "allow" | "deny") {
+  async function setSystemInfoPermission(permission: "ask" | "auto" | "full" | "deny") {
     try {
       const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
         method: "PATCH",
@@ -621,12 +621,12 @@ export function AriApp() {
                   PC 정보
                   <select
                     value={state.settings?.localTools?.systemInfo ?? "ask"}
-                    onChange={(event) => void setSystemInfoPermission(event.target.value as "ask" | "allow" | "deny")}
+                    onChange={(event) => void setSystemInfoPermission(event.target.value as "ask" | "auto" | "full" | "deny")}
                     aria-label="PC 정보 조회 권한"
                   >
-                    <option value="ask">매번 승인</option>
-                    <option value="allow">허용</option>
-                    <option value="deny">차단</option>
+                    <option value="ask">승인 요청</option>
+                    <option value="auto">나 대신 승인</option>
+                    <option value="full">전체 권한</option>
                   </select>
                 </label>
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
