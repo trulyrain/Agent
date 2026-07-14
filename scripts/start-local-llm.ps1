@@ -94,6 +94,9 @@ try {
     $env:CODEX_WORKER_ENABLED = 'true'
     $env:CODEX_EXECUTABLE = (Get-Command codex).Source
     $env:CODEX_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
+    # Current account-visible Codex model IDs; update this list after selecting models in `codex /model`.
+    $env:CODEX_WORKER_MODELS = 'gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5,gpt-5.4,gpt-5.4-mini'
+    $env:CODEX_WORKER_MODEL = 'gpt-5.6-sol'
     # Explicitly authorized by this single-user installation: internal projects
     # may use the ChatGPT-authenticated Codex CLI worker. Confidential stays blocked.
     $env:CODEX_MAX_SENSITIVITY = 'internal'

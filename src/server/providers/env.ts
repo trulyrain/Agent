@@ -34,6 +34,11 @@ function optionalSecret(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function modelList(value: string | undefined, fallback: string[] = []): string[] {
+  const models = (value ?? "").split(",").map((model) => model.trim()).filter(Boolean);
+  return models.length ? [...new Set(models)] : fallback;
+}
+
 export function readProviderEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): ProviderEnvironment {
@@ -79,6 +84,7 @@ export function readProviderEnvironment(
       enabled: booleanValue(env.CODEX_WORKER_ENABLED, false),
       executable: env.CODEX_EXECUTABLE?.trim() || "codex",
       model: optionalSecret(env.CODEX_WORKER_MODEL),
+      models: modelList(env.CODEX_WORKER_MODELS),
       workspaceRoot: env.CODEX_WORKSPACE_ROOT?.trim() || "./storage/workspaces",
       timeoutMs: positiveInteger(env.CODEX_WORKER_TIMEOUT_MS, 600_000),
       maxSensitivity: sensitivityValue(env.CODEX_MAX_SENSITIVITY, "public"),

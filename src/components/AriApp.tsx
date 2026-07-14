@@ -324,7 +324,12 @@ export function AriApp() {
   const selectedProvider = selectableProviders.find(
     (provider) => provider.id === state.settings?.modelSelection?.providerId,
   ) ?? selectableProviders[0];
-  const selectedModel = state.settings?.modelSelection?.model ?? selectedProvider?.model;
+  const selectedProviderModels = selectedProvider
+    ? Array.from(new Set([...(selectedProvider.models ?? []), selectedProvider.model].filter(Boolean)))
+    : [];
+  const selectedModel = state.settings?.modelSelection?.model && selectedProviderModels.includes(state.settings.modelSelection.model)
+    ? state.settings.modelSelection.model
+    : selectedProvider?.model;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });

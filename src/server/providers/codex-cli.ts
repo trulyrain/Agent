@@ -37,7 +37,7 @@ export class CodexCliProvider implements ModelProvider {
     this.descriptor = {
       id: "codex",
       label: "Codex CLI specialist",
-      model: config.model || "codex-default",
+      model: config.model || config.models[0] || "codex-default",
       remote: true,
       costClass: 1,
       maxSensitivity: config.maxSensitivity,
@@ -73,7 +73,7 @@ export class CodexCliProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: true,
-        models: [this.descriptor.model],
+        models: this.config.models.length ? this.config.models : [this.descriptor.model],
       };
     }
     try {
@@ -91,7 +91,7 @@ export class CodexCliProvider implements ModelProvider {
           result.code === 0
             ? undefined
             : `Codex exited with code ${result.code}: ${redactText(result.stderr).slice(0, 300)}`,
-        models: [this.descriptor.model],
+        models: this.config.models.length ? this.config.models : [this.descriptor.model],
       };
     } catch (error) {
       return {

@@ -108,6 +108,7 @@ export interface ProviderEnvironment {
     enabled: boolean;
     executable: string;
     model?: string;
+    models: string[];
     workspaceRoot: string;
     timeoutMs: number;
     maxSensitivity: Sensitivity;
