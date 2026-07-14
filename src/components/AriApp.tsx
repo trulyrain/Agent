@@ -8,6 +8,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   CircleDashed,
   Clock3,
   FileText,
@@ -278,6 +279,7 @@ export function AriApp() {
   const [pendingSystemApproval, setPendingSystemApproval] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelProviderId, setModelProviderId] = useState<string>();
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [projectMenuId, setProjectMenuId] = useState<string>();
   const [renamingProject, setRenamingProject] = useState<ProjectView>();
@@ -756,26 +758,24 @@ export function AriApp() {
                   <button
                     type="button"
                     className="composer-pill model-pill"
-                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); }}
+                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); setModelProviderId(selectedProvider?.id); }}
                     aria-expanded={modelsOpen}
                     aria-haspopup="menu"
                   ><Bot size={15} />{selectedModel ?? "자동 선택"}<ChevronDown size={14} /></button>
                   {modelsOpen && (
                     <div className="composer-popover model-popover" role="menu" aria-label="모델 설정">
-                      <div className="popover-title"><span>모델</span><small>{selectedModel ?? "자동 선택"}</small></div>
+                      <div className="popover-title"><span>모델 제공자</span><small>{selectedProvider?.label ?? "자동 선택"}</small></div>
                       <div className="model-options">
-                        {selectableProviders.map((provider) => {
-                          const models = Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean)));
-                          const supportsChat = provider.roles?.includes("main") ?? true;
-                          return <section className="provider-model-group" key={provider.id}>
-                            <div><strong>{provider.label}</strong><small>{supportsChat ? "서버에서 Chat에 사용 가능" : "전문 Agent 전용"}</small></div>
-                            {models.map((model) => <button key={`${provider.id}-${model}`} type="button" disabled={!supportsChat} title={supportsChat ? undefined : "이 Provider는 현재 전문 Agent 작업에서만 사용합니다."} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}>
-                              <span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}
-                            </button>)}
-                          </section>;
-                        })}
+                        {selectableProviders.map((provider) => <button key={provider.id} type="button" className={`provider-choice ${provider.id === modelProviderId ? "selected" : ""}`} onMouseEnter={() => setModelProviderId(provider.id)} onFocus={() => setModelProviderId(provider.id)} onClick={() => setModelProviderId(provider.id)}><span>{provider.label}</span><ChevronRight size={16} /></button>)}
                         {selectableProviders.length === 0 && <p className="empty-list">연결된 모델이 없습니다. 실행 패널에서 연결 점검을 해주세요.</p>}
                       </div>
+                      {modelProviderId && (() => {
+                        const provider = selectableProviders.find((item) => item.id === modelProviderId);
+                        if (!provider) return null;
+                        const models = Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean)));
+                        const supportsChat = provider.roles?.includes("main") ?? true;
+                        return <div className="model-submenu"><div><strong>{provider.label}</strong><small>{supportsChat ? "사용 가능한 모델" : "전문 Agent 전용"}</small></div>{models.map((model) => <button key={model} type="button" disabled={!supportsChat} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}><span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}</button>)}</div>;
+                      })()}
                       <div className="popover-static-row"><span>추론 강도</span><small>Provider 기본값 사용</small></div>
                       <div className="popover-static-row"><span>속도</span><small>Provider 기본값 사용</small></div>
                       {selectableProviders[0] && <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button>}
