@@ -33,6 +33,10 @@ const settingsPatchSchema = z
       .strict()
       .partial()
       .optional(),
+    localTools: z
+      .object({ systemInfo: z.enum(["ask", "allow", "deny"]).optional() })
+      .strict()
+      .optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "변경할 설정 값을 입력하세요.");

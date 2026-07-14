@@ -4,6 +4,7 @@ import { z } from "zod";
 import { apiError, titleFromMessage } from "@/server/http";
 import { ariRuntime, resolveSensitivity } from "@/server/runtime";
 import { StoreNotFoundError } from "@/server/store";
+import { readSystemInfo, requestsSystemInfo, summarizeSystemInfo } from "@/server/tools/system-info";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -12,6 +13,7 @@ const messageSchema = z.object({
   content: z.string().trim().min(1, "메시지를 입력하세요.").max(100_000),
   sensitivity: z.string().optional(),
   preferredProvider: z.string().max(60).optional(),
+  toolApproval: z.literal("system.info").optional(),
 });
 
 export async function POST(
@@ -30,26 +32,57 @@ export async function POST(
     if (!project) throw new StoreNotFoundError("Project", thread.projectId);
     const existingMessages = await ariRuntime.store.listMessages(threadId);
     const sensitivity = resolveSensitivity(input.sensitivity, project.sensitivity);
+    let trustedSystemContext: string | undefined;
+    let systemInfoFallback: string | undefined;
+    if (requestsSystemInfo(input.content)) {
+      const permission = (await ariRuntime.store.getSettings()).localTools?.systemInfo ?? "ask";
+      if (permission === "deny") {
+        return NextResponse.json({ error: "PC information access is disabled in local tool settings." }, { status: 403 });
+      }
+      if (permission === "ask" && input.toolApproval !== "system.info") {
+        return NextResponse.json(
+          { error: "PC information access requires approval.", code: "local_tool_approval_required", tool: "system.info" },
+          { status: 409 },
+        );
+      }
+      const info = await readSystemInfo();
+      trustedSystemContext = `Verified local server system information (read-only): ${JSON.stringify(info)}. Use only these facts; do not claim access beyond this data.`;
+      systemInfoFallback = summarizeSystemInfo(info);
+    }
 
     if (existingMessages.length === 0) {
       await ariRuntime.store.updateThread(thread.id, { title: titleFromMessage(input.content) });
     }
 
     if (thread.mode === "chat") {
-      const result = await ariRuntime.orchestrator.chat({
-        projectId: project.id,
-        threadId: thread.id,
-        userMessage: input.content,
-        sensitivity,
-        preferredProvider: input.preferredProvider,
-      });
-      return NextResponse.json({
-        mode: "chat",
-        message: result.message,
-        provider: result.response.provider,
-        model: result.response.model,
-        route: result.route,
-      });
+      try {
+        const result = await ariRuntime.orchestrator.chat({
+          projectId: project.id,
+          threadId: thread.id,
+          userMessage: input.content,
+          sensitivity,
+          preferredProvider: input.preferredProvider,
+          trustedSystemContext,
+        });
+        return NextResponse.json({
+          mode: "chat",
+          message: result.message,
+          provider: result.response.provider,
+          model: result.response.model,
+          route: result.route,
+        });
+      } catch (error) {
+        if (!systemInfoFallback) throw error;
+        const message = await ariRuntime.store.appendMessage({
+          threadId: thread.id,
+          role: "assistant",
+          content: systemInfoFallback,
+          status: "completed",
+          provider: "server-tool",
+          model: "system.info",
+        });
+        return NextResponse.json({ mode: "chat", message, provider: "server-tool", model: "system.info" });
+      }
     }
 
     const userMessage = await ariRuntime.store.appendMessage({

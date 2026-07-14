@@ -165,6 +165,8 @@ button { color: inherit; }
 .composer-tools button { height: 28px; border: 0; background: transparent; border-radius: 7px; display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; padding: 0 7px; font-size: 9.5px; }
 .composer-tools button:hover { background: var(--surface-soft); color: var(--text); }
 .composer-tools .attach-button { width: 28px; padding: 0; justify-content: center; }
+.composer-tools button:disabled { cursor: not-allowed; opacity: .5; }
+.local-tool-setting { display: flex; align-items: center; gap: 5px; padding-left: 7px; color: var(--muted); font-size: 9px; }.local-tool-setting select { max-width: 84px; height: 24px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--text); font-size: 9px; }
 .work-hint { color: var(--purple); font-size: 8.5px; padding-left: 7px; display: flex; align-items: center; gap: 4px; }
 .send-button { width: 31px; height: 31px; border-radius: 9px; border: 0; color: white; background: #252528; display: grid; place-items: center; cursor: pointer; }
 .send-button:disabled { background: #dfdfdc; color: #aaa; cursor: default; }

@@ -31,6 +31,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccessibleDialog } from "./AccessibleDialog";
 
 type Mode = "chat" | "work";
 type RunStatus =
@@ -128,12 +129,17 @@ interface ProviderUsageView {
   estimatedCostUsd: number;
 }
 
+interface SettingsView {
+  localTools?: { systemInfo: "ask" | "allow" | "deny" };
+}
+
 interface BootstrapState {
   projects: ProjectView[];
   threads: ThreadView[];
   messages: MessageView[];
   runs: RunView[];
   providers: ProviderView[];
+  settings?: SettingsView;
   usage?: {
     requests?: number;
     inputTokens?: number;
@@ -210,6 +216,10 @@ function cleanError(error: unknown) {
   return error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";
 }
 
+function requestsSystemInfo(content: string) {
+  return /(?:pc|컴퓨터|시스템).{0,12}(?:정보|사양)|(?:cpu|ram|gpu).{0,12}(?:정보|사양)|현재.{0,12}(?:pc|컴퓨터).{0,12}(?:정보|사양)/i.test(content);
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...init,
@@ -258,6 +268,7 @@ export function AriApp() {
   const [projectName, setProjectName] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [diagnosingProviders, setDiagnosingProviders] = useState(false);
+  const [pendingSystemApproval, setPendingSystemApproval] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadState = useCallback(async (quiet = false) => {
@@ -319,10 +330,20 @@ export function AriApp() {
     return result.thread;
   }
 
-  async function sendMessage(event?: FormEvent) {
+  async function sendMessage(event?: FormEvent, toolApproval?: "system.info") {
     event?.preventDefault();
     const content = composer.trim();
     if (!content || sending) return;
+    const systemInfoRequested = mode === "chat" && requestsSystemInfo(content);
+    const permission = state.settings?.localTools?.systemInfo ?? "ask";
+    if (systemInfoRequested && permission === "deny") {
+      setError("PC 정보 조회는 채팅 권한 설정에서 차단되어 있습니다.");
+      return;
+    }
+    if (systemInfoRequested && permission === "ask" && toolApproval !== "system.info") {
+      setPendingSystemApproval(true);
+      return;
+    }
     setSending(true);
     setError(undefined);
     setComposer("");
@@ -339,7 +360,7 @@ export function AriApp() {
       setState((current) => ({ ...current, messages: [...current.messages, optimistic] }));
       await requestJson(`/api/threads/${thread.id}/messages`, {
         method: "POST",
-        body: JSON.stringify({ content, sensitivity: "normal" }),
+        body: JSON.stringify({ content, sensitivity: "normal", ...(toolApproval ? { toolApproval } : {}) }),
       });
       setActiveThreadId(thread.id);
       await loadState(true);
@@ -348,6 +369,18 @@ export function AriApp() {
       await loadState(true);
     } finally {
       setSending(false);
+    }
+  }
+
+  async function setSystemInfoPermission(permission: "ask" | "allow" | "deny") {
+    try {
+      const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ localTools: { systemInfo: permission } }),
+      });
+      setState((current) => ({ ...current, settings: result.settings }));
+    } catch (settingsError) {
+      setError(cleanError(settingsError));
     }
   }
 
@@ -582,8 +615,20 @@ export function AriApp() {
             />
             <div className="composer-footer">
               <div className="composer-tools">
-                <button type="button" className="attach-button" aria-label="첨부 옵션"><Plus size={17} /></button>
-                <button type="button"><FileText size={15} /> 파일</button>
+                <button type="button" className="attach-button" aria-label="첨부 옵션" disabled title="파일 첨부는 Phase 3에서 지원됩니다."><Plus size={17} /></button>
+                <button type="button" disabled title="파일 도구는 Phase 3에서 지원됩니다."><FileText size={15} /> 파일</button>
+                <label className="local-tool-setting">
+                  PC 정보
+                  <select
+                    value={state.settings?.localTools?.systemInfo ?? "ask"}
+                    onChange={(event) => void setSystemInfoPermission(event.target.value as "ask" | "allow" | "deny")}
+                    aria-label="PC 정보 조회 권한"
+                  >
+                    <option value="ask">매번 승인</option>
+                    <option value="allow">허용</option>
+                    <option value="deny">차단</option>
+                  </select>
+                </label>
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
               </div>
               <button className="send-button" type="submit" disabled={!composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
@@ -689,6 +734,17 @@ export function AriApp() {
           <div className="search-results"><p>최근 대화</p>{projectThreads.slice(0, 5).map((thread) => <button key={thread.id} onClick={() => { setActiveThreadId(thread.id); setMode(thread.mode); setSearchOpen(false); }}><MessageSquareText size={15} />{thread.title}</button>)}</div>
           </div>
         </div>
+      )}
+      {pendingSystemApproval && (
+        <AccessibleDialog title="PC 정보 조회 승인" onClose={() => setPendingSystemApproval(false)}>
+          <div className="modal-icon"><ShieldCheck size={21} /></div>
+          <h2>PC 정보 조회를 허용할까요?</h2>
+          <p>서버가 내 PC에서 OS, CPU, 메모리, GPU, 디스크 여유 공간만 읽습니다. 파일, 환경 변수, 개인 계정 정보는 읽지 않습니다.</p>
+          <div className="modal-actions">
+            <button type="button" onClick={() => setPendingSystemApproval(false)}>거절</button>
+            <button className="primary" type="button" onClick={() => { setPendingSystemApproval(false); void sendMessage(undefined, "system.info"); }}>허용하고 실행</button>
+          </div>
+        </AccessibleDialog>
       )}
     </main>
   );
