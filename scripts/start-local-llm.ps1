@@ -94,6 +94,9 @@ try {
     $env:CODEX_WORKER_ENABLED = 'true'
     $env:CODEX_EXECUTABLE = (Get-Command codex).Source
     $env:CODEX_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
+    # Explicitly authorized by this single-user installation: internal projects
+    # may use the ChatGPT-authenticated Codex CLI worker. Confidential stays blocked.
+    $env:CODEX_MAX_SENSITIVITY = 'internal'
   }
 
   if ($EnableAntigravity) {
