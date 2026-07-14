@@ -1,7 +1,5 @@
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)]
-  [ValidatePattern('^https://')]
   [string] $BaseUrl,
   [string] $Model,
   [ValidateRange(1024, 65535)]
@@ -15,14 +13,28 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-PersistedValue([string] $Name) {
+  $value = [Environment]::GetEnvironmentVariable($Name, 'Process')
+  if ([string]::IsNullOrWhiteSpace($value)) { $value = [Environment]::GetEnvironmentVariable($Name, 'User') }
+  if ([string]::IsNullOrWhiteSpace($value)) { $value = [Environment]::GetEnvironmentVariable($Name, 'Machine') }
+  return $value
+}
+
 function Join-ProviderUrl([string] $Base, [string] $Path) {
   return "$($Base.TrimEnd('/'))/$($Path.TrimStart('/'))"
 }
 
-$secureKey = Read-Host -Prompt 'Local LLM API key (not displayed or saved)' -AsSecureString
-$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
+$apiKey = Get-PersistedValue 'ARI_LOCAL_LLM_API_KEY'
+if ([string]::IsNullOrWhiteSpace($BaseUrl)) { $BaseUrl = Get-PersistedValue 'ARI_LOCAL_LLM_BASE_URL' }
+if ([string]::IsNullOrWhiteSpace($Model)) { $Model = Get-PersistedValue 'ARI_LOCAL_LLM_MODEL' }
+if ([string]::IsNullOrWhiteSpace($BaseUrl) -or $BaseUrl -notmatch '^https://') { throw 'Set ARI_LOCAL_LLM_BASE_URL or pass -BaseUrl with an HTTPS URL.' }
+$bstr = [IntPtr]::Zero
 try {
-  $apiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+  if ([string]::IsNullOrWhiteSpace($apiKey)) {
+    $secureKey = Read-Host -Prompt 'Local LLM API key (not displayed or saved)' -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
+    $apiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+  }
   if ([string]::IsNullOrWhiteSpace($apiKey)) { throw 'A non-empty API key is required.' }
 
   $headers = @{ Authorization = "Bearer $apiKey" }
