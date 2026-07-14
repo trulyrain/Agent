@@ -139,6 +139,9 @@ export class DeterministicModelRouter {
     if (!options.ready) {
       return reject(options.readinessReason || "Provider is not ready.");
     }
+    if (request.preferredProvider && request.preferredProvider !== descriptor.id) {
+      return reject("A different Provider was selected by the user.");
+    }
     if (options.excluded) return reject("Provider was explicitly excluded.");
     if (options.suppressDemo) return reject("Demo is disabled while a real provider is ready.");
     if (policy === "local-only" && descriptor.remote) {

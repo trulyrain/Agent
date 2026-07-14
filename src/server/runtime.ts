@@ -118,6 +118,7 @@ export class AriRuntime {
           model: descriptor.model,
           detail: safeReason ?? "Provider is not configured.",
           costClass: descriptor.costClass,
+          roles: [...descriptor.roles],
         };
       }
 
@@ -132,6 +133,7 @@ export class AriRuntime {
           model: descriptor.model,
           detail: safeReason ?? "Provider is currently unavailable.",
           costClass: descriptor.costClass,
+          roles: [...descriptor.roles],
           latencyMs: persisted?.latencyMs,
           checkedAt: persisted?.checkedAt,
         };
@@ -150,6 +152,7 @@ export class AriRuntime {
           model: descriptor.model,
           detail: `Temporarily paused after repeated failures. Retry in about ${retryInSeconds}s.`,
           costClass: descriptor.costClass,
+          roles: [...descriptor.roles],
           latencyMs: persisted?.latencyMs,
           checkedAt: persisted?.checkedAt,
         };
@@ -168,6 +171,7 @@ export class AriRuntime {
           model: descriptor.model,
           detail: sanitizeProviderDetail(persisted.detail ?? persisted.reason),
           costClass: descriptor.costClass,
+          roles: [...descriptor.roles],
         };
       }
 
@@ -181,12 +185,31 @@ export class AriRuntime {
         model: descriptor.model,
         detail: "Configured; explicit connection diagnostics have not run yet.",
         costClass: descriptor.costClass,
+        roles: [...descriptor.roles],
       };
     });
   }
 
   async diagnoseProviders(): Promise<ProviderStatus[]> {
     await this.initialize();
+    return this.diagnoseProvidersInternal();
+  }
+
+  async assertSelectableModel(providerId: string, model: string): Promise<void> {
+    const provider = (await this.providerStatuses()).find((item) => item.id === providerId);
+    if (!provider?.configured || !provider.available) {
+      throw new StoreConflictError("선택한 Provider는 현재 서버에서 사용할 수 없습니다.");
+    }
+    if (!provider.roles?.includes("main")) {
+      throw new StoreConflictError("선택한 Provider는 Chat 모델로 사용할 수 없습니다.");
+    }
+    const models = provider.models?.length ? provider.models : provider.model ? [provider.model] : [];
+    if (!models.includes(model)) {
+      throw new StoreConflictError("선택한 모델은 서버가 확인한 Provider 모델 목록에 없습니다.");
+    }
+  }
+
+  private async diagnoseProvidersInternal(): Promise<ProviderStatus[]> {
     const descriptors = this.gateway.descriptors();
     return Promise.all(
       descriptors.map(async (descriptor) => {
@@ -232,6 +255,7 @@ export class AriRuntime {
               ? "Connection diagnostics succeeded."
               : "Provider diagnostics failed."),
           costClass: descriptor.costClass,
+          roles: [...descriptor.roles],
           latencyMs,
           checkedAt: new Date().toISOString(),
         };
@@ -345,6 +369,7 @@ export class AriRuntime {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
     await this.store.purgeExpiredTemporaryThreads();
+    await this.diagnoseProvidersInternal();
   }
 }
 

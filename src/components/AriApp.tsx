@@ -17,6 +17,7 @@ import {
   Menu,
   MessageSquareText,
   MoreHorizontal,
+  Pencil,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -27,6 +28,8 @@ import {
   Sparkles,
   Square,
   Waypoints,
+  Pin,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -116,6 +119,7 @@ interface ProviderView {
   status: ProviderHealth;
   model?: string;
   models?: string[];
+  roles?: string[];
   reason?: string;
   detail?: string;
   costClass?: number | string;
@@ -133,6 +137,7 @@ interface ProviderUsageView {
 interface SettingsView {
   localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
   modelSelection?: { providerId?: string; model?: string };
+  ui?: { lastActiveProjectId?: string };
 }
 
 interface BootstrapState {
@@ -274,6 +279,10 @@ export function AriApp() {
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [projectMenuId, setProjectMenuId] = useState<string>();
+  const [renamingProject, setRenamingProject] = useState<ProjectView>();
+  const [renameValue, setRenameValue] = useState("");
+  const [deletingProject, setDeletingProject] = useState<ProjectView>();
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadState = useCallback(async (quiet = false) => {
@@ -284,7 +293,7 @@ export function AriApp() {
       setActiveProjectId((current) =>
         current && next.projects.some((project) => project.id === current)
           ? current
-          : next.projects[0]?.id,
+          : next.projects.find((project) => project.id === next.settings?.ui?.lastActiveProjectId)?.id ?? next.projects[0]?.id,
       );
       setActiveThreadId((current) =>
         current && next.threads.some((thread) => thread.id === current) ? current : undefined,
@@ -411,10 +420,61 @@ export function AriApp() {
     }
   }
 
+  async function selectProject(projectId: string) {
+    setPermissionsOpen(false);
+    setModelsOpen(false);
+    setProjectMenuId(undefined);
+    setActiveProjectId(projectId);
+    setActiveThreadId(undefined);
+    try {
+      const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ ui: { lastActiveProjectId: projectId } }),
+      });
+      setState((current) => ({ ...current, settings: result.settings }));
+    } catch (settingsError) {
+      setError(cleanError(settingsError));
+    }
+  }
+
+  async function updateProject(projectId: string, body: Record<string, unknown>) {
+    const result = await requestJson<{ project: ProjectView }>(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    setState((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === result.project.id ? { ...project, ...result.project } : project),
+    }));
+    return result.project;
+  }
+
+  async function renameProject(event: FormEvent) {
+    event.preventDefault();
+    if (!renamingProject || !renameValue.trim()) return;
+    try {
+      await updateProject(renamingProject.id, { name: renameValue.trim() });
+      setRenamingProject(undefined);
+    } catch (projectError) {
+      setError(cleanError(projectError));
+    }
+  }
+
+  async function deleteProject() {
+    if (!deletingProject) return;
+    try {
+      await requestJson(`/api/projects/${deletingProject.id}`, { method: "DELETE" });
+      setDeletingProject(undefined);
+      await loadState(true);
+    } catch (projectError) {
+      setError(cleanError(projectError));
+    }
+  }
+
   function selectThread(thread: ThreadView) {
     setPermissionsOpen(false);
     setModelsOpen(false);
-    setActiveProjectId(thread.projectId);
+    void selectProject(thread.projectId);
     setActiveThreadId(thread.id);
     setMode(thread.mode);
   }
@@ -470,8 +530,7 @@ export function AriApp() {
         method: "POST",
         body: JSON.stringify({ name: projectName.trim() }),
       });
-      setActiveProjectId(result.project.id);
-      setActiveThreadId(undefined);
+      await selectProject(result.project.id);
       setProjectName("");
       setProjectDialog(false);
       await loadState(true);
@@ -523,19 +582,36 @@ export function AriApp() {
                 <div className={`project-row ${project.id === activeProjectId ? "active" : ""}`}>
                   <button
                     className="project-name-button"
-                    onClick={() => { setActiveProjectId(project.id); setActiveThreadId(undefined); }}
+                    onClick={() => void selectProject(project.id)}
                   >
                     <span className="folder-glyph"><Folder size={15} /></span>
                     <span>{project.name}</span>
                   </button>
                   <button
-                    className={`project-expand ${expandedProjects[project.id] !== false ? "expanded" : ""}`}
-                    onClick={() => setExpandedProjects((current) => ({ ...current, [project.id]: current[project.id] === false }))}
-                    aria-label={`${project.name} 대화 ${expandedProjects[project.id] !== false ? "접기" : "펼치기"}`}
-                    aria-expanded={expandedProjects[project.id] !== false}
+                    className={`project-expand ${expandedProjects[project.id] === true ? "expanded" : ""}`}
+                    onClick={() => setExpandedProjects((current) => ({ ...current, [project.id]: current[project.id] !== true }))}
+                    aria-label={`${project.name} 대화 ${expandedProjects[project.id] === true ? "접기" : "펼치기"}`}
+                    aria-expanded={expandedProjects[project.id] === true}
                   ><ChevronDown size={15} /></button>
+                  <div className="project-menu-anchor">
+                    <button
+                      className="project-menu-trigger"
+                      onClick={() => setProjectMenuId((current) => current === project.id ? undefined : project.id)}
+                      aria-label={`${project.name} 프로젝트 메뉴`}
+                      aria-expanded={projectMenuId === project.id}
+                      aria-haspopup="menu"
+                    ><MoreHorizontal size={16} /></button>
+                    {projectMenuId === project.id && (
+                      <div className="project-menu" role="menu" aria-label={`${project.name} 설정`}>
+                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { pinned: true }); setProjectMenuId(undefined); }}><Pin size={16} />프로젝트 고정</button>
+                        <button type="button" role="menuitem" onClick={() => { setRenameValue(project.name); setRenamingProject(project); setProjectMenuId(undefined); }}><Pencil size={16} />프로젝트 이름 변경</button>
+                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { archived: true }); setProjectMenuId(undefined); }}><Archive size={16} />작업 보관</button>
+                        <button type="button" role="menuitem" className="danger" onClick={() => { setDeletingProject(project); setProjectMenuId(undefined); }}><Trash2 size={16} />제거하기</button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-                {expandedProjects[project.id] !== false && (
+                {expandedProjects[project.id] === true && (
                   <div className="project-conversation-list">
                     {state.threads.filter((thread) => thread.projectId === project.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread) => (
                       <button
@@ -688,11 +764,16 @@ export function AriApp() {
                     <div className="composer-popover model-popover" role="menu" aria-label="모델 설정">
                       <div className="popover-title"><span>모델</span><small>{selectedModel ?? "자동 선택"}</small></div>
                       <div className="model-options">
-                        {selectableProviders.flatMap((provider) => Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean))).map((model) => (
-                          <button key={`${provider.id}-${model}`} type="button" className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}>
-                            <span>{provider.label}</span><strong>{model}</strong>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}
-                          </button>
-                        )))}
+                        {selectableProviders.map((provider) => {
+                          const models = Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean)));
+                          const supportsChat = provider.roles?.includes("main") ?? true;
+                          return <section className="provider-model-group" key={provider.id}>
+                            <div><strong>{provider.label}</strong><small>{supportsChat ? "서버에서 Chat에 사용 가능" : "전문 Agent 전용"}</small></div>
+                            {models.map((model) => <button key={`${provider.id}-${model}`} type="button" disabled={!supportsChat} title={supportsChat ? undefined : "이 Provider는 현재 전문 Agent 작업에서만 사용합니다."} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}>
+                              <span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}
+                            </button>)}
+                          </section>;
+                        })}
                         {selectableProviders.length === 0 && <p className="empty-list">연결된 모델이 없습니다. 실행 패널에서 연결 점검을 해주세요.</p>}
                       </div>
                       <div className="popover-static-row"><span>추론 강도</span><small>Provider 기본값 사용</small></div>
@@ -797,6 +878,27 @@ export function AriApp() {
             <div className="modal-actions"><button type="button" onClick={() => setProjectDialog(false)}>취소</button><button className="primary" type="submit">프로젝트 만들기</button></div>
           </form>
         </div>
+      )}
+
+      {renamingProject && (
+        <AccessibleDialog title="프로젝트 이름 변경" onClose={() => setRenamingProject(undefined)}>
+          <form onSubmit={renameProject}>
+            <div className="modal-icon"><Pencil size={21} /></div>
+            <h2>프로젝트 이름 변경</h2>
+            <p>이 프로젝트의 기존 대화와 Work 기록은 그대로 유지됩니다.</p>
+            <label>프로젝트 이름<input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={80} /></label>
+            <div className="modal-actions"><button type="button" onClick={() => setRenamingProject(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+          </form>
+        </AccessibleDialog>
+      )}
+
+      {deletingProject && (
+        <AccessibleDialog title="프로젝트 제거 확인" onClose={() => setDeletingProject(undefined)}>
+          <div className="modal-icon"><Trash2 size={21} /></div>
+          <h2>프로젝트를 제거할까요?</h2>
+          <p>프로젝트의 대화와 완료된 Work 기록이 함께 삭제됩니다. 실행 중인 Work가 있거나 마지막 활성 프로젝트라면 서버가 삭제를 거절합니다.</p>
+          <div className="modal-actions"><button type="button" onClick={() => setDeletingProject(undefined)}>취소</button><button className="danger-button" type="button" onClick={() => void deleteProject()}>제거하기</button></div>
+        </AccessibleDialog>
       )}
 
       {searchOpen && (

@@ -38,6 +38,7 @@ const settingsPatchSchema = z
       .strict()
       .optional(),
     modelSelection: z.object({ providerId: z.string().trim().min(1).max(60).optional(), model: z.string().trim().min(1).max(160).optional() }).strict().optional(),
+    ui: z.object({ lastActiveProjectId: z.string().uuid().optional() }).strict().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "변경할 설정 값을 입력하세요.");
@@ -74,6 +75,11 @@ export async function PATCH(request: Request) {
           },
         ]);
       }
+    }
+    const current = await ariRuntime.store.getSettings();
+    const modelSelection = { ...current.modelSelection, ...input.modelSelection };
+    if (input.modelSelection && modelSelection.providerId && modelSelection.model) {
+      await ariRuntime.assertSelectableModel(modelSelection.providerId, modelSelection.model);
     }
     const settings = await ariRuntime.store.updateSettings(input);
     return NextResponse.json({ settings }, { headers: { "cache-control": "no-store" } });

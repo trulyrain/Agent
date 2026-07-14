@@ -220,6 +220,7 @@ export interface ProviderStatus extends ProviderReadiness {
   model?: string;
   detail?: string;
   costClass?: number | string;
+  roles?: Role[];
   latencyMs?: number;
   checkedAt?: IsoDateTime;
 }
@@ -257,6 +258,7 @@ export interface AriSettings {
     systemInfo: "ask" | "auto" | "full" | "deny";
   };
   modelSelection?: { providerId?: string; model?: string };
+  ui?: { lastActiveProjectId?: string };
 }
 
 export interface AriStoreData {

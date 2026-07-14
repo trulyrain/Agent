@@ -46,6 +46,7 @@ export type AriSettingsUpdate = Partial<{
   dataControls: Partial<AriSettings["dataControls"]>;
   localTools: Partial<NonNullable<AriSettings["localTools"]>>;
   modelSelection: Partial<NonNullable<AriSettings["modelSelection"]>>;
+  ui: Partial<NonNullable<AriSettings["ui"]>>;
 }>;
 type MessageCreate = Pick<Message, "threadId" | "role" | "content"> &
   Partial<Omit<Message, "id" | "threadId" | "role" | "content" | "createdAt" | "updatedAt">>;
@@ -89,6 +90,7 @@ export const DEFAULT_ARI_SETTINGS: AriSettings = {
   },
   localTools: { systemInfo: "ask" },
   modelSelection: {},
+  ui: {},
 };
 
 export interface RecoveryNormalizationResult {
@@ -991,6 +993,13 @@ function validateSettings(value: unknown): asserts value is AriSettings {
   ) {
     throw new StoreCorruptError("Ari model selection settings are invalid.");
   }
+  if (
+    value.ui !== undefined &&
+    (!isRecord(value.ui) ||
+      (value.ui.lastActiveProjectId !== undefined && !isText(value.ui.lastActiveProjectId)))
+  ) {
+    throw new StoreCorruptError("Ari UI settings are invalid.");
+  }
 }
 
 function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSettings {
@@ -1021,6 +1030,7 @@ function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSetti
         DEFAULT_ARI_SETTINGS.localTools!.systemInfo,
     },
     modelSelection: { ...current.modelSelection, ...patch.modelSelection },
+    ui: { ...current.ui, ...patch.ui },
   };
   validateSettings(next);
   return next;
