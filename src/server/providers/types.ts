@@ -8,7 +8,7 @@ import type {
   Sensitivity,
 } from "@/core/types";
 
-export type ProviderId = "local" | "openai" | "gemini" | "codex" | "demo" | (string & {});
+export type ProviderId = "local" | "openai" | "gemini" | "codex" | "antigravity" | "demo" | (string & {});
 
 export type ProviderCapability =
   | "text"
@@ -111,6 +111,13 @@ export interface ProviderEnvironment {
     workspaceRoot: string;
     timeoutMs: number;
     maxSensitivity: Sensitivity;
+  };
+  antigravity: {
+    enabled: boolean;
+    executable: string;
+    model?: string;
+    workspaceRoot: string;
+    timeoutMs: number;
   };
   demo: {
     enabled: boolean;

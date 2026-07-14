@@ -83,6 +83,13 @@ export function readProviderEnvironment(
       timeoutMs: positiveInteger(env.CODEX_WORKER_TIMEOUT_MS, 600_000),
       maxSensitivity: sensitivityValue(env.CODEX_MAX_SENSITIVITY, "public"),
     },
+    antigravity: {
+      enabled: booleanValue(env.ANTIGRAVITY_WORKER_ENABLED, false),
+      executable: env.ANTIGRAVITY_EXECUTABLE?.trim() || "agy",
+      model: optionalSecret(env.ANTIGRAVITY_WORKER_MODEL),
+      workspaceRoot: env.ANTIGRAVITY_WORKSPACE_ROOT?.trim() || "./storage/workspaces",
+      timeoutMs: positiveInteger(env.ANTIGRAVITY_WORKER_TIMEOUT_MS, 600_000),
+    },
     demo: {
       enabled: booleanValue(env.ARI_DEMO_MODE, false),
     },

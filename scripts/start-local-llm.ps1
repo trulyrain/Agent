@@ -9,6 +9,7 @@ param(
   [string] $ChatPath = '/v1/chat/completions',
   [string] $ModelsPath = '/v1/models',
   [bool] $EnableCodex = $true,
+  [bool] $EnableAntigravity = $true,
   [string] $WorkspaceRoot = './storage/workspaces'
 )
 
@@ -56,7 +57,20 @@ try {
     $env:CODEX_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
   }
 
-  $workers = if ($EnableCodex) { 'Local LLM + Codex CLI' } else { 'Local LLM' }
+  if ($EnableAntigravity) {
+    $agyPath = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+    if (-not (Test-Path $agyPath)) { throw "Antigravity CLI를 찾을 수 없습니다. -EnableAntigravity `$false로 실행하거나 설치하세요." }
+    $agyModels = @(& $agyPath models 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($agyModels.Count -eq 0) { throw 'Antigravity CLI 모델 목록을 확인하지 못했습니다. 먼저 agy에 로그인하세요.' }
+    $env:ANTIGRAVITY_WORKER_ENABLED = 'true'
+    $env:ANTIGRAVITY_EXECUTABLE = $agyPath
+    $env:ANTIGRAVITY_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
+    $env:ANTIGRAVITY_WORKER_MODEL = $agyModels[0].Trim()
+  }
+
+  $workers = 'Local LLM'
+  if ($EnableCodex) { $workers += ' + Codex CLI' }
+  if ($EnableAntigravity) { $workers += ' + Antigravity CLI' }
   Write-Host "$workers verified. Open http://127.0.0.1:$Port after startup."
   & .\node_modules\.bin\next.cmd dev -H 127.0.0.1 -p $Port
 } finally {

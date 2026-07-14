@@ -1,4 +1,5 @@
 import { CodexCliProvider } from "./codex-cli";
+import { AntigravityCliProvider } from "./antigravity-cli";
 import { DemoProvider } from "./demo";
 import { readProviderEnvironment } from "./env";
 import { ProviderGateway } from "./gateway";
@@ -13,6 +14,7 @@ export * from "./local-openai-compatible";
 export * from "./openai-responses";
 export * from "./gemini-native";
 export * from "./codex-cli";
+export * from "./antigravity-cli";
 export * from "./demo";
 export { parseJsonText } from "./utils";
 
@@ -25,6 +27,7 @@ export function createProviderGateway(
     new OpenAIResponsesProvider(config.openai),
     new GeminiNativeProvider(config.gemini),
     new CodexCliProvider(config.codex),
+    new AntigravityCliProvider(config.antigravity),
     new DemoProvider(config.demo),
   ]);
 }
