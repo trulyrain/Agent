@@ -84,6 +84,8 @@ LOCAL_LLM_MODEL=<validated-model-id>
 .\scripts\start-local-llm.ps1 -BaseUrl <approved-local-llm-url>
 ```
 
+이 스크립트는 기존 Demo 개발 서버와 충돌하지 않도록 `http://127.0.0.1:3100`에서 시작합니다. 다른 포트가 필요하면 `-Port`를 지정합니다.
+
 ### 2. 설치 및 실행
 
 ```powershell

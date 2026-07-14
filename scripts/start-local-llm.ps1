@@ -4,6 +4,8 @@ param(
   [ValidatePattern('^https://')]
   [string] $BaseUrl,
   [string] $Model,
+  [ValidateRange(1024, 65535)]
+  [int] $Port = 3100,
   [string] $ChatPath = '/v1/chat/completions',
   [string] $ModelsPath = '/v1/models'
 )
@@ -39,8 +41,8 @@ try {
   $env:LOCAL_LLM_API_KEY = $apiKey
   $env:LOCAL_LLM_MODEL = $Model
 
-  Write-Host "Local LLM model '$Model' verified. Starting Ari in this process only."
-  & npm.cmd run dev
+  Write-Host "Local LLM model '$Model' verified. Open http://127.0.0.1:$Port after startup."
+  & .\node_modules\.bin\next.cmd dev -H 127.0.0.1 -p $Port
 } finally {
   if ($bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
   Remove-Variable apiKey -ErrorAction SilentlyContinue
