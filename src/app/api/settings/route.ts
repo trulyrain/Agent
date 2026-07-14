@@ -1,0 +1,78 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+
+import { apiError } from "@/server/http";
+import { ariRuntime } from "@/server/runtime";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const settingsPatchSchema = z
+  .object({
+    theme: z.enum(["system", "light", "dark"]).optional(),
+    language: z.enum(["ko-KR", "en-US"]).optional(),
+    timezone: z.string().trim().min(1).max(100).optional(),
+    accessibility: z
+      .object({
+        reducedMotion: z.boolean().optional(),
+        highContrast: z.boolean().optional(),
+        fontScale: z.enum(["normal", "large", "larger"]).optional(),
+      })
+      .strict()
+      .optional(),
+    routing: z
+      .object({
+        profile: z.enum(["auto", "local-first", "fast", "deep"]).optional(),
+        localOnly: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    usage: z.object({ monthlyCostWarningUsd: z.number().finite().min(0).max(1_000_000) }).strict().partial().optional(),
+    dataControls: z
+      .object({ temporaryChatRetentionHours: z.number().int().min(0).max(24 * 365) })
+      .strict()
+      .partial()
+      .optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, "변경할 설정 값을 입력하세요.");
+
+export async function GET() {
+  try {
+    await ariRuntime.initialize();
+    const [settings, providers] = await Promise.all([
+      ariRuntime.store.getSettings(),
+      ariRuntime.providerStatuses(),
+    ]);
+    return NextResponse.json(
+      { settings, providers },
+      { headers: { "cache-control": "no-store" } },
+    );
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
+export async function PATCH(request: Request) {
+  try {
+    await ariRuntime.initialize();
+    const input = settingsPatchSchema.parse(await request.json());
+    if (input.timezone) {
+      try {
+        Intl.DateTimeFormat("en-US", { timeZone: input.timezone });
+      } catch {
+        throw new z.ZodError([
+          {
+            code: "custom",
+            path: ["timezone"],
+            message: "유효한 IANA timezone을 입력하세요.",
+          },
+        ]);
+      }
+    }
+    const settings = await ariRuntime.store.updateSettings(input);
+    return NextResponse.json({ settings }, { headers: { "cache-control": "no-store" } });
+  } catch (error) {
+    return apiError(error);
+  }
+}

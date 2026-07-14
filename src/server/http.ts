@@ -3,7 +3,7 @@ import { ZodError } from "zod";
 
 import { NoEligibleProviderError } from "./router";
 import { redactText } from "./security";
-import { StoreNotFoundError } from "./store";
+import { StoreConflictError, StoreNotFoundError, StoreValidationError } from "./store";
 
 export function apiError(error: unknown) {
   if (error instanceof ZodError) {
@@ -14,6 +14,12 @@ export function apiError(error: unknown) {
   }
   if (error instanceof StoreNotFoundError) {
     return NextResponse.json({ error: error.message }, { status: 404 });
+  }
+  if (error instanceof StoreConflictError) {
+    return NextResponse.json({ error: error.message }, { status: 409 });
+  }
+  if (error instanceof StoreValidationError) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
   }
   if (error instanceof NoEligibleProviderError) {
     return NextResponse.json(

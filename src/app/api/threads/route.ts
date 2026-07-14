@@ -10,6 +10,7 @@ const createThreadSchema = z.object({
   projectId: z.string().min(1),
   mode: z.enum(["chat", "work"]),
   title: z.string().trim().max(120).optional(),
+  temporary: z.boolean().optional(),
 });
 
 export async function POST(request: Request) {

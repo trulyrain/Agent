@@ -15,7 +15,7 @@ import {
 import { createProviderGateway, type ProviderGateway } from "./providers";
 import { DeterministicModelRouter } from "./router";
 import { redactText } from "./security";
-import { AriJsonStore, store } from "./store";
+import { AriJsonStore, StoreConflictError, StoreNotFoundError, store } from "./store";
 
 export interface EnrichedRun extends WorkRun {
   tasks: RunTask[];
@@ -282,6 +282,15 @@ export class AriRuntime {
       feedback,
     });
     return result.run;
+  }
+
+  async reviseRun(runId: string, feedback: string): Promise<WorkRun> {
+    const current = await this.store.getRun(runId);
+    if (!current) throw new StoreNotFoundError("Work run", runId);
+    if (current.status !== "awaiting_approval") {
+      throw new StoreConflictError("Only a Work plan awaiting approval can be revised.");
+    }
+    return (await this.orchestrator.reviseWork({ runId, feedback })).run;
   }
 
   async cancelRun(runId: string): Promise<WorkRun> {

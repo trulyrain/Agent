@@ -135,6 +135,18 @@ export interface ApproveWorkInput {
   signal?: AbortSignal;
 }
 
+export interface ReviseWorkInput {
+  runId: string;
+  feedback: string;
+  signal?: AbortSignal;
+}
+
+export interface ReviseWorkResult {
+  run: WorkRun;
+  plan: WorkPlan;
+  route: RoutingDecision;
+}
+
 export interface SpecialistResult {
   taskId: string;
   role: Role;
@@ -409,6 +421,110 @@ export class AriOrchestrator {
         this.activeExecutions.delete(input.runId);
       }
     }
+  }
+
+  /** Replans an unapproved Work run without starting specialist execution. */
+  async reviseWork(input: ReviseWorkInput): Promise<ReviseWorkResult> {
+    const runtime = await this.runtimeWork(input.runId);
+    const previous = runtime.run;
+    const feedback = input.feedback.trim();
+    if (previous.status !== "awaiting_approval") {
+      throw new Error(`Work '${previous.id}' cannot be revised from status '${previous.status}'.`);
+    }
+    if (!feedback) throw new Error("Plan revision feedback is required.");
+    const revision = numericMetadata(previous.metadata?.planRevision) + 1;
+    await this.event(previous.id, {
+      type: "run.plan_revision_requested",
+      label: `Plan revision ${revision} requested`,
+      message: feedback.slice(0, 500),
+      data: { revision },
+    });
+    const messages: ChatMessage[] = [
+      {
+        role: "system",
+        content:
+          "Revise the proposed Work plan using the user feedback. Return only the requested JSON. " +
+          "Use 1-8 specialist tasks, keep independent tasks dependency-free, and use only researcher, coder, analyst, or verifier roles.",
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          objective: previous.objective,
+          previousPlan: previous.plan,
+          feedback,
+        }),
+      },
+    ];
+    let invoked: InvokeResult;
+    let plan: WorkPlan;
+    try {
+      invoked = await this.invoke({
+        request: {
+          messages,
+          role: "planner",
+          mode: "work",
+          sensitivity: previous.sensitivity,
+          responseFormat: "json",
+          schema: PLAN_SCHEMA,
+          maxOutputTokens: 4_000,
+          signal: input.signal,
+        },
+        route: {
+          role: "planner",
+          mode: "work",
+          sensitivity: previous.sensitivity,
+          requiredCapabilities: ["json"],
+          preferredProvider: runtime.options.preferredProvider,
+          policy: runtime.options.policy,
+          budgetUsd: runtime.options.budgetUsd,
+          estimatedInputTokens: estimateMessages(messages),
+          maxOutputTokens: 4_000,
+        },
+        context: { threadId: previous.threadId, runId: previous.id },
+      });
+      plan = validatePlan(parseJsonText<unknown>(invoked.response.text));
+    } catch (error) {
+      await this.event(previous.id, {
+        type: "run.updated",
+        label: "Plan revision failed",
+        message: errorMessage(error),
+        data: { revision },
+      });
+      throw error;
+    }
+
+    const now = new Date().toISOString();
+    for (const [planTaskId, stored] of runtime.storedTasks) {
+      if (stored.status === "pending" || stored.status === "queued") {
+        await this.updateStoredTask(runtime, planTaskId, {
+          status: "cancelled",
+          completedAt: now,
+          metadata: { ...(stored.metadata ?? {}), supersededByPlanRevision: revision },
+        });
+      }
+    }
+    runtime.run = await this.updateRun(previous.id, {
+      plan,
+      status: "awaiting_approval",
+      provider: invoked.response.provider,
+      model: invoked.response.model,
+      metadata: {
+        ...(previous.metadata ?? {}),
+        planRevision: revision,
+        lastPlanFeedback: feedback.slice(0, 4_000),
+      },
+    });
+    runtime.storedTasks = new Map();
+    for (const task of plan.tasks) {
+      const stored = await this.createTask(runtime.run, task);
+      runtime.storedTasks.set(task.id, stored);
+    }
+    await this.event(previous.id, {
+      type: "run.plan_revised",
+      label: `Plan revised; approval required (revision ${revision})`,
+      data: { revision, taskCount: plan.tasks.length },
+    });
+    return { run: runtime.run, plan, route: invoked.route };
   }
 
   private async approveWorkOnce(input: ApproveWorkInput): Promise<ApproveWorkResult> {
@@ -1077,6 +1193,10 @@ function runtimeMetadata(input: PlanWorkInput): Record<string, JsonValue> {
     budgetUsd: input.budgetUsd,
     workspaceDir: input.workspaceDir,
   });
+}
+
+function numericMetadata(value: JsonValue | undefined) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
 }
 
 function optionsFromMetadata(

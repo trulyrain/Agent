@@ -16,6 +16,12 @@ import type {
   UsageEntry,
   WorkRun,
 } from "@/core/types";
+import {
+  exportProject,
+  exportThread,
+  materializeImport,
+  type AriExportBundle,
+} from "./data-transfer";
 
 type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity">> &
   Pick<Project, "name">;
@@ -640,6 +646,18 @@ export class AriJsonStore {
     return structuredClone((await this.snapshot()).settings);
   }
 
+  async exportProject(projectId: string): Promise<AriExportBundle> {
+    return exportProject(await this.snapshot(), projectId);
+  }
+
+  async exportThread(threadId: string): Promise<AriExportBundle> {
+    return exportThread(await this.snapshot(), threadId);
+  }
+
+  async importBundle(bundle: AriExportBundle) {
+    return this.mutate((data) => materializeImport(data, bundle));
+  }
+
   async updateSettings(patch: AriSettingsUpdate): Promise<AriSettings> {
     return this.mutate((data) => {
       data.settings = mergeSettings(data.settings, patch);
@@ -740,6 +758,13 @@ export class StoreConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "StoreConflictError";
+  }
+}
+
+export class StoreValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreValidationError";
   }
 }
 

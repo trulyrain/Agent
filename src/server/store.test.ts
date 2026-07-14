@@ -23,6 +23,7 @@ import {
   StoreConflictError,
   StoreCorruptError,
 } from "./store";
+import { prepareImport } from "./data-transfer";
 
 const tempDirs: string[] = [];
 
@@ -267,6 +268,35 @@ describe("AriJsonStore", () => {
     await restarted.initialize();
 
     expect(await restarted.getSettings()).toEqual(settings);
+  });
+
+  it("previews validated exports and imports them with new IDs atomically", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "chat", title: "Export me" });
+    await store.appendMessage({ threadId: thread.id, role: "user", content: "portable message" });
+    const bundle = await store.exportThread(thread.id);
+    const { preview, bundle: validated } = prepareImport(bundle);
+    const before = await store.snapshot();
+
+    expect(preview).toMatchObject({ scope: "thread", remapsIds: true, counts: { threads: 1, messages: 1 } });
+    const imported = await store.importBundle(validated);
+    const after = await store.snapshot();
+
+    expect(imported.project.id).not.toBe(project.id);
+    expect(after.projects).toHaveLength(before.projects.length + 1);
+    expect(after.threads.some((candidate) => candidate.id === thread.id)).toBe(true);
+    expect(after.threads.some((candidate) => candidate.projectId === imported.project.id)).toBe(true);
+    expect(after.messages.some((candidate) => candidate.content === "portable message")).toBe(true);
+  });
+
+  it("rejects an invalid import before it can write data", async () => {
+    const store = await createStore();
+    const before = await readFile(store.filePath, "utf8");
+
+    expect(() => prepareImport({ format: "ari-export/v1" })).toThrow();
+
+    expect(await readFile(store.filePath, "utf8")).toBe(before);
   });
 
   it("atomically normalizes active work after restart and lets cancellation win", async () => {
