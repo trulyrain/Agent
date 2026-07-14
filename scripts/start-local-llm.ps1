@@ -80,8 +80,15 @@ try {
     if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
       throw "Codex CLI를 찾을 수 없습니다. -EnableCodex `$false로 실행하거나 Codex CLI를 설치하세요."
     }
-    $status = & codex login status 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -or $status -notmatch 'Logged in') {
+    $previousPreference = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      $status = & codex login status 2>&1 | Out-String
+      $codexExitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $previousPreference
+    }
+    if ($codexExitCode -ne 0 -or $status -notmatch 'Logged in') {
       throw "Codex CLI 로그인 상태를 확인하지 못했습니다. 'codex login' 후 다시 실행하세요."
     }
     $env:CODEX_WORKER_ENABLED = 'true'
