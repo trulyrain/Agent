@@ -42,8 +42,9 @@ export class CodexCliProvider implements ModelProvider {
       costClass: 1,
       maxSensitivity: config.maxSensitivity,
       capabilities: new Set(["text", "json", "workspace"]),
-      roles: new Set(["coder", "verifier"]),
+      roles: new Set(["main", "coder", "verifier"]),
       qualityByRole: {
+        main: 88,
         coder: 100,
         verifier: 94,
       },
@@ -103,11 +104,11 @@ export class CodexCliProvider implements ModelProvider {
   }
 
   async complete(request: CompleteRequest) {
-    if (request.role !== "coder" && request.role !== "verifier") {
+    if (request.role !== "main" && request.role !== "coder" && request.role !== "verifier") {
       throw new ProviderError({
         provider: this.descriptor.id,
         code: "unsupported_role",
-        message: `Codex CLI is restricted to coder and verifier roles, not '${request.role}'.`,
+        message: `Codex CLI supports Chat, coder, and verifier roles, not '${request.role}'.`,
       });
     }
     const cwd = this.safeWorkspace(request.workspaceDir);
@@ -123,6 +124,7 @@ export class CodexCliProvider implements ModelProvider {
       });
     }
 
+    const prompt = codexPrompt(request);
     const args = [
       "exec",
       "--json",
@@ -130,21 +132,19 @@ export class CodexCliProvider implements ModelProvider {
       "--color",
       "never",
       "--sandbox",
-      "workspace-write",
+      "read-only",
       "--skip-git-repo-check",
       "-C",
       cwd,
       ...(model ? ["--model", model] : []),
-      "-",
+      prompt,
     ];
-    const prompt = codexPrompt(request);
     let result: ProcessResult;
     try {
       result = await runProcess({
         executable: this.config.executable,
         args,
         cwd,
-        input: prompt,
         timeoutMs: this.config.timeoutMs,
         signal: request.signal,
       });
@@ -218,6 +218,7 @@ function codexPrompt(request: CompleteRequest): string {
   return [
     `You are Ari's ${request.role} specialist working inside the provided workspace.`,
     "Stay within the requested task. Never seek or reveal secrets.",
+    "This run is read-only. Do not modify files, execute side-effecting actions, or claim that you did.",
     request.responseFormat === "json"
       ? "Return the final answer as valid JSON only."
       : "Return a concise final answer with completed work and verification.",
