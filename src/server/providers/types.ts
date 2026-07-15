@@ -4,6 +4,7 @@ import type {
   ModelUsage,
   ProviderReadiness,
   Role,
+  ReasoningEffort,
   RunMode,
   Sensitivity,
 } from "@/core/types";
@@ -35,6 +36,7 @@ export interface CompleteRequest {
   mode: RunMode;
   sensitivity: Sensitivity;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
   responseFormat?: "text" | "json";
   schema?: Record<string, unknown>;
   maxOutputTokens?: number;
@@ -67,6 +69,7 @@ export interface ProviderDescriptor {
   capabilities: ReadonlySet<ProviderCapability>;
   roles: ReadonlySet<Role>;
   qualityByRole: Readonly<Partial<Record<Role, number>>>;
+  reasoningEfforts?: Record<string, ReasoningEffort[]>;
 }
 
 export interface ModelProvider {

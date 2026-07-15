@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 
 import { childProcessEnvironment, redactText } from "../security";
+import { reasoningEffortsForModels } from "./reasoning";
 import type { ProviderEnvironment } from "./types";
 import {
   type CompleteRequest,
@@ -48,6 +49,7 @@ export class CodexCliProvider implements ModelProvider {
         coder: 100,
         verifier: 94,
       },
+      reasoningEfforts: reasoningEffortsForModels("codex", config.models),
     };
   }
 
@@ -116,11 +118,19 @@ export class CodexCliProvider implements ModelProvider {
       request.model && request.model !== "codex-default"
         ? request.model
         : this.config.model;
+    const reasoningEffort = request.reasoningEffort === "auto" ? undefined : request.reasoningEffort;
     if (model && !SAFE_MODEL.test(model)) {
       throw new ProviderError({
         provider: this.descriptor.id,
         code: "invalid_model",
         message: "CODEX_WORKER_MODEL contains unsupported characters.",
+      });
+    }
+    if (reasoningEffort && !reasoningEffortsForModels("codex", [model ?? this.descriptor.model])?.[model ?? this.descriptor.model]?.includes(reasoningEffort)) {
+      throw new ProviderError({
+        provider: this.descriptor.id,
+        code: "unsupported_reasoning_effort",
+        message: "The selected reasoning level is not available for this Codex model.",
       });
     }
 
@@ -137,6 +147,7 @@ export class CodexCliProvider implements ModelProvider {
       "-C",
       cwd,
       ...(model ? ["--model", model] : []),
+      ...(reasoningEffort ? ["-c", `model_reasoning_effort=${reasoningEffort}`] : []),
       prompt,
     ];
     let result: ProcessResult;

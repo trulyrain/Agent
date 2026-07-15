@@ -37,21 +37,41 @@ const settingsPatchSchema = z
       .object({ systemInfo: z.enum(["ask", "auto", "full", "deny"]).optional() })
       .strict()
       .optional(),
-    modelSelection: z.object({ providerId: z.string().trim().min(1).max(60).optional(), model: z.string().trim().min(1).max(160).optional() }).strict().optional(),
+    modelSelection: z.object({ providerId: z.string().trim().min(1).max(60).optional(), model: z.string().trim().min(1).max(160).optional(), reasoningEffort: z.enum(["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
     ui: z.object({ lastActiveProjectId: z.string().uuid().optional() }).strict().optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "변경할 설정 값을 입력하세요.");
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     await ariRuntime.initialize();
     const [settings, providers] = await Promise.all([
       ariRuntime.store.getSettings(),
       ariRuntime.providerStatuses(),
     ]);
+    const requestHost = new URL(request.url).hostname.toLocaleLowerCase();
+    const demoMode = ["1", "true", "yes", "on"].includes(
+      (process.env.ARI_DEMO_MODE ?? "").trim().toLocaleLowerCase(),
+    );
     return NextResponse.json(
-      { settings, providers },
+      {
+        settings,
+        providers,
+        diagnostics: {
+          storage: {
+            data: "Server-managed data directory",
+            workspaces: "Server-managed workspace directory",
+            schemaVersion: 2,
+          },
+          security: {
+            loopbackOnly: ["127.0.0.1", "localhost", "::1", "[::1]"].includes(requestHost),
+            browserCredentials: false,
+            demoMode,
+          },
+          app: { version: "0.1.0", persistence: "Local JSON · atomic replace" },
+        },
+      },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (error) {
@@ -79,7 +99,7 @@ export async function PATCH(request: Request) {
     const current = await ariRuntime.store.getSettings();
     const modelSelection = { ...current.modelSelection, ...input.modelSelection };
     if (input.modelSelection && modelSelection.providerId && modelSelection.model) {
-      await ariRuntime.assertSelectableModel(modelSelection.providerId, modelSelection.model);
+      await ariRuntime.assertSelectableModel(modelSelection.providerId, modelSelection.model, modelSelection.reasoningEffort);
     }
     const settings = await ariRuntime.store.updateSettings(input);
     return NextResponse.json({ settings }, { headers: { "cache-control": "no-store" } });

@@ -65,6 +65,7 @@ export async function POST(
           preferredProvider: input.preferredProvider,
           ...(modelSelection?.providerId ? { preferredProvider: modelSelection.providerId } : {}),
           ...(modelSelection?.model ? { preferredModel: modelSelection.model } : {}),
+          ...(modelSelection?.reasoningEffort ? { reasoningEffort: modelSelection.reasoningEffort } : {}),
           trustedSystemContext,
         });
         return NextResponse.json({

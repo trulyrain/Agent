@@ -1,6 +1,15 @@
 # Dead control 기준선 register
 
-이 표는 2026-07-14의 현재 `AriApp.tsx`를 기준으로 한 시작 inventory다. Terra는 P1-00에서 실제 DOM/keyboard로 재확인하고 누락된 control을 추가한다. 완료 시 모든 행은 `working` 또는 `disabled-with-reason`이어야 한다.
+이 표는 2026-07-14의 `AriApp.tsx`를 기준으로 한 **시작 inventory**다. 표 안의 `dead`, `partial`, `misleading`은 당시 기준선이며 현재 상태가 아니다. 2026-07-15 종료 검증에서 28개 항목을 모두 아래처럼 닫았다.
+
+| 종료 상태 | ID | 증거 |
+| --- | --- | --- |
+| working | DC-001~003, DC-005~013, DC-015~016, DC-019, DC-021~026 | `tests/e2e/phase1.spec.ts`의 lifecycle/search/menu/dialog/focus/Work 테스트 |
+| disabled-with-reason | DC-004, DC-017~018 | native disabled와 목표 Phase 설명 |
+| removed/reworded | DC-014, DC-020, DC-028 | 가짜 첨부 전제 제거, pending stop을 spinner로 변경, 외부 쓰기 비활성 문구로 교체 |
+| responsive working | DC-027 | 360/768/1440 Playwright panel 상호 배타 및 axe 검사 |
+
+종료 합계는 `working 22`, `disabled-with-reason 3`, `removed/reworded 3`이며 현재 노출된 `dead/partial/misleading` control은 0개다.
 
 | ID | 현재 노출 surface | 기준선 상태 | 문제/오해 가능성 | Phase 1 목표 |
 | --- | --- | --- | --- | --- |

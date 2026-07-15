@@ -1,20 +1,20 @@
 # Ari ↔ ChatGPT Web 기능 동등성 감사
 
-> 기준일: 2026-07-14  
+> 기준일: 2026-07-15
 > 비교 대상: 현재 ChatGPT Web의 `Chat`과 `Work` 개인 사용자 경험  
 > 목적: 상표나 픽셀을 복제하는 것이 아니라 정보구조, 핵심 기능, 상태 전이와 안전 제어를 빠짐없이 구현한다.
 
 ## 1. 감사 결론
 
-Ari는 Main Agent, 하위 Agent 실행, 모델 라우팅, Provider 진단, 사용량 원장과 재시작 안전성까지 갖춘 **작동하는 오케스트레이션 MVP**다. 그러나 ChatGPT Web과 비교하면 제품 UI의 기능 동등성은 아직 낮다.
+Ari는 Main Agent, 하위 Agent 실행, 모델 라우팅, Provider 진단, 사용량 원장과 재시작 안전성에 더해 Phase 1의 Project/Thread 관리, 검색, Settings, Temporary Chat과 접근성까지 갖춘 **작동하는 오케스트레이션 MVP**다. ChatGPT Web과의 전체 기능 동등성은 아직 진행 중이지만 보이는 dead control과 기본 관리 격차는 해소했다.
 
 가장 큰 차이는 다음과 같다.
 
-- 화면에 보이지만 동작하지 않는 검색, 활동, 보관함, 설정, 첨부와 `…` 메뉴가 있다.
+- 검색, 보관함, 설정과 `…` 메뉴는 실제 동작한다. 활동·첨부처럼 후속 단계인 control은 이유와 목표 Phase가 표시된 disabled 상태다.
 - Chat의 기본 조작인 스트리밍, 중지, 편집, 재생성, 분기, 복사, 피드백과 공유가 없다.
 - Project가 단순 분류 폴더에 가깝고 Instructions, Sources, 파일, Memory 경계와 관리 기능이 없다.
-- Work가 계획 승인과 병렬 Task 실행은 하지만, 입력 자료 수집, 계획 수정, 실행 중 질문·방향 전환, action별 승인과 완성 산출물 편집이 없다.
-- Settings, Memory, Temporary Chat, Library, Web Search, Deep Research, Plugins/Apps, Scheduled Tasks가 없다.
+- Work 계획 수정·거절은 가능하지만 입력 자료 수집, 실행 중 질문·방향 전환, action별 승인과 완성 산출물 편집은 없다.
+- Settings와 Temporary Chat은 구현됐다. Memory, Library, Web Search, Deep Research, Plugins/Apps, Scheduled Tasks는 아직 없다.
 
 따라서 인프라 확장보다 먼저 **상호작용 무결성 → Settings/CRUD → Chat → Project/Memory/Files → Work 산출물 → Search/Plugins → Scheduled Tasks** 순서로 보완해야 한다.
 
@@ -50,28 +50,28 @@ Work의 핵심 상태 전이는 `자료·제약 수집 → 계획 작성/질문 
 
 | 영역 | ChatGPT Web 기준 | Ari 현재 | 상태 | 목표 단계 |
 | --- | --- | --- | --- | --- |
-| 전역 셸 | 새 채팅, 검색, Projects, Library/Images, Scheduled, Sites, Plugins, 최근 항목, Settings | 새 작업, 장식 상태의 검색/활동/보관함, 프로젝트/대화 목록 | 부분 | 1, 3, 5, 6 |
+| 전역 셸 | 새 채팅, 검색, Projects, Library/Images, Scheduled, Sites, Plugins, 최근 항목, Settings | 새 작업, 실제 검색/보관함/Settings, Project별 최근 대화; 후속 기능은 disabled-with-reason | 부분 | 3, 5, 6 |
 | Chat/Work 전환 | 대화 또는 프로젝트에서 모드 선택 | 구현됨 | 완료 | 유지 |
-| 모델 선택 | Auto와 직접 모델/추론 수준 선택, 요청별 override | 라우터만 자동 동작; 사용자 선택 UI 없음 | 미구현 | 1 |
+| 모델 선택 | Auto와 직접 모델/추론 수준 선택, 요청별 override | Provider별 모델과 지원되는 추론 강도 선택, 자동 routing profile | 부분 | 2 |
 | Composer | 첨부, Library, 도구, 앱/Plugin, 받아쓰기, Voice, send/stop | 텍스트 입력만 실제 동작; 첨부 버튼은 장식, stop 불가 | 부분 | 1, 2, 3, 5 |
-| 대화 검색 | 제목·본문·보관 대화 전체검색, 단축키와 결과 이동 | 현재 프로젝트 최근 5개를 고정 표시 | 미구현 | 1 |
-| 대화 관리 | rename, pin, archive, delete, move to project | Store 메서드만 일부 존재; UI/API 없음 | 부분 | 1 |
+| 대화 검색 | 제목·본문·보관 대화 전체검색, 단축키와 결과 이동 | 제목·본문, Project/status/mode filter, Ctrl/Cmd+K와 keyboard 결과 이동 | 완료 | 유지 |
+| 대화 관리 | rename, pin, archive, delete, move to project | UI/API/E2E로 구현 | 완료 | 유지 |
 | 메시지 조작 | 사용자 메시지 편집, 응답 retry, 모델 변경 retry, branch | 없음 | 미구현 | 2 |
 | 응답 액션 | copy, feedback, share, source/citation, 필요 시 read aloud | 없음 | 미구현 | 2 |
 | 렌더링 | Markdown, 표, 수식, 코드 block, writing block, preview | 일반 텍스트 `div` | 미구현 | 2, 3 |
 | 스트리밍 | token/event streaming, 중지, reconnect | 완료 응답 대기와 Work polling | 미구현 | 2 |
-| Temporary Chat | 이력·Memory·학습에서 분리된 임시 대화 | 없음 | 미구현 | 1 |
-| Project 기본 | 이름, 아이콘/색상, 전용 홈, rename/delete | 이름 생성/선택만 | 부분 | 1, 3 |
+| Temporary Chat | 이력·Memory·학습에서 분리된 임시 대화 | 일반 history/search/export 제외, close/expiry purge | 완료 | 유지 |
+| Project 기본 | 이름, 아이콘/색상, 전용 홈, rename/delete | 생성/선택/rename/pin/archive/delete/export; 아이콘·색상·전용 홈은 후속 | 부분 | 3 |
 | Project 지식 | Instructions, Sources, 파일/링크/저장 응답 | 타입에는 instructions가 있으나 prompt에 적용되지 않음 | 미구현 | 3 |
 | Project Memory | default 또는 project-only memory 경계 | 없음 | 미구현 | 3 |
-| 대화 이동/분기 | 프로젝트로 이동·제거, project 내 branch/pin | 없음 | 미구현 | 1, 3 |
+| 대화 이동/분기 | 프로젝트로 이동·제거, project 내 branch/pin | 이동·제거·pin 완료; branch 미구현 | 부분 | 2, 3 |
 | 파일 첨부 | drag/drop/paste, 업로드 상태, preview, 삭제 | 버튼만 존재 | 미구현 | 3 |
 | Library/Storage | 파일 검색·필터·재사용·다운로드·삭제·복원·용량 | 없음 | 미구현 | 3 |
 | 이미지 | 입력, 생성, 편집, 이미지 목록 | 없음 | 미구현 | 7 |
 | Voice | 받아쓰기, 실시간 음성, 음성·언어 설정 | 없음 | 미구현 | 7 |
 | Web Search | 최신 정보 검색, 인라인 인용, Sources 패널 | 없음 | 미구현 | 5 |
 | Deep Research | 소스 선택, 계획 수정, 진행 개입, 인용 보고서 | 일반 Work만 존재 | 미구현 | 5 |
-| Work 계획 | 질문, 계획 제안, 사용자 수정·승인 | 자동 계획과 승인만 가능 | 부분 | 4 |
+| Work 계획 | 질문, 계획 제안, 사용자 수정·승인 | 계획 제안·수정·거절·승인 완료; 계획 전 질문은 미구현 | 부분 | 4 |
 | Work 제어 | pause/cancel, steer, 질문 응답, retry/replan/resume | 실행 cancel만; steer/replan/resume 없음 | 부분 | 4 |
 | Action 승인 | 상세 preview와 범위, deny/once/persistent 정책 | Run 전체 승인만 존재 | 미구현 | 4, 7 |
 | Task 관측 | 단계·로그·결과·오류·모델·시도·dependency | 제목·설명·Agent·status만 표시 | 부분 | 4 |
@@ -81,12 +81,12 @@ Work의 핵심 상태 전이는 `자료·제약 수집 → 계획 작성/질문 
 | Scheduled | 전용 화면, one-off/repeat/monitor, pause/resume/edit/delete | 없음 | 미구현 | 6 |
 | 알림 | 완료/승인/실패, browser/desktop, timezone/quiet hours | 없음 | 미구현 | 6 |
 | 사용량 | 플랜/도구 사용량과 제한 안내 | 전체·Provider별 token/예상 비용 | 부분 | 1, 6 |
-| 공유/내보내기 | 응답·대화 공유, 보고서/파일 다운로드, data export | 없음 | 미구현 | 1, 3, 8 |
-| 접근성 | 키보드, focus, ARIA, 반응형, theme/contrast | 기본 반응형만; modal/focus/mobile 결함 존재 | 부분 | 1 |
+| 공유/내보내기 | 응답·대화 공유, 보고서/파일 다운로드, data export | Project/Thread JSON·Markdown export/import; 공유 링크 없음 | 부분 | 3, 8 |
+| 접근성 | 키보드, focus, ARIA, 반응형, theme/contrast | dialog/menu/search focus, 360/768/desktop, axe critical/serious 0 | 완료(Phase 1 범위) | 유지 |
 
 ## 5. 현재 UI에서 즉시 바로잡을 항목
 
-다음 컨트롤은 보이지만 동작하지 않거나 표시와 실제 기능이 다르다. 첫 번째 릴리스 게이트에서 모두 연결하거나 명시적으로 비활성화해야 한다.
+2026-07-15 Phase 1에서 다음 기준선 항목을 모두 실제 동작, disabled-with-reason 또는 오해 없는 문구로 닫았다.
 
 - `활동`, `보관함`, `설정`
 - 상단 프로젝트 picker와 프로젝트 `…`

@@ -14,6 +14,15 @@ export type Role =
 
 export type RunMode = "chat" | "work";
 export type Sensitivity = "public" | "internal" | "confidential";
+export type ReasoningEffort =
+  | "auto"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
 export type ChatMessageRole = "system" | "user" | "assistant" | "tool";
 
 export interface ChatMessage {
@@ -221,6 +230,8 @@ export interface ProviderStatus extends ProviderReadiness {
   detail?: string;
   costClass?: number | string;
   roles?: Role[];
+  /** Supported user-selectable reasoning levels, keyed by model ID. */
+  reasoningEfforts?: Record<string, ReasoningEffort[]>;
   latencyMs?: number;
   checkedAt?: IsoDateTime;
 }
@@ -257,7 +268,7 @@ export interface AriSettings {
   localTools?: {
     systemInfo: "ask" | "auto" | "full" | "deny";
   };
-  modelSelection?: { providerId?: string; model?: string };
+  modelSelection?: { providerId?: string; model?: string; reasoningEffort?: ReasoningEffort };
   ui?: { lastActiveProjectId?: string };
 }
 

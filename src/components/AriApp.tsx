@@ -34,7 +34,15 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AccessibleDialog } from "./AccessibleDialog";
 
 type Mode = "chat" | "work";
@@ -54,6 +62,8 @@ interface ProjectView {
   id: string;
   name: string;
   instructions?: string;
+  status: "active" | "archived";
+  pinnedAt?: string;
   updatedAt: string;
 }
 
@@ -62,8 +72,17 @@ interface ThreadView {
   projectId: string;
   title: string;
   mode: Mode;
-  status?: string;
+  status: "active" | "archived";
+  pinnedAt?: string;
+  temporary?: boolean;
+  expiresAt?: string;
   updatedAt: string;
+}
+
+interface SearchResultView {
+  thread: ThreadView;
+  matched: "title" | "message";
+  snippet: string;
 }
 
 interface MessageView {
@@ -110,6 +129,11 @@ interface RunView {
 }
 
 type ProviderHealth = "ready" | "degraded" | "unavailable" | "disabled";
+type ReasoningEffort = "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+
+const reasoningEffortLabels: Record<ReasoningEffort, string> = {
+  auto: "자동", minimal: "최소", low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대", ultra: "울트라",
+};
 
 interface ProviderView {
   id: string;
@@ -120,6 +144,7 @@ interface ProviderView {
   status: ProviderHealth;
   model?: string;
   models?: string[];
+  reasoningEfforts?: Record<string, ReasoningEffort[]>;
   roles?: string[];
   reason?: string;
   detail?: string;
@@ -136,8 +161,13 @@ interface ProviderUsageView {
 }
 
 interface SettingsView {
+  theme?: "system" | "light" | "dark";
+  language?: "ko-KR" | "en-US";
+  timezone?: string;
+  accessibility?: { reducedMotion: boolean; highContrast: boolean; fontScale: "normal" | "large" | "larger" };
+  routing?: { profile: "auto" | "local-first" | "fast" | "deep"; localOnly: boolean };
   localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
-  modelSelection?: { providerId?: string; model?: string };
+  modelSelection?: { providerId?: string; model?: string; reasoningEffort?: ReasoningEffort };
   ui?: { lastActiveProjectId?: string };
 }
 
@@ -224,6 +254,36 @@ function cleanError(error: unknown) {
   return error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";
 }
 
+function byPinnedAndUpdated<T extends { pinnedAt?: string; updatedAt: string; id: string }>(left: T, right: T) {
+  return (
+    Number(Boolean(right.pinnedAt)) - Number(Boolean(left.pinnedAt)) ||
+    right.updatedAt.localeCompare(left.updatedAt) ||
+    left.id.localeCompare(right.id)
+  );
+}
+
+function handleMenuKeys(event: ReactKeyboardEvent<HTMLElement>, close: () => void) {
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[role='menuitem']"));
+  const current = items.indexOf(document.activeElement as HTMLElement);
+  if (event.key === "Escape") {
+    event.preventDefault();
+    const trigger = event.currentTarget.parentElement?.querySelector<HTMLElement>("[aria-haspopup='menu']");
+    close();
+    queueMicrotask(() => trigger?.focus());
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  const next = event.key === "Home"
+    ? 0
+    : event.key === "End"
+      ? items.length - 1
+      : event.key === "ArrowDown"
+        ? (current + 1 + items.length) % items.length
+        : (current - 1 + items.length) % items.length;
+  items[next]?.focus();
+}
+
 function requestsSystemInfo(content: string) {
   return /(?:pc|컴퓨터|시스템).{0,12}(?:정보|사양)|(?:cpu|ram|gpu).{0,12}(?:정보|사양)|현재.{0,12}(?:pc|컴퓨터).{0,12}(?:정보|사양)/i.test(content);
 }
@@ -275,6 +335,15 @@ export function AriApp() {
   const [projectDialog, setProjectDialog] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchProjectId, setSearchProjectId] = useState("all");
+  const [searchStatus, setSearchStatus] = useState<"active" | "archived" | "all">("active");
+  const [searchMode, setSearchMode] = useState<Mode | "all">("all");
+  const [searchResults, setSearchResults] = useState<SearchResultView[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchIndex, setSearchIndex] = useState(0);
+  const [sidebarView, setSidebarView] = useState<"projects" | "archive">("projects");
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [diagnosingProviders, setDiagnosingProviders] = useState(false);
   const [pendingSystemApproval, setPendingSystemApproval] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
@@ -282,15 +351,28 @@ export function AriApp() {
   const [modelProviderId, setModelProviderId] = useState<string>();
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [projectMenuId, setProjectMenuId] = useState<string>();
+  const [threadMenuId, setThreadMenuId] = useState<string>();
   const [renamingProject, setRenamingProject] = useState<ProjectView>();
   const [renameValue, setRenameValue] = useState("");
   const [deletingProject, setDeletingProject] = useState<ProjectView>();
+  const [renamingThread, setRenamingThread] = useState<ThreadView>();
+  const [threadRenameValue, setThreadRenameValue] = useState("");
+  const [movingThread, setMovingThread] = useState<ThreadView>();
+  const [movingThreadProjectId, setMovingThreadProjectId] = useState("");
+  const [deletingThread, setDeletingThread] = useState<ThreadView>();
+  const [workFeedbackMode, setWorkFeedbackMode] = useState<"revise" | "reject">();
+  const [workFeedback, setWorkFeedback] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
+  const activeTemporaryThreadRef = useRef<string | undefined>(undefined);
 
   const loadState = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const next = await requestJson<BootstrapState>("/api/bootstrap", { cache: "no-store" });
+      const temporaryThreadId = activeTemporaryThreadRef.current;
+      const bootstrapUrl = temporaryThreadId
+        ? `/api/bootstrap?temporaryThreadId=${encodeURIComponent(temporaryThreadId)}`
+        : "/api/bootstrap";
+      const next = await requestJson<BootstrapState>(bootstrapUrl, { cache: "no-store" });
       setState({ ...emptyState, ...next });
       setActiveProjectId((current) =>
         current && next.projects.some((project) => project.id === current)
@@ -312,6 +394,18 @@ export function AriApp() {
     queueMicrotask(() => void loadState());
   }, [loadState]);
 
+  useEffect(() => {
+    const settings = state.settings;
+    if (!settings) return;
+    if (settings.theme) document.documentElement.dataset.theme = settings.theme;
+    if (settings.language) document.documentElement.lang = settings.language;
+    if (settings.accessibility) {
+      document.documentElement.dataset.fontScale = settings.accessibility.fontScale;
+      document.documentElement.dataset.highContrast = String(settings.accessibility.highContrast);
+      document.documentElement.dataset.reducedMotion = String(settings.accessibility.reducedMotion);
+    }
+  }, [state.settings]);
+
   const activeProject = state.projects.find((project) => project.id === activeProjectId);
   const activeThread = state.threads.find((thread) => thread.id === activeThreadId);
   const messages = state.messages
@@ -320,6 +414,14 @@ export function AriApp() {
   const activeRun = state.runs
     .filter((run) => run.threadId === activeThreadId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const activeProjects = state.projects.filter((project) => project.status === "active").sort(byPinnedAndUpdated);
+  const archivedProjects = state.projects.filter((project) => project.status === "archived").sort(byPinnedAndUpdated);
+  const archivedThreadProjectIds = new Set(
+    state.threads.filter((thread) => !thread.temporary && thread.status === "archived").map((thread) => thread.projectId),
+  );
+  const visibleProjects = sidebarView === "archive"
+    ? state.projects.filter((project) => project.status === "archived" || archivedThreadProjectIds.has(project.id)).sort(byPinnedAndUpdated)
+    : activeProjects;
   const selectableProviders = state.providers.filter((provider) => providerReady(provider) && provider.model);
   const selectedProvider = selectableProviders.find(
     (provider) => provider.id === state.settings?.modelSelection?.providerId,
@@ -330,6 +432,12 @@ export function AriApp() {
   const selectedModel = state.settings?.modelSelection?.model && selectedProviderModels.includes(state.settings.modelSelection.model)
     ? state.settings.modelSelection.model
     : selectedProvider?.model;
+  const selectedReasoningOptions = selectedProvider && selectedModel
+    ? selectedProvider.reasoningEfforts?.[selectedModel] ?? []
+    : [];
+  const selectedReasoningEffort = selectedReasoningOptions.includes(state.settings?.modelSelection?.reasoningEffort ?? "auto")
+    ? state.settings?.modelSelection?.reasoningEffort ?? "auto"
+    : "auto";
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -343,22 +451,83 @@ export function AriApp() {
     return () => window.clearInterval(timer);
   }, [activeRun, loadState]);
 
+  useEffect(() => {
+    const compact = window.matchMedia("(max-width: 850px)");
+    const applyCompactLayout = () => {
+      if (!compact.matches) return;
+      setSidebarOpen(false);
+      setInspectorOpen(false);
+    };
+    queueMicrotask(applyCompactLayout);
+    compact.addEventListener("change", applyCompactLayout);
+    return () => compact.removeEventListener("change", applyCompactLayout);
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen || !searchQuery.trim()) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      const parameters = new URLSearchParams({ q: searchQuery.trim(), status: searchStatus, limit: "30" });
+      if (searchProjectId !== "all") parameters.set("projectId", searchProjectId);
+      if (searchMode !== "all") parameters.set("mode", searchMode);
+      void requestJson<{ results: SearchResultView[] }>(`/api/search?${parameters.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((result) => {
+          setSearchResults(result.results);
+          setSearchIndex(0);
+        })
+        .catch((searchError) => {
+          if (!controller.signal.aborted) setError(cleanError(searchError));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
+        });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchMode, searchOpen, searchProjectId, searchQuery, searchStatus]);
+
   const enabledProviders = useMemo(
     () => state.providers.filter(providerReady).length,
     [state.providers],
   );
 
-  async function createThread(targetMode = mode) {
+  const createThread = useCallback(async (targetMode = mode, temporary = false) => {
     if (!activeProjectId) throw new Error("먼저 프로젝트를 만들어 주세요.");
     const result = await requestJson<{ thread: ThreadView }>("/api/threads", {
       method: "POST",
-      body: JSON.stringify({ projectId: activeProjectId, mode: targetMode }),
+      body: JSON.stringify({ projectId: activeProjectId, mode: targetMode, ...(temporary ? { temporary: true } : {}) }),
     });
     setMode(targetMode);
     setActiveThreadId(result.thread.id);
-    await loadState(true);
+    if (temporary) {
+      activeTemporaryThreadRef.current = result.thread.id;
+      setState((current) => ({ ...current, threads: [...current.threads, result.thread] }));
+    } else {
+      activeTemporaryThreadRef.current = undefined;
+      await loadState(true);
+    }
     return result.thread;
-  }
+  }, [activeProjectId, loadState, mode]);
+
+  const beginThread = useCallback((targetMode = mode, temporary = false) => {
+    void createThread(targetMode, temporary).catch((threadError) => setError(cleanError(threadError)));
+  }, [createThread, mode]);
+
+  const beginDraft = useCallback((targetMode = mode) => {
+    activeTemporaryThreadRef.current = undefined;
+    setMode(targetMode);
+    setActiveThreadId(undefined);
+    setComposer("");
+    setError(undefined);
+  }, [mode]);
 
   async function sendMessage(event?: FormEvent, toolApproval?: "system.info") {
     event?.preventDefault();
@@ -414,11 +583,11 @@ export function AriApp() {
     }
   }
 
-  async function setModelSelection(providerId?: string, model?: string) {
+  async function setModelSelection(providerId?: string, model?: string, reasoningEffort: ReasoningEffort = "auto") {
     try {
       const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
         method: "PATCH",
-        body: JSON.stringify({ modelSelection: { providerId, model } }),
+        body: JSON.stringify({ modelSelection: { providerId, model, reasoningEffort } }),
       });
       setState((current) => ({ ...current, settings: result.settings }));
       setModelsOpen(false);
@@ -431,6 +600,9 @@ export function AriApp() {
     setPermissionsOpen(false);
     setModelsOpen(false);
     setProjectMenuId(undefined);
+    setThreadMenuId(undefined);
+    setProjectPickerOpen(false);
+    activeTemporaryThreadRef.current = undefined;
     setActiveProjectId(projectId);
     setActiveThreadId(undefined);
     try {
@@ -456,6 +628,46 @@ export function AriApp() {
     return result.project;
   }
 
+  async function updateThread(threadId: string, body: Record<string, unknown>) {
+    const result = await requestJson<{ thread: ThreadView }>(`/api/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    setState((current) => ({
+      ...current,
+      threads: current.threads.map((thread) => thread.id === result.thread.id ? result.thread : thread),
+    }));
+    return result.thread;
+  }
+
+  async function quickUpdateThread(threadId: string, body: Record<string, unknown>) {
+    try {
+      await updateThread(threadId, body);
+    } catch (threadError) {
+      setError(cleanError(threadError));
+    }
+  }
+
+  async function downloadExport(scope: "project" | "thread", id: string, format: "json" | "markdown") {
+    try {
+      const parameters = new URLSearchParams({ scope, id, format });
+      const response = await fetch(`/api/data/export?${parameters.toString()}`, { cache: "no-store" });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error ?? `HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      const href = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = href;
+      anchor.download = `ari-${scope}-export.${format === "markdown" ? "md" : "json"}`;
+      anchor.click();
+      URL.revokeObjectURL(href);
+    } catch (exportError) {
+      setError(cleanError(exportError));
+    }
+  }
+
   async function renameProject(event: FormEvent) {
     event.preventDefault();
     if (!renamingProject || !renameValue.trim()) return;
@@ -478,9 +690,59 @@ export function AriApp() {
     }
   }
 
+  async function renameThreadSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!renamingThread || !threadRenameValue.trim()) return;
+    try {
+      await updateThread(renamingThread.id, { title: threadRenameValue.trim() });
+      setRenamingThread(undefined);
+    } catch (threadError) {
+      setError(cleanError(threadError));
+    }
+  }
+
+  async function moveThreadSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!movingThread || !movingThreadProjectId) return;
+    try {
+      const thread = await updateThread(movingThread.id, { projectId: movingThreadProjectId });
+      setMovingThread(undefined);
+      setActiveProjectId(thread.projectId);
+      await loadState(true);
+    } catch (threadError) {
+      setError(cleanError(threadError));
+    }
+  }
+
+  async function deleteThread() {
+    if (!deletingThread) return;
+    try {
+      await requestJson(`/api/threads/${deletingThread.id}`, { method: "DELETE" });
+      if (deletingThread.id === activeThreadId) setActiveThreadId(undefined);
+      setDeletingThread(undefined);
+      await loadState(true);
+    } catch (threadError) {
+      setError(cleanError(threadError));
+    }
+  }
+
+  async function closeTemporaryThread() {
+    if (!activeThread?.temporary) return;
+    try {
+      await requestJson(`/api/threads/${activeThread.id}`, { method: "DELETE" });
+      activeTemporaryThreadRef.current = undefined;
+      setActiveThreadId(undefined);
+      await loadState(true);
+    } catch (threadError) {
+      setError(cleanError(threadError));
+    }
+  }
+
   function selectThread(thread: ThreadView) {
     setPermissionsOpen(false);
     setModelsOpen(false);
+    setThreadMenuId(undefined);
+    activeTemporaryThreadRef.current = thread.temporary ? thread.id : undefined;
     void selectProject(thread.projectId);
     setActiveThreadId(thread.id);
     setMode(thread.mode);
@@ -509,6 +771,25 @@ export function AriApp() {
       await loadState(true);
     } catch (cancelError) {
       setError(cleanError(cancelError));
+    }
+  }
+
+  async function submitPlanFeedback(event: FormEvent) {
+    event.preventDefault();
+    if (!activeRun || !workFeedbackMode || !workFeedback.trim()) return;
+    setSending(true);
+    try {
+      await requestJson(`/api/runs/${activeRun.id}/plan-feedback`, {
+        method: "POST",
+        body: JSON.stringify({ action: workFeedbackMode, feedback: workFeedback.trim() }),
+      });
+      setWorkFeedbackMode(undefined);
+      setWorkFeedback("");
+      await loadState(true);
+    } catch (feedbackError) {
+      setError(cleanError(feedbackError));
+    } finally {
+      setSending(false);
     }
   }
 
@@ -546,11 +827,59 @@ export function AriApp() {
     }
   }
 
+  function openThreadRename(thread: ThreadView) {
+    setThreadRenameValue(thread.title);
+    setRenamingThread(thread);
+    setThreadMenuId(undefined);
+  }
+
+  function openThreadMove(thread: ThreadView) {
+    setMovingThreadProjectId(thread.projectId);
+    setMovingThread(thread);
+    setThreadMenuId(undefined);
+  }
+
+  function openSidebar() {
+    if (window.matchMedia("(max-width: 850px)").matches) setInspectorOpen(false);
+    setSidebarOpen(true);
+  }
+
+  function toggleInspector() {
+    setInspectorOpen((open) => {
+      const next = !open;
+      if (next && window.matchMedia("(max-width: 850px)").matches) setSidebarOpen(false);
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.key.toLocaleLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+      if (event.key.toLocaleLowerCase() === "n") {
+        event.preventDefault();
+        beginDraft(mode);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [beginDraft, mode]);
+
   const starterCards = [
-    { icon: <FileText size={18} />, title: "자료를 요약해줘", copy: "첨부한 자료를 핵심 쟁점과 다음 행동 중심으로 정리해줘." },
+    { icon: <FileText size={18} />, title: "내용을 요약해줘", copy: "아래에 붙여 넣을 내용을 핵심 쟁점과 다음 행동 중심으로 정리해줘." },
     { icon: <Waypoints size={18} />, title: "업무를 계획해줘", copy: "목표를 달성하기 위한 실행 계획을 만들고 필요한 하위 업무를 나눠줘." },
     { icon: <Gauge size={18} />, title: "선택지를 비교해줘", copy: "선택지들을 비용, 효과, 위험 기준으로 비교하고 추천해줘." },
   ];
+  const displayedSearchResults = searchQuery.trim()
+    ? searchResults
+    : state.threads
+      .filter((thread) => !thread.temporary && (searchStatus === "all" || thread.status === searchStatus) && (searchProjectId === "all" || thread.projectId === searchProjectId) && (searchMode === "all" || thread.mode === searchMode))
+      .sort(byPinnedAndUpdated)
+      .slice(0, 8)
+      .map((thread) => ({ thread, matched: "title" as const, snippet: "최근 대화" }));
 
   return (
     <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"}`}>
@@ -566,7 +895,7 @@ export function AriApp() {
           </button>
         </div>
 
-        <button className="new-task" onClick={() => void createThread(mode)}>
+        <button className="new-task" disabled={loading || !activeProjectId} onClick={() => beginDraft(mode)}>
           <Plus size={17} />
           <span>새 작업</span>
           <kbd>Ctrl N</kbd>
@@ -574,17 +903,18 @@ export function AriApp() {
 
         <nav className="primary-nav">
           <button className="nav-row" onClick={() => setSearchOpen(true)}><Search size={17} /><span>검색</span></button>
-          <button className="nav-row"><Activity size={17} /><span>활동</span></button>
-          <button className="nav-row"><Archive size={17} /><span>보관함</span></button>
+          <button className="nav-row" type="button" disabled={loading || !activeProjectId} onClick={() => beginThread("chat", true)}><ShieldCheck size={17} /><span>Temporary Chat</span></button>
+          <button className="nav-row" type="button" disabled title="실행 활동 통합 화면은 Phase 4에서 제공됩니다."><Activity size={17} /><span>활동 · Phase 4</span></button>
+          <button className={`nav-row ${sidebarView === "archive" ? "active" : ""}`} type="button" onClick={() => setSidebarView((view) => view === "archive" ? "projects" : "archive")}><Archive size={17} /><span>{sidebarView === "archive" ? "프로젝트로 돌아가기" : "보관함"}</span></button>
         </nav>
 
         <div className="sidebar-section projects-section">
           <div className="section-heading">
-            <span>프로젝트</span>
+            <span>{sidebarView === "archive" ? "보관함" : "프로젝트"}</span>
             <button className="mini-button" onClick={() => setProjectDialog(true)} aria-label="프로젝트 추가"><Plus size={15} /></button>
           </div>
           <div className="project-list">
-            {state.projects.map((project) => (
+            {visibleProjects.map((project) => (
               <div className="project-tree" key={project.id}>
                 <div className={`project-row ${project.id === activeProjectId ? "active" : ""}`}>
                   <button
@@ -609,10 +939,12 @@ export function AriApp() {
                       aria-haspopup="menu"
                     ><MoreHorizontal size={16} /></button>
                     {projectMenuId === project.id && (
-                      <div className="project-menu" role="menu" aria-label={`${project.name} 설정`}>
-                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { pinned: true }); setProjectMenuId(undefined); }}><Pin size={16} />프로젝트 고정</button>
+                      <div className="project-menu" role="menu" aria-label={`${project.name} 설정`} onKeyDown={(event) => handleMenuKeys(event, () => setProjectMenuId(undefined))}>
+                        <button autoFocus type="button" role="menuitem" onClick={() => { void updateProject(project.id, { pinned: !project.pinnedAt }); setProjectMenuId(undefined); }}><Pin size={16} />{project.pinnedAt ? "프로젝트 고정 해제" : "프로젝트 고정"}</button>
                         <button type="button" role="menuitem" onClick={() => { setRenameValue(project.name); setRenamingProject(project); setProjectMenuId(undefined); }}><Pencil size={16} />프로젝트 이름 변경</button>
-                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { archived: true }); setProjectMenuId(undefined); }}><Archive size={16} />작업 보관</button>
+                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { archived: project.status !== "archived" }); setProjectMenuId(undefined); }}><Archive size={16} />{project.status === "archived" ? "프로젝트 복원" : "작업 보관"}</button>
+                        <button type="button" role="menuitem" onClick={() => { void downloadExport("project", project.id, "json"); setProjectMenuId(undefined); }}><FileText size={16} />JSON 내보내기</button>
+                        <button type="button" role="menuitem" onClick={() => { void downloadExport("project", project.id, "markdown"); setProjectMenuId(undefined); }}><FileText size={16} />Markdown 내보내기</button>
                         <button type="button" role="menuitem" className="danger" onClick={() => { setDeletingProject(project); setProjectMenuId(undefined); }}><Trash2 size={16} />제거하기</button>
                       </div>
                     )}
@@ -620,38 +952,48 @@ export function AriApp() {
                 </div>
                 {expandedProjects[project.id] === true && (
                   <div className="project-conversation-list">
-                    {state.threads.filter((thread) => thread.projectId === project.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread) => (
-                      <button
-                        key={thread.id}
-                        className={`conversation-row ${thread.id === activeThreadId ? "active" : ""}`}
-                        onClick={() => selectThread(thread)}
-                      >
-                        {thread.mode === "work" ? <Waypoints size={14} /> : <MessageSquareText size={14} />}
-                        <span>{thread.title}</span>
-                      </button>
-                    ))}
-                    {state.threads.every((thread) => thread.projectId !== project.id) && <p className="empty-list">아직 대화가 없습니다.</p>}
+                    {state.threads
+                      .filter((thread) => thread.projectId === project.id && !thread.temporary && thread.status === (sidebarView === "archive" ? "archived" : "active"))
+                      .sort(byPinnedAndUpdated)
+                      .map((thread) => (
+                        <div className="conversation-item" key={thread.id}>
+                          <button className={`conversation-row ${thread.id === activeThreadId ? "active" : ""}`} onClick={() => selectThread(thread)}>
+                            {thread.mode === "work" ? <Waypoints size={14} /> : <MessageSquareText size={14} />}
+                            <span>{thread.title}</span>
+                            {thread.pinnedAt && <Pin size={12} aria-label="고정됨" />}
+                          </button>
+                          <div className="project-menu-anchor">
+                            <button className="thread-menu-trigger" type="button" aria-label={`${thread.title} 대화 메뉴`} aria-haspopup="menu" aria-expanded={threadMenuId === thread.id} onClick={() => setThreadMenuId((current) => current === thread.id ? undefined : thread.id)}><MoreHorizontal size={14} /></button>
+                            {threadMenuId === thread.id && <ThreadMenu thread={thread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(thread)} move={() => openThreadMove(thread)} remove={() => { setDeletingThread(thread); setThreadMenuId(undefined); }} />}
+                          </div>
+                        </div>
+                      ))}
+                    {state.threads.every((thread) => thread.projectId !== project.id || thread.temporary || thread.status !== (sidebarView === "archive" ? "archived" : "active")) && <p className="empty-list">{sidebarView === "archive" ? "보관된 대화가 없습니다." : "아직 대화가 없습니다."}</p>}
                   </div>
                 )}
               </div>
             ))}
+            {visibleProjects.length === 0 && <p className="empty-list">{sidebarView === "archive" ? "보관된 프로젝트가 없습니다." : "활성 프로젝트가 없습니다."}</p>}
           </div>
         </div>
 
-        <div className="account-row">
+        <a className="account-row" href="/settings">
           <div className="avatar">L</div>
           <div><strong>Local workspace</strong><span>{enabledProviders}개 모델 경로 준비</span></div>
           <Settings2 size={17} />
-        </div>
+        </a>
       </aside>
 
       <section className="workspace">
         <header className="topbar">
-          {!sidebarOpen && <button className="icon-button" onClick={() => setSidebarOpen(true)} aria-label="사이드바 열기"><Menu size={19} /></button>}
-          <button className="project-picker">
-            <span>{activeProject?.name ?? "프로젝트"}</span>
-            <ChevronDown size={15} />
-          </button>
+          {!sidebarOpen && <button className="icon-button" onClick={openSidebar} aria-label="사이드바 열기"><Menu size={19} /></button>}
+          <div className="project-picker-anchor">
+            <button className="project-picker" type="button" onClick={() => setProjectPickerOpen((open) => !open)} aria-haspopup="menu" aria-expanded={projectPickerOpen}>
+              <span>{activeProject?.name ?? "프로젝트"}</span>
+              <ChevronDown size={15} />
+            </button>
+            {projectPickerOpen && <div className="project-picker-menu" role="menu" aria-label="프로젝트 선택" onKeyDown={(event) => handleMenuKeys(event, () => setProjectPickerOpen(false))}>{activeProjects.map((project, index) => <button autoFocus={index === 0} role="menuitem" type="button" key={project.id} onClick={() => void selectProject(project.id)}>{project.name}{project.id === activeProjectId && <Check size={14} />}</button>)}</div>}
+          </div>
           <div className="mode-switch" aria-label="작업 모드">
             <button className={mode === "chat" ? "active" : ""} onClick={() => setMode("chat")}>
               <MessageSquareText size={15} /> Chat
@@ -661,14 +1003,14 @@ export function AriApp() {
             </button>
           </div>
           <div className="topbar-actions">
-            <span className="privacy-pill"><ShieldCheck size={14} /> 로컬 우선</span>
-            <button className="icon-button" onClick={() => setInspectorOpen((open) => !open)} aria-label="실행 패널 전환">
+            <span className="privacy-pill"><ShieldCheck size={14} /> {state.settings?.routing?.localOnly ? "로컬 전용" : ({ auto: "자동 라우팅", "local-first": "로컬 우선", fast: "빠른 응답", deep: "심층 처리" }[state.settings?.routing?.profile ?? "auto"])}</span>
+            <button className="icon-button" onClick={toggleInspector} aria-label="실행 패널 전환">
               {inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
             </button>
           </div>
         </header>
 
-        <div className="conversation-area">
+        <div className="conversation-area" tabIndex={0} aria-label="대화 내용">
           {loading ? (
             <div className="center-state"><LoaderCircle className="spin" size={26} /><span>Ari를 준비하고 있습니다</span></div>
           ) : !activeThreadId || messages.length === 0 ? (
@@ -692,10 +1034,10 @@ export function AriApp() {
             <div className="message-stream">
               <div className="thread-title-row">
                 <div>
-                  <span>{activeThread?.mode === "work" ? "WORK" : "CHAT"}</span>
+                  <span>{activeThread?.temporary ? "TEMPORARY CHAT" : activeThread?.mode === "work" ? "WORK" : "CHAT"}</span>
                   <h1>{activeThread?.title}</h1>
                 </div>
-                <button className="icon-button" aria-label="대화 메뉴"><MoreHorizontal size={18} /></button>
+                {activeThread?.temporary ? <button className="temporary-close" type="button" onClick={() => void closeTemporaryThread()}>임시 대화 종료</button> : activeThread && <div className="project-menu-anchor"><button className="icon-button" type="button" aria-label="대화 메뉴" aria-haspopup="menu" aria-expanded={threadMenuId === activeThread.id} onClick={() => setThreadMenuId((current) => current === activeThread.id ? undefined : activeThread.id)}><MoreHorizontal size={18} /></button>{threadMenuId === activeThread.id && <ThreadMenu thread={activeThread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(activeThread)} move={() => openThreadMove(activeThread)} remove={() => { setDeletingThread(activeThread); setThreadMenuId(undefined); }} />}</div>}
               </div>
               {messages.map((message) => (
                 <article key={message.id} className={`message ${message.role}`}>
@@ -710,7 +1052,7 @@ export function AriApp() {
                   </div>
                 </article>
               ))}
-              {mode === "work" && activeRun && <WorkRunCard run={activeRun} onApprove={approveRun} onCancel={cancelRun} busy={sending} />}
+              {mode === "work" && activeRun && <WorkRunCard run={activeRun} onApprove={approveRun} onRevise={() => { setWorkFeedbackMode("revise"); setWorkFeedback(""); }} onReject={() => { setWorkFeedbackMode("reject"); setWorkFeedback(""); }} onCancel={cancelRun} busy={sending} />}
               {sending && mode === "chat" && (
                 <article className="message assistant pending-message">
                   <div className="message-avatar"><Bot size={17} /></div>
@@ -781,7 +1123,12 @@ export function AriApp() {
                         const supportsChat = provider.roles?.includes("main") ?? true;
                         return <div className="model-submenu"><div><strong>{provider.label}</strong><small>{supportsChat ? "사용 가능한 모델" : "전문 Agent 전용"}</small></div>{models.map((model) => <button key={model} type="button" disabled={!supportsChat} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}><span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}</button>)}</div>;
                       })()}
-                      <div className="popover-static-row"><span>추론 강도</span><small>Provider 기본값 사용</small></div>
+                      <div className="reasoning-options" aria-label="추론 강도">
+                        <div className="popover-static-row"><span>추론 강도</span><small>{selectedReasoningOptions.length ? reasoningEffortLabels[selectedReasoningEffort] : "이 모델은 별도 설정 없음"}</small></div>
+                        {selectedReasoningOptions.length > 0 && <div className="reasoning-choice-list" role="group" aria-label="추론 강도 선택">
+                          {(["auto", ...selectedReasoningOptions] as ReasoningEffort[]).map((effort) => <button key={effort} type="button" className={selectedReasoningEffort === effort ? "selected" : ""} onClick={() => selectedProvider && selectedModel && void setModelSelection(selectedProvider.id, selectedModel, effort)}>{reasoningEffortLabels[effort]}{selectedReasoningEffort === effort && <Check size={14} />}</button>)}
+                        </div>}
+                      </div>
                       <div className="popover-static-row"><span>속도</span><small>Provider 기본값 사용</small></div>
                       {selectableProviders[0] && <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button>}
                     </div>
@@ -790,11 +1137,11 @@ export function AriApp() {
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
               </div>
               <button className="send-button" type="submit" disabled={!composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
-                {sending ? <Square size={14} fill="currentColor" /> : <ArrowUp size={18} />}
+                {sending ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}
               </button>
             </div>
           </form>
-          <p className="composer-note">Ari는 실수할 수 있습니다. 중요한 외부 작업은 승인 후 실행됩니다.</p>
+          <p className="composer-note">Ari는 실수할 수 있습니다. 외부 쓰기 도구는 현재 비활성화되어 있습니다.</p>
         </div>
       </section>
 
@@ -873,16 +1220,19 @@ export function AriApp() {
         </div>
       </aside>
 
+      {sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="사이드바 닫기" onClick={() => setSidebarOpen(false)} />}
+      {inspectorOpen && !sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="실행 패널 닫기" onClick={() => setInspectorOpen(false)} />}
+
       {projectDialog && (
-        <div className="modal-backdrop" onMouseDown={() => setProjectDialog(false)}>
-          <form className="modal" onSubmit={createProject} onMouseDown={(event) => event.stopPropagation()}>
+        <AccessibleDialog title="새 프로젝트" onClose={() => setProjectDialog(false)}>
+          <form onSubmit={createProject}>
             <div className="modal-icon"><Folder size={21} /></div>
             <h2>새 프로젝트</h2>
             <p>관련 대화, 업무, 지침과 파일을 한곳에 모읍니다.</p>
             <label>프로젝트 이름<input autoFocus value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="예: 2026 사업계획" /></label>
             <div className="modal-actions"><button type="button" onClick={() => setProjectDialog(false)}>취소</button><button className="primary" type="submit">프로젝트 만들기</button></div>
           </form>
-        </div>
+        </AccessibleDialog>
       )}
 
       {renamingProject && (
@@ -906,13 +1256,92 @@ export function AriApp() {
         </AccessibleDialog>
       )}
 
+      {renamingThread && (
+        <AccessibleDialog title="대화 이름 변경" onClose={() => setRenamingThread(undefined)}>
+          <form onSubmit={renameThreadSubmit}>
+            <div className="modal-icon"><Pencil size={21} /></div>
+            <h2>대화 이름 변경</h2>
+            <p>메시지와 Work 기록은 그대로 유지됩니다.</p>
+            <label>대화 이름<input autoFocus value={threadRenameValue} onChange={(event) => setThreadRenameValue(event.target.value)} maxLength={120} /></label>
+            <div className="modal-actions"><button type="button" onClick={() => setRenamingThread(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+          </form>
+        </AccessibleDialog>
+      )}
+
+      {movingThread && (
+        <AccessibleDialog title="대화 이동" onClose={() => setMovingThread(undefined)}>
+          <form onSubmit={moveThreadSubmit}>
+            <div className="modal-icon"><Folder size={21} /></div>
+            <h2>다른 프로젝트로 이동</h2>
+            <p>실행 중인 Work가 있으면 서버가 이동을 거절합니다.</p>
+            <label>대상 프로젝트<select autoFocus value={movingThreadProjectId} onChange={(event) => setMovingThreadProjectId(event.target.value)}>{activeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+            <div className="modal-actions"><button type="button" onClick={() => setMovingThread(undefined)}>취소</button><button className="primary" type="submit">이동</button></div>
+          </form>
+        </AccessibleDialog>
+      )}
+
+      {deletingThread && (
+        <AccessibleDialog title="대화 삭제 확인" onClose={() => setDeletingThread(undefined)}>
+          <div className="modal-icon"><Trash2 size={21} /></div>
+          <h2>대화를 삭제할까요?</h2>
+          <p>메시지, Work, Task와 Event가 함께 삭제됩니다. 집계 사용량은 식별자를 제거한 뒤 유지되며 실행 중인 Work가 있으면 삭제되지 않습니다.</p>
+          <div className="modal-actions"><button type="button" onClick={() => setDeletingThread(undefined)}>취소</button><button className="danger-button" type="button" onClick={() => void deleteThread()}>삭제</button></div>
+        </AccessibleDialog>
+      )}
+
       {searchOpen && (
-        <div className="modal-backdrop search-backdrop" onMouseDown={() => setSearchOpen(false)}>
-          <div className="search-dialog" onMouseDown={(event) => event.stopPropagation()}>
-            <Search size={19} /><input autoFocus placeholder="대화와 프로젝트 검색" /><kbd>ESC</kbd>
-          <div className="search-results"><p>최근 대화</p>{state.threads.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5).map((thread) => <button key={thread.id} onClick={() => { selectThread(thread); setSearchOpen(false); }}><MessageSquareText size={15} />{thread.title}</button>)}</div>
+        <AccessibleDialog title="대화 검색" onClose={() => setSearchOpen(false)} className="search-modal">
+          <div className="search-input-row">
+            <Search size={19} />
+            <input
+              autoFocus
+              aria-label="검색어"
+              placeholder="대화 제목과 메시지 본문 검색"
+              value={searchQuery}
+              onChange={(event) => {
+                setSearchQuery(event.target.value);
+                setSearchResults([]);
+                setSearchIndex(0);
+                if (!event.target.value.trim()) setSearching(false);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setSearchIndex((index) => Math.min(index + 1, displayedSearchResults.length - 1));
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  setSearchIndex((index) => Math.max(index - 1, 0));
+                } else if (event.key === "Enter" && displayedSearchResults[searchIndex]) {
+                  event.preventDefault();
+                  selectThread(displayedSearchResults[searchIndex].thread);
+                  setSearchOpen(false);
+                }
+              }}
+            />
+            {searching ? <LoaderCircle className="spin" size={17} /> : <kbd>ESC</kbd>}
           </div>
-        </div>
+          <div className="search-filters">
+            <label>프로젝트<select value={searchProjectId} onChange={(event) => setSearchProjectId(event.target.value)}><option value="all">전체</option>{activeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+            <label>상태<select value={searchStatus} onChange={(event) => setSearchStatus(event.target.value as typeof searchStatus)}><option value="active">활성</option><option value="archived">보관됨</option><option value="all">전체</option></select></label>
+            <label>모드<select value={searchMode} onChange={(event) => setSearchMode(event.target.value as typeof searchMode)}><option value="all">전체</option><option value="chat">Chat</option><option value="work">Work</option></select></label>
+          </div>
+          <div className="search-results" role="listbox" aria-label="검색 결과">
+            <p>{searchQuery.trim() ? `${displayedSearchResults.length}개 결과` : "최근 대화"}</p>
+            {displayedSearchResults.map((result, index) => <button key={result.thread.id} role="option" aria-selected={index === searchIndex} className={index === searchIndex ? "selected" : ""} onMouseEnter={() => setSearchIndex(index)} onClick={() => { selectThread(result.thread); setSearchOpen(false); }}><MessageSquareText size={15} /><span><strong>{result.thread.title}</strong><small>{result.snippet}</small></span></button>)}
+            {!searching && displayedSearchResults.length === 0 && <p className="empty-list">검색 결과가 없습니다.</p>}
+          </div>
+        </AccessibleDialog>
+      )}
+      {workFeedbackMode && (
+        <AccessibleDialog title={workFeedbackMode === "revise" ? "계획 수정 요청" : "계획 거절"} onClose={() => setWorkFeedbackMode(undefined)}>
+          <form onSubmit={submitPlanFeedback}>
+            <div className="modal-icon">{workFeedbackMode === "revise" ? <Pencil size={21} /> : <XCircle size={21} />}</div>
+            <h2>{workFeedbackMode === "revise" ? "계획을 어떻게 바꿀까요?" : "이 계획을 거절할까요?"}</h2>
+            <p>{workFeedbackMode === "revise" ? "기존 계획은 보존되며 새 revision이 준비된 뒤 다시 승인을 기다립니다." : "거절 사유를 감사 이벤트로 남기고 이 Work를 취소합니다."}</p>
+            <label>피드백<textarea autoFocus value={workFeedback} onChange={(event) => setWorkFeedback(event.target.value)} maxLength={4000} rows={5} required /></label>
+            <div className="modal-actions"><button type="button" onClick={() => setWorkFeedbackMode(undefined)}>닫기</button><button className={workFeedbackMode === "reject" ? "danger-button" : "primary"} type="submit" disabled={sending || !workFeedback.trim()}>{workFeedbackMode === "revise" ? "수정 요청" : "계획 거절"}</button></div>
+          </form>
+        </AccessibleDialog>
       )}
       {pendingSystemApproval && (
         <AccessibleDialog title="PC 정보 조회 승인" onClose={() => setPendingSystemApproval(false)}>
@@ -953,7 +1382,53 @@ function PermissionOption({
   );
 }
 
-function WorkRunCard({ run, onApprove, onCancel, busy }: { run: RunView; onApprove: () => void; onCancel: () => void; busy: boolean }) {
+function ThreadMenu({
+  thread,
+  projects,
+  close,
+  updateThread,
+  exportData,
+  rename,
+  move,
+  remove,
+}: {
+  thread: ThreadView;
+  projects: ProjectView[];
+  close: () => void;
+  updateThread: (threadId: string, body: Record<string, unknown>) => Promise<void>;
+  exportData: (scope: "thread", id: string, format: "json" | "markdown") => Promise<void>;
+  rename: () => void;
+  move: () => void;
+  remove: () => void;
+}) {
+  return (
+    <div className="project-menu thread-menu" role="menu" aria-label={`${thread.title} 대화 설정`} onKeyDown={(event) => handleMenuKeys(event, close)}>
+      <button autoFocus type="button" role="menuitem" onClick={() => { void updateThread(thread.id, { pinned: !thread.pinnedAt }); close(); }}><Pin size={16} />{thread.pinnedAt ? "고정 해제" : "대화 고정"}</button>
+      <button type="button" role="menuitem" onClick={rename}><Pencil size={16} />대화 이름 변경</button>
+      <button type="button" role="menuitem" disabled={projects.length < 2} title={projects.length < 2 ? "이동할 다른 활성 프로젝트가 없습니다." : undefined} onClick={move}><Folder size={16} />다른 프로젝트로 이동</button>
+      <button type="button" role="menuitem" onClick={() => { void updateThread(thread.id, { archived: thread.status !== "archived" }); close(); }}><Archive size={16} />{thread.status === "archived" ? "대화 복원" : "대화 보관"}</button>
+      <button type="button" role="menuitem" onClick={() => { void exportData("thread", thread.id, "json"); close(); }}><FileText size={16} />JSON 내보내기</button>
+      <button type="button" role="menuitem" onClick={() => { void exportData("thread", thread.id, "markdown"); close(); }}><FileText size={16} />Markdown 내보내기</button>
+      <button type="button" role="menuitem" className="danger" onClick={remove}><Trash2 size={16} />대화 삭제</button>
+    </div>
+  );
+}
+
+function WorkRunCard({
+  run,
+  onApprove,
+  onRevise,
+  onReject,
+  onCancel,
+  busy,
+}: {
+  run: RunView;
+  onApprove: () => void;
+  onRevise: () => void;
+  onReject: () => void;
+  onCancel: () => void;
+  busy: boolean;
+}) {
   const tasks = runTasks(run);
   return (
     <section className="work-card">
@@ -975,7 +1450,11 @@ function WorkRunCard({ run, onApprove, onCancel, busy }: { run: RunView; onAppro
       {run.status === "awaiting_approval" && (
         <div className="approval-row">
           <div><ShieldCheck size={17} /><span>계획만 승인합니다. 외부 변경은 별도 승인을 요청합니다.</span></div>
-          <button onClick={onApprove} disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />} 승인하고 실행</button>
+          <div className="approval-actions">
+            <button type="button" className="secondary" onClick={onRevise} disabled={busy}><Pencil size={15} />수정 요청</button>
+            <button type="button" className="secondary danger-text" onClick={onReject} disabled={busy}><X size={15} />거절</button>
+            <button type="button" onClick={onApprove} disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />} 승인하고 실행</button>
+          </div>
         </div>
       )}
       {!terminalRunStatuses.has(run.status) && run.status !== "awaiting_approval" && <button className="cancel-run" onClick={onCancel}><Square size={12} fill="currentColor" /> 실행 중지</button>}

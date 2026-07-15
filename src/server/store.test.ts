@@ -263,6 +263,7 @@ describe("AriJsonStore", () => {
       routing: { profile: "local-first", localOnly: true },
       usage: { monthlyCostWarningUsd: 7.5 },
       dataControls: { temporaryChatRetentionHours: 12 },
+      modelSelection: { providerId: "codex", model: "gpt-5.6-terra", reasoningEffort: "high" },
     });
     const restarted = new AriJsonStore({ dataDir: path.dirname(store.filePath) });
     await restarted.initialize();

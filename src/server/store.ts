@@ -989,7 +989,9 @@ function validateSettings(value: unknown): asserts value is AriSettings {
     value.modelSelection !== undefined &&
     (!isRecord(value.modelSelection) ||
       (value.modelSelection.providerId !== undefined && !isText(value.modelSelection.providerId)) ||
-      (value.modelSelection.model !== undefined && !isText(value.modelSelection.model)))
+      (value.modelSelection.model !== undefined && !isText(value.modelSelection.model)) ||
+      (value.modelSelection.reasoningEffort !== undefined &&
+        !["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(String(value.modelSelection.reasoningEffort))))
   ) {
     throw new StoreCorruptError("Ari model selection settings are invalid.");
   }

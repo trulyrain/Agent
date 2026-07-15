@@ -14,11 +14,20 @@ export function AccessibleDialog({
   className?: string;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
+  const restoreRef = useRef<HTMLElement | null>(
+    typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
+  );
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
-    restoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
+    const restoreFocusTo = restoreRef.current;
     const focusable = () =>
       [...(dialog?.querySelectorAll<HTMLElement>(
         'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -27,7 +36,7 @@ export function AccessibleDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
       if (event.key !== "Tab") return;
       const items = focusable();
@@ -47,9 +56,9 @@ export function AccessibleDialog({
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = "";
-      restoreRef.current?.focus();
+      restoreFocusTo?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>

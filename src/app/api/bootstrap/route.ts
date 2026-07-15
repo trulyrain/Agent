@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 
 import { apiError } from "@/server/http";
 import { ariRuntime, summarizeUsage } from "@/server/runtime";
@@ -6,27 +7,39 @@ import { ariRuntime, summarizeUsage } from "@/server/runtime";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+const querySchema = z.object({
+  temporaryThreadId: z.string().uuid().optional(),
+});
+
+export async function GET(request: Request) {
   try {
     await ariRuntime.initialize();
+    const url = new URL(request.url);
+    const query = querySchema.parse({
+      temporaryThreadId: url.searchParams.get("temporaryThreadId") ?? undefined,
+    });
     const [data, providers] = await Promise.all([
       ariRuntime.store.snapshot(),
       ariRuntime.providerStatuses(),
     ]);
     const runs = await ariRuntime.enrichedRuns(data.runs);
     const usage = summarizeUsage(data.usageEntries);
-    const temporaryThreadIds = new Set(
-      data.threads.filter((thread) => thread.temporary).map((thread) => thread.id),
+    const hiddenTemporaryThreadIds = new Set(
+      data.threads
+        .filter((thread) => thread.temporary && thread.id !== query.temporaryThreadId)
+        .map((thread) => thread.id),
     );
 
     return NextResponse.json(
       {
         projects: data.projects,
-        threads: data.threads.filter((thread) => !thread.temporary),
-        messages: data.messages.filter(
-          (message) => message.role !== "tool" && !temporaryThreadIds.has(message.threadId),
+        threads: data.threads.filter(
+          (thread) => !thread.temporary || thread.id === query.temporaryThreadId,
         ),
-        runs: runs.filter((run) => !temporaryThreadIds.has(run.threadId)),
+        messages: data.messages.filter(
+          (message) => message.role !== "tool" && !hiddenTemporaryThreadIds.has(message.threadId),
+        ),
+        runs: runs.filter((run) => !hiddenTemporaryThreadIds.has(run.threadId)),
         providers,
         usage,
         settings: data.settings,

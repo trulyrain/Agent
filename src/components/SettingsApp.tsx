@@ -11,18 +11,29 @@ type Settings = {
   routing: { profile: "auto" | "local-first" | "fast" | "deep"; localOnly: boolean };
   usage: { monthlyCostWarningUsd: number };
   dataControls: { temporaryChatRetentionHours: number };
-  modelSelection?: { providerId?: string; model?: string };
+  localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
+  modelSelection?: { providerId?: string; model?: string; reasoningEffort?: ReasoningEffort };
 };
-type Provider = { id: string; label: string; configured: boolean; status: string; model?: string; models?: string[]; detail?: string };
+type ReasoningEffort = "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+type Provider = { id: string; label: string; configured: boolean; status: string; model?: string; models?: string[]; detail?: string; reasoningEfforts?: Record<string, ReasoningEffort[]> };
+type Diagnostics = {
+  storage: { data: string; workspaces: string; schemaVersion: number };
+  security: { loopbackOnly: boolean; browserCredentials: boolean; demoMode: boolean };
+  app: { version: string; persistence: string };
+};
+type ImportPreview = {
+  scope: "project" | "thread";
+  projectName: string;
+  counts: { projects: number; threads: number; messages: number; runs: number; runTasks: number; runEvents: number };
+  remapsIds: true;
+};
+const reasoningEffortLabels: Record<ReasoningEffort, string> = { auto: "자동", minimal: "최소", low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대", ultra: "울트라" };
 
 const disabledTabs = [
   ["Agents & Tools", "Phase 3: tools and connectors are not enabled yet."],
   ["Personalization & Memory", "Phase 5: memory policy is not implemented yet."],
   ["Apps & Plugins", "Phase 3: app and plugin controls are not enabled yet."],
   ["Notifications", "Phase 4: notifications are not implemented yet."],
-  ["Storage", "Phase 3: storage management is not implemented yet."],
-  ["Security", "Phase 3: security controls are not implemented yet."],
-  ["Advanced & About", "Phase 3: advanced diagnostics are not implemented yet."],
 ] as const;
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -37,12 +48,16 @@ export function SettingsApp() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [message, setMessage] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<Diagnostics>();
+  const [importSession, setImportSession] = useState<{ token: string; preview: ImportPreview }>();
+  const [importing, setImporting] = useState(false);
 
   const load = async () => {
     try {
-      const next = await requestJson<{ settings: Settings; providers: Provider[] }>("/api/settings", { cache: "no-store" });
+      const next = await requestJson<{ settings: Settings; providers: Provider[]; diagnostics: Diagnostics }>("/api/settings", { cache: "no-store" });
       setSettings(next.settings);
       setProviders(next.providers);
+      setDiagnostics(next.diagnostics);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "설정을 불러오지 못했습니다.");
     }
@@ -54,6 +69,7 @@ export function SettingsApp() {
     document.documentElement.dataset.fontScale = settings.accessibility.fontScale;
     document.documentElement.dataset.highContrast = String(settings.accessibility.highContrast);
     document.documentElement.dataset.reducedMotion = String(settings.accessibility.reducedMotion);
+    document.documentElement.lang = settings.language;
   }, [settings]);
 
   async function save(event: FormEvent) {
@@ -76,16 +92,59 @@ export function SettingsApp() {
       setMessage("공급자 연결 점검을 완료했습니다.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "점검하지 못했습니다."); }
   }
+
+  async function previewImport(file?: File) {
+    if (!file) return;
+    setImporting(true);
+    setImportSession(undefined);
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      const rawBundle = parsed && typeof parsed === "object" && "bundle" in parsed
+        ? (parsed as { bundle: unknown }).bundle
+        : parsed;
+      const result = await requestJson<{ token: string; preview: ImportPreview }>("/api/data/import/preview", {
+        method: "POST",
+        body: JSON.stringify({ bundle: rawBundle }),
+      });
+      setImportSession(result);
+      setMessage("가져오기 파일을 검증했습니다. 아래 변경을 확인한 뒤 승인하세요.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "가져오기 파일을 검증하지 못했습니다.");
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function commitImport() {
+    if (!importSession) return;
+    setImporting(true);
+    try {
+      await requestJson("/api/data/import/commit", {
+        method: "POST",
+        body: JSON.stringify({ token: importSession.token }),
+      });
+      setImportSession(undefined);
+      setMessage("가져오기를 완료했습니다. 모든 ID는 새 값으로 안전하게 remap되었습니다.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "가져오기를 완료하지 못했습니다.");
+    } finally {
+      setImporting(false);
+    }
+  }
   const selectableProviders = providers.filter((provider) => provider.configured && provider.model);
   const selectedProvider = selectableProviders.find((provider) => provider.id === settings?.modelSelection?.providerId) ?? selectableProviders[0];
   const selectableModels = selectedProvider ? [...new Set([...(selectedProvider.models ?? []), selectedProvider.model].filter(Boolean))] : [];
+  const selectedModel = settings?.modelSelection?.model && selectableModels.includes(settings.modelSelection.model) ? settings.modelSelection.model : selectedProvider?.model;
+  const reasoningOptions = selectedProvider && selectedModel ? selectedProvider.reasoningEfforts?.[selectedModel] ?? [] : [];
+  const selectedReasoningEffort = reasoningOptions.includes(settings?.modelSelection?.reasoningEffort ?? "auto") ? settings?.modelSelection?.reasoningEffort ?? "auto" : "auto";
   if (!settings) return <main className="settings-page"><p>설정을 준비하고 있습니다…</p></main>;
   return <main className="settings-page">
     <header><div><Link href="/">← Ari</Link><h1>설정</h1><p>자격 증명은 이 화면에 표시하거나 저장하지 않습니다.</p></div></header>
     <form onSubmit={save} className="settings-layout">
       <section className="settings-card"><h2>General & Accessibility</h2>
         <label>테마<select value={settings.theme} onChange={(e) => setSettings({ ...settings, theme: e.target.value as Settings["theme"] })}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-        <label>언어<select value={settings.language} onChange={(e) => setSettings({ ...settings, language: e.target.value as Settings["language"] })}><option value="ko-KR">한국어</option><option value="en-US">English</option></select></label>
+        <label>언어<select value="ko-KR" onChange={(e) => setSettings({ ...settings, language: e.target.value as Settings["language"] })}><option value="ko-KR">한국어</option></select></label>
+        <p className="settings-note">Phase 1에서 완전히 지원하는 UI 언어는 한국어입니다.</p>
         <label>IANA timezone<input value={settings.timezone} onChange={(e) => setSettings({ ...settings, timezone: e.target.value })} placeholder="Asia/Seoul" /></label>
         <label>글자 크기<select value={settings.accessibility.fontScale} onChange={(e) => setSettings({ ...settings, accessibility: { ...settings.accessibility, fontScale: e.target.value as Settings["accessibility"]["fontScale"] } })}><option value="normal">기본</option><option value="large">크게</option><option value="larger">더 크게</option></select></label>
         <label><input type="checkbox" checked={settings.accessibility.reducedMotion} onChange={(e) => setSettings({ ...settings, accessibility: { ...settings.accessibility, reducedMotion: e.target.checked } })} /> 동작 줄이기</label>
@@ -98,11 +157,19 @@ export function SettingsApp() {
         <p className="settings-note">이 값은 경고 기준입니다. Phase 7의 hard stop은 아직 구현되지 않았습니다.</p>
       </section>
       <section className="settings-card"><h2>Providers & Models</h2><button type="button" onClick={() => void diagnose()}>연결 점검</button>
-        {selectedProvider && <><label>채팅 Provider<select value={settings.modelSelection?.providerId ?? selectedProvider.id} onChange={(e) => { const provider = selectableProviders.find((item) => item.id === e.target.value); setSettings({ ...settings, modelSelection: { providerId: provider?.id, model: provider?.model } }); }}><>{selectableProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}</></select></label>
-        <label>채팅 모델<select value={settings.modelSelection?.model ?? selectedProvider.model} onChange={(e) => setSettings({ ...settings, modelSelection: { providerId: selectedProvider.id, model: e.target.value } })}>{selectableModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label></>}
+        {selectedProvider && <><label>채팅 Provider<select value={settings.modelSelection?.providerId ?? selectedProvider.id} onChange={(e) => { const provider = selectableProviders.find((item) => item.id === e.target.value); setSettings({ ...settings, modelSelection: { providerId: provider?.id, model: provider?.model, reasoningEffort: "auto" } }); }}><>{selectableProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}</></select></label>
+        <label>채팅 모델<select value={selectedModel ?? selectedProvider.model} onChange={(e) => setSettings({ ...settings, modelSelection: { providerId: selectedProvider.id, model: e.target.value, reasoningEffort: "auto" } })}>{selectableModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label>
+        {reasoningOptions.length > 0 && <label>추론 강도<select value={selectedReasoningEffort} onChange={(e) => setSettings({ ...settings, modelSelection: { providerId: selectedProvider.id, model: selectedModel, reasoningEffort: e.target.value as ReasoningEffort } })}><option value="auto">자동 (Codex 기본값)</option>{reasoningOptions.map((effort) => <option key={effort} value={effort}>{reasoningEffortLabels[effort]}</option>)}</select></label>}</>}
         <p className="settings-note">선택한 Provider/모델은 새 Chat 요청에 적용됩니다. 목록은 연결 점검으로 갱신됩니다.</p>{providers.map((provider) => <div className="settings-provider" key={provider.id}><strong>{provider.label}</strong><span>{provider.configured ? provider.status : "not configured"}</span><small>{provider.model ?? provider.detail}</small></div>)}</section>
-      <section className="settings-card"><h2>Data Controls</h2><label>Temporary Chat 보존 시간<input type="number" min="0" max="8760" value={settings.dataControls.temporaryChatRetentionHours} onChange={(e) => setSettings({ ...settings, dataControls: { temporaryChatRetentionHours: Number(e.target.value) } })} /> 시간</label><p className="settings-note">Temporary Chat은 일반 기록·검색·내보내기에서 제외되며 닫거나 만료되면 내용이 삭제됩니다. 집계 사용량은 식별자 없이 유지됩니다.</p></section>
+      <section className="settings-card"><h2>Data Controls</h2><label>Temporary Chat 보존 시간<input type="number" min="0" max="8760" value={settings.dataControls.temporaryChatRetentionHours} onChange={(e) => setSettings({ ...settings, dataControls: { temporaryChatRetentionHours: Number(e.target.value) } })} /> 시간</label><p className="settings-note">Temporary Chat은 일반 기록·검색·내보내기에서 제외되며 닫거나 만료되면 내용이 삭제됩니다. 집계 사용량은 식별자 없이 유지됩니다.</p>
+        <label className="import-picker">Ari JSON 가져오기<input type="file" accept="application/json,.json" disabled={importing} onChange={(event) => { void previewImport(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label>
+        <p className="settings-note">Project/Thread 내보내기는 메인 화면의 각 항목 메뉴에서 JSON 또는 Markdown으로 실행할 수 있습니다. 가져오기는 검증·미리보기 단계에서 데이터를 쓰지 않습니다.</p>
+        {importSession && <div className="import-preview" role="status"><strong>{importSession.preview.projectName}</strong><span>{importSession.preview.scope === "project" ? "Project" : "Thread"} 가져오기</span><dl><div><dt>대화</dt><dd>{importSession.preview.counts.threads}</dd></div><div><dt>메시지</dt><dd>{importSession.preview.counts.messages}</dd></div><div><dt>Work</dt><dd>{importSession.preview.counts.runs}</dd></div></dl><p>충돌을 피하기 위해 Project, Thread, Run과 Task ID를 모두 새 값으로 remap합니다.</p><div><button type="button" onClick={() => setImportSession(undefined)} disabled={importing}>취소</button><button type="button" onClick={() => void commitImport()} disabled={importing}>{importing ? "가져오는 중…" : "검증된 변경 승인"}</button></div></div>}
+      </section>
       <section className="settings-card"><h2>Usage & Budgets</h2><p className="settings-note">사용량은 메인 화면의 실행 패널에서 Provider별로 확인할 수 있습니다.</p></section>
+      <section className="settings-card"><h2>Storage</h2><p className="settings-note">경로 원문은 브라우저에 노출하지 않습니다.</p><dl className="diagnostic-list"><div><dt>데이터</dt><dd>{diagnostics?.storage.data ?? "서버 관리"}</dd></div><div><dt>Workspace</dt><dd>{diagnostics?.storage.workspaces ?? "서버 관리"}</dd></div><div><dt>Schema</dt><dd>v{diagnostics?.storage.schemaVersion ?? 2}</dd></div></dl><button type="button" disabled aria-disabled="true" title="Phase 7에서 backup/restore를 제공합니다.">Backup/restore · Phase 7</button></section>
+      <section className="settings-card"><h2>Security</h2><dl className="diagnostic-list"><div><dt>서버 공개 범위</dt><dd>{diagnostics?.security.loopbackOnly ? "Loopback only" : "확인 필요"}</dd></div><div><dt>브라우저 자격 증명</dt><dd>{diagnostics?.security.browserCredentials ? "위험" : "저장하지 않음"}</dd></div><div><dt>실행 모드</dt><dd>{diagnostics?.security.demoMode ? "Demo" : "Configured providers"}</dd></div></dl><p className="settings-note">키 원문은 환경 또는 향후 OS SecretProvider에서만 관리합니다.</p></section>
+      <section className="settings-card"><h2>Advanced & About</h2><dl className="diagnostic-list"><div><dt>Ari</dt><dd>v{diagnostics?.app.version ?? "0.1.0"}</dd></div><div><dt>영속 저장</dt><dd>{diagnostics?.app.persistence ?? "Local JSON"}</dd></div></dl><button type="button" disabled aria-disabled="true" title="Phase 7에서 background service를 제공합니다.">Background service · Phase 7</button></section>
       {disabledTabs.map(([title, reason]) => <section className="settings-card disabled-setting" key={title}><h2>{title}</h2><button type="button" disabled aria-disabled="true">사용 불가</button><p>{reason}</p></section>)}
       <footer className="settings-save"><span role="status">{message}</span><button type="submit" disabled={saving}>{saving ? "저장 중…" : "저장"}</button></footer>
     </form>

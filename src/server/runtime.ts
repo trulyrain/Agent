@@ -1,6 +1,7 @@
 import type {
   ProviderReadiness,
   ProviderStatus,
+  ReasoningEffort,
   RunEvent,
   RunTask,
   Sensitivity,
@@ -13,6 +14,7 @@ import {
   createStorePersistence,
 } from "./orchestrator";
 import { createProviderGateway, type ProviderGateway } from "./providers";
+import { reasoningEffortsForModel } from "./providers/reasoning";
 import { DeterministicModelRouter } from "./router";
 import { redactText } from "./security";
 import { AriJsonStore, StoreConflictError, StoreNotFoundError, store } from "./store";
@@ -119,6 +121,7 @@ export class AriRuntime {
           detail: safeReason ?? "Provider is not configured.",
           costClass: descriptor.costClass,
           roles: [...descriptor.roles],
+          reasoningEfforts: descriptor.reasoningEfforts,
         };
       }
 
@@ -134,6 +137,7 @@ export class AriRuntime {
           detail: safeReason ?? "Provider is currently unavailable.",
           costClass: descriptor.costClass,
           roles: [...descriptor.roles],
+          reasoningEfforts: descriptor.reasoningEfforts,
           latencyMs: persisted?.latencyMs,
           checkedAt: persisted?.checkedAt,
         };
@@ -153,6 +157,7 @@ export class AriRuntime {
           detail: `Temporarily paused after repeated failures. Retry in about ${retryInSeconds}s.`,
           costClass: descriptor.costClass,
           roles: [...descriptor.roles],
+          reasoningEfforts: descriptor.reasoningEfforts,
           latencyMs: persisted?.latencyMs,
           checkedAt: persisted?.checkedAt,
         };
@@ -172,6 +177,7 @@ export class AriRuntime {
           detail: sanitizeProviderDetail(persisted.detail ?? persisted.reason),
           costClass: descriptor.costClass,
           roles: [...descriptor.roles],
+          reasoningEfforts: descriptor.reasoningEfforts,
         };
       }
 
@@ -195,7 +201,11 @@ export class AriRuntime {
     return this.diagnoseProvidersInternal();
   }
 
-  async assertSelectableModel(providerId: string, model: string): Promise<void> {
+  async assertSelectableModel(
+    providerId: string,
+    model: string,
+    reasoningEffort?: ReasoningEffort,
+  ): Promise<void> {
     const provider = (await this.providerStatuses()).find((item) => item.id === providerId);
     if (!provider?.configured || !provider.available) {
       throw new StoreConflictError("선택한 Provider는 현재 서버에서 사용할 수 없습니다.");
@@ -206,6 +216,13 @@ export class AriRuntime {
     const models = provider.models?.length ? provider.models : provider.model ? [provider.model] : [];
     if (!models.includes(model)) {
       throw new StoreConflictError("선택한 모델은 서버가 확인한 Provider 모델 목록에 없습니다.");
+    }
+    if (
+      reasoningEffort &&
+      reasoningEffort !== "auto" &&
+      !reasoningEffortsForModel(providerId, model).includes(reasoningEffort)
+    ) {
+      throw new StoreConflictError("선택한 추론 강도는 이 모델에서 사용할 수 없습니다.");
     }
   }
 
@@ -256,6 +273,7 @@ export class AriRuntime {
               : "Provider diagnostics failed."),
           costClass: descriptor.costClass,
           roles: [...descriptor.roles],
+          reasoningEfforts: descriptor.reasoningEfforts,
           latencyMs,
           checkedAt: new Date().toISOString(),
         };
@@ -369,7 +387,6 @@ export class AriRuntime {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
     await this.store.purgeExpiredTemporaryThreads();
-    await this.diagnoseProvidersInternal();
   }
 }
 
@@ -466,6 +483,12 @@ export function sanitizeProviderDetail(detail: string | undefined): string | und
     process.env.OPENAI_API_KEY,
     process.env.GEMINI_API_KEY,
   ])
+    .replace(
+      /\b(?:ARI|LOCAL_LLM|OPENAI|GEMINI|CODEX|ANTIGRAVITY)_[A-Z0-9_]+\b/g,
+      "server setting",
+    )
+    .replace(/server setting and server setting are required\./gi, "Required server settings are missing.")
+    .replace(/server setting is false\./gi, "Disabled in server settings.")
     .replace(/\s+/g, " ")
     .trim();
   return safe.slice(0, 500);

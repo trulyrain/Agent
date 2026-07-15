@@ -13,6 +13,18 @@ Ari는 개인 PC에서 실행하는 로컬 우선(local-first) 개인 업무 에
 
 두 모드는 같은 프로젝트와 대화 기록을 사용하지만 완료 기준이 다릅니다. Chat은 답변이 결과이고, Work는 검증 가능한 작업 상태와 결과물(artifact)이 결과입니다. 자세한 구분은 [아키텍처 문서](docs/architecture.md)를 참고하세요.
 
+## Phase 1에서 현재 사용할 수 있는 기능
+
+- Project와 대화를 생성·이름 변경·고정·보관/복원·이동·삭제하고 JSON/Markdown으로 내보낼 수 있습니다.
+- 최근 대화는 Project 아래에서 접고 펼칠 수 있으며, 제목과 메시지 본문을 Project·상태·모드 필터로 검색해 기존 세션을 이어갈 수 있습니다.
+- Temporary Chat은 일반 기록·검색·Project export에서 제외되고 닫기 또는 보존기간 만료 시 정리됩니다.
+- Work 계획을 승인하기 전에 수정 요청하거나 거절할 수 있고, 승인 후 전문 Agent 실행 상태와 사용량을 확인할 수 있습니다.
+- Settings에서 theme, 한국어 UI, IANA timezone, 글자 크기, 고대비, 동작 줄이기, routing/privacy, 모델/추론 강도, 비용 경고와 Temporary 보존기간을 저장할 수 있습니다.
+- Provider/모델 선택과 명시적 연결 점검, 로컬 PC 정보 조회 승인 정책이 서버에서 동작합니다. 키와 내부 환경 변수 이름은 browser payload에 노출하지 않습니다.
+- 메뉴·대화상자·검색은 keyboard와 focus 복귀를 지원하며 360px, 768px, desktop viewport에서 검증했습니다.
+
+Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/acceptance-matrix.md)와 [최종 보고서](docs/implementation/terra-phase-1/final-report.md)에 기록합니다. Streaming, 메시지 편집/재생성/분기, 파일 첨부와 강한 실행 sandbox는 이후 단계입니다.
+
 ## 현재 MVP 구조
 
 ```text

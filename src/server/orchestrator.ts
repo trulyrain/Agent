@@ -98,6 +98,7 @@ export interface ChatInput {
   history?: readonly ChatMessage[];
   preferredProvider?: ProviderId;
   preferredModel?: string;
+  reasoningEffort?: CompleteRequest["reasoningEffort"];
   policy?: RoutingPolicy;
   budgetUsd?: number;
   signal?: AbortSignal;
@@ -269,6 +270,7 @@ export class AriOrchestrator {
         role: "main",
         mode: "chat",
         sensitivity,
+        reasoningEffort: input.reasoningEffort,
         signal: input.signal,
       },
       route: {

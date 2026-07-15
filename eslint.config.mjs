@@ -3,5 +3,12 @@ import nextVitals from "eslint-config-next/core-web-vitals";
 
 export default defineConfig([
   ...nextVitals,
-  globalIgnores([".next/**", "coverage/**", "data/**", "storage/workspaces/**"]),
+  globalIgnores([
+    ".next/**",
+    ".playwright/**",
+    "playwright-report/**",
+    "coverage/**",
+    "data/**",
+    "storage/workspaces/**",
+  ]),
 ]);

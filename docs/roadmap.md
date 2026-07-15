@@ -1,6 +1,6 @@
 # Ari 단계별 로드맵
 
-> 개정일: 2026-07-14  
+> 개정일: 2026-07-15
 > 제품 기준선: 현재 ChatGPT Web의 `Chat`과 `Work` 정보구조·핵심 상호작용  
 > 상세 격차표: [ChatGPT Web 기능 동등성 감사](chatgpt-parity-audit.md)
 
@@ -35,21 +35,21 @@ Ari는 한 대의 개인 PC에서 실행되는 로컬 우선 개인 업무 에�
 
 | 영역 | 상태 | 설명 |
 | --- | --- | --- |
-| 3-pane ChatGPT형 셸 | 부분 | Project/대화/중앙 Chat·Work/실행 패널은 있으나 여러 control이 장식 상태 |
+| 3-pane ChatGPT형 셸 | 완료(Phase 1) | Project/대화/중앙 Chat·Work/실행 패널과 mobile panel 동작 검증 |
 | Project/Thread 생성 | 완료 | 생성·선택·로컬 보존 가능 |
-| Project/Thread 관리 | 미구현 | rename, pin, archive, delete, move와 실제 검색 없음 |
+| Project/Thread 관리 | 완료(Phase 1) | rename, pin, archive/restore, delete, move, JSON/Markdown export와 본문 검색 |
 | Chat | 부분 | 단일 모델 완료 응답; streaming·stop·retry·edit·branch 없음 |
 | Work | 부분 | plan, 승인, 병렬 Task, verifier, synthesizer, cancel과 timeline |
-| Work 개입/산출물 | 미구현 | 계획 수정, 실행 steer, action 승인, Artifact preview/edit/download 없음 |
+| Work 개입/산출물 | 부분 | 계획 수정·거절·승인은 완료; 실행 steer, action별 승인, Artifact 편집은 후속 단계 |
 | Provider/Router | 완료 | local OpenAI-compatible, OpenAI, Gemini, Codex CLI, Demo와 정책 route |
 | 진단/회로 차단기 | 완료 | 명시적 probe, 저장 health, retryable failure 회로 차단 |
 | 사용량 원장 | 부분 | 호출별 provider/model/task token·예상 비용은 저장; 상세 UI와 예산 stop 없음 |
 | 재시작 안전성 | 부분 | 활성 실행을 interrupted로 정규화; 안전한 자동 재개 없음 |
-| Settings/Memory/Files | 미구현 | 설정 허브, Memory, 첨부, Library가 없음 |
+| Settings/Memory/Files | 부분 | Phase 1 Settings/Data Controls 완료; Memory, 첨부, Library는 미구현 |
 | Search/Research/Apps | 미구현 | Web Search, Deep Research, Plugin/App이 없음 |
 | Scheduled/Notifications | 미구현 | 백그라운드 예약과 알림이 없음 |
 
-현재 Phase 1 제품이 완성된 것으로 간주하지 않는다. 다음 단계에서 사용자에게 보이는 불일치부터 바로잡는다.
+Phase 1 상호작용 무결성과 Settings는 2026-07-15 acceptance gate를 통과했다. Phase 2는 자동 시작하지 않으며 다음 단계에서 Chat streaming·stop·메시지 조작을 구현한다.
 
 ## 3. 단계 개요
 
@@ -429,14 +429,4 @@ React component, Route Handler와 Agent prompt가 특정 DB, Queue, container SD
 
 ## 17. 바로 이어서 구현할 순서
 
-다음 작업 묶음은 단계 1을 완성하는 순서다.
-
-1. 비동작 control inventory를 테스트로 고정하고 mobile panel·keyboard 문제를 수정한다.
-2. Project/Thread rename, pin, archive, delete, move API와 UI를 연결한다.
-3. 제목·본문 전역 검색과 보관함을 실제화한다.
-4. Settings route, 영속 schema와 General/Provider/Routing/Data/Security 기본 화면을 만든다.
-5. Work 계획의 수정 요청·거절·취소 UI를 서버의 기존 feedback 경로와 연결한다.
-6. UI component, Playwright E2E, axe 접근성, responsive visual regression을 추가한다.
-7. 모든 표시 문구를 실제 Demo/Provider/route/approval 상태에 맞춰 검증한다.
-
-이 묶음이 완료된 뒤 단계 2의 SSE streaming과 메시지 조작으로 넘어간다.
+Phase 1은 완료됐고 Phase 2 착수 전 별도 승인만 남았다. 다음 묶음은 SSE streaming과 실제 stop, 메시지 edit/retry/branch, 응답 copy/feedback, Markdown/code/table 렌더링을 이 순서로 설계한다. Phase 1의 JSON 저장소·loopback·secret redaction·승인 경계는 그대로 유지한다.
