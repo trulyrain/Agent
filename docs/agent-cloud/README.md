@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-01 완료, AC-02 이후 구현 계획 확정**  
+상태: **AC-01·AC-02A 완료, AC-02B 이후 구현 계획 확정**
 작성 기준일: 2026-07-16  
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -27,6 +27,8 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [구현 순서](./work-breakdown.md): 현재 Phase 1 이후의 단계별 작업과 의존성
 - [수용 기준](./acceptance-matrix.md): 단계별 완료 판정과 금지 조건
 - [모델 제공자·Agent 오케스트레이션 구현 계획](./provider-agent-orchestration-plan.md): Settings 기반 실제 Provider 연결, Agent 역할/모델 배정, 고정 Chat/Work 대화와 실행 이력
+- [AC-02A 실행 규격](./ac02a-execution-spec.md): 별도 Host, SQLite WAL, lease/outbox/idempotency와 migration 계약
+- [AC-02A 완료 보고서](./ac02a-final-report.md): AC02-01~05 검증 evidence, rollback과 알려진 제한
 
 ## 현재 구현과의 관계
 

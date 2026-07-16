@@ -5,21 +5,26 @@
   "description": "A local-first, multi-model personal agent with Chat and Work modes.",
   "scripts": {
     "dev": "next dev",
+    "dev:agent-cloud": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-agent-cloud.ps1",
     "build": "next build",
+    "build:agent-host": "tsc -p tsconfig.agent-host.json",
     "start": "next start -H 127.0.0.1",
+    "start:agent-host": "npm run build:agent-host && node .ari-build/agent-host/main.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "test:agent-host:restart": "node scripts/test-agent-host-gateway-restart.mjs",
     "test:e2e:report": "playwright show-report",
     "check:secrets": "node scripts/check-secrets.mjs",
-    "check": "npm run check:secrets && npm run typecheck && npm run lint && npm test && npm run build"
+    "check": "npm run check:secrets && npm run typecheck && npm run build:agent-host && npm run lint && npm test && npm run build && npm run test:agent-host:restart"
   },
   "engines": {
     "node": ">=20.9.0"
   },
   "dependencies": {
+    "better-sqlite3": "12.11.1",
     "lucide-react": "^1.24.0",
     "next": "^16.2.10",
     "react": "^19.2.7",
@@ -29,6 +34,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
     "@playwright/test": "^1.61.1",
+    "@types/better-sqlite3": "7.6.13",
     "@types/node": "^26.1.1",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",

@@ -265,6 +265,16 @@ OpenAI-compatible 응답 형식은 데이터 보존이나 보안 정책을 의�
 
 PostgreSQL로 전환해도 자동으로 안전해지는 것은 아닙니다. DB 계정 최소 권한, TLS, migration 권한 분리, backup encryption과 row-level tenant 정책이 별도로 필요합니다.
 
+### AC-02A Agent Host와 SQLite
+
+- Agent Host는 `127.0.0.1`에만 bind하며 Web Gateway 이외의 RPC client도 session token을 제시해야 합니다.
+- token은 32 bytes 이상이며 source, browser payload, SQLite, argv와 log에 저장하지 않습니다.
+- SQLite는 WAL, foreign key, full synchronous, busy timeout과 startup quick integrity check를 적용합니다.
+- 알 수 없는 미래 schema와 migration checksum 변경은 fail closed하며 DB handle을 닫고 원본을 덮어쓰지 않습니다.
+- scheduler mutation과 queue completion은 owner/epoch/expiry fence를 다시 검사합니다.
+- state transition, outbox event와 idempotency result는 같은 transaction에 기록합니다.
+- JSON migration은 사용자 운영 파일 대신 임시 fixture로 검증하며 source JSON을 수정하지 않습니다.
+
 ## 14. 사고 대응
 
 ### 키 또는 인증 정보 노출

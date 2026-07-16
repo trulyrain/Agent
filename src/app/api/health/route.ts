@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { ariRuntime } from "@/server/runtime";
+import { safeAgentHostStatus } from "@/server/agent-host/client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -8,7 +9,10 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     await ariRuntime.initialize();
-    const providers = await ariRuntime.providerStatuses();
+    const [providers, agentHost] = await Promise.all([
+      ariRuntime.providerStatuses(),
+      safeAgentHostStatus(),
+    ]);
     return NextResponse.json({
       status: providers.some((provider) => provider.available) ? "ok" : "degraded",
       storage: "ready",
@@ -19,6 +23,7 @@ export async function GET() {
         status,
         model,
       })),
+      agentHost,
       time: new Date().toISOString(),
     });
   } catch (error) {

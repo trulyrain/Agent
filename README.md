@@ -2,7 +2,7 @@
 
 Ari는 개인 PC에서 실행하는 로컬 우선(local-first) 개인 업무 에이전트입니다. 브라우저에서 프로젝트를 만들고, `Chat`으로 빠르게 대화하거나 `Work`로 목표를 맡기면 Main Agent가 계획을 세우고 하위 Agent를 조정해 진행 상황과 결과물을 보여주는 것을 목표로 합니다.
 
-> 현재 버전은 **단일 사용자용 MVP**입니다. 하나의 Next.js 프로세스 안에서 UI, API, 오케스트레이션, 작업 실행을 처리하고 상태는 로컬 JSON 저장소에 기록합니다. PostgreSQL, 외부 작업 큐, 강한 OS 수준 샌드박스는 아직 사용하지 않습니다. 인터넷이나 사내 LAN에 그대로 공개하지 마세요.
+> 현재 버전은 **단일 사용자용 MVP**입니다. 기존 대화·설정 metadata는 로컬 JSON 저장소에 유지하면서, 선택적 Ari Agent Host가 SQLite WAL의 lease·durable queue·outbox를 별도 process에서 소유합니다. 실제 LLM/CLI 실행 전환과 강한 OS 수준 sandbox는 아직 후속 단계입니다. 인터넷이나 사내 LAN에 그대로 공개하지 마세요.
 
 ## Chat과 Work
 
@@ -36,24 +36,40 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
 
 구현 범위와 검증 evidence는 [AC-01 완료 보고서](docs/agent-cloud/ac01-final-report.md)를 참고하세요.
 
+## Agent Cloud AC-02A에서 추가된 기반
+
+- Next.js와 분리된 `Ari Agent Host` process와 protocol/schema version 협상을 추가했습니다.
+- Agent Host RPC는 `127.0.0.1`에만 bind하고 32-byte 이상의 session token으로 인증합니다.
+- SQLite WAL schema v1이 sole-writer scheduler lease/epoch, durable queue, state+outbox transaction과 idempotency key/payload hash를 저장합니다.
+- JSON v3 migration은 운영 데이터를 직접 건드리지 않고 dry-run/checksum/commit/rollback을 수행할 수 있습니다.
+- `/api/agent-host/health`와 `/api/health`는 token, DB 경로와 환경변수를 제외한 safe status만 제공합니다.
+- 실제 Provider hot activation, credential wizard, immutable Chat/Work와 CLI/PTY 실행은 AC-02B 이후 범위입니다.
+
+실행 계약은 [AC-02A 실행 규격](docs/agent-cloud/ac02a-execution-spec.md)을 참고하세요.
+
 ## 현재 MVP 구조
 
 ```text
 브라우저
    │ HTTP JSON / polling
    ▼
-단일 Next.js 프로세스
+Next.js Web Gateway
    ├─ UI와 Route Handler
    ├─ Main Agent 오케스트레이터
    ├─ 인프로세스 하위 Agent 스케줄러
    ├─ Provider Gateway와 비용 라우터
-   └─ 승인·이벤트·사용량 기록
+   └─ 기존 승인·대화·사용량 기록
           │
           ├─ 로컬 JSON 저장소 (ARI_DATA_DIR)
           └─ 서버 관리/연결 workspace (`ARI_WORKSPACE_ROOT` 또는 사용자 profile의 `.ari/workspaces`)
+
+선택적 Ari Agent Host (별도 process)
+   ├─ authenticated loopback RPC
+   ├─ SQLite WAL sole writer
+   └─ durable queue / lease / outbox / migration
 ```
 
-이 경계는 의도적인 MVP 선택입니다. 한 대의 PC에서 빠르게 검증하기에는 단순하지만, 프로세스가 종료되면 실행 중인 메모리 작업은 중단되고 여러 Next.js 인스턴스가 같은 JSON 파일을 안전하게 공유할 수 없습니다. 확장 시 교체할 경계는 [로드맵](docs/roadmap.md)에 정리되어 있습니다.
+AC-02A는 durable control plane을 먼저 분리한 strangler 단계입니다. 기존 Chat/Work 실행 경로는 아직 JSON/인프로세스 compatibility 경로이므로 Agent Host가 준비됐다는 사실만으로 LLM/CLI 작업이 재시작 후 자동 복구된다고 해석하면 안 됩니다. 실제 dispatch 전환은 후속 acceptance를 통과한 뒤 활성화합니다.
 
 ## 모델 공급자에 관한 중요한 사실
 
@@ -125,6 +141,14 @@ npm run build
 npm start
 ```
 
+AC-02A Agent Host와 Web Gateway를 임시 RPC token으로 함께 실행하려면 Windows PowerShell에서 다음 명령을 사용합니다. token은 현재 launcher와 두 자식 process에만 존재하며 source나 `.env.local`에 기록하지 않습니다.
+
+```powershell
+npm run dev:agent-cloud
+```
+
+기본 주소는 Web `http://127.0.0.1:3100`, Agent Host `http://127.0.0.1:3210`입니다. Agent Host DB는 사용자 profile의 `%LOCALAPPDATA%\Ari\agent-host\ari-agent-host.db`에 생성됩니다. Web Gateway를 종료하면 launcher가 자신이 시작한 Host도 종료합니다. Host를 독립적으로 유지하는 Windows startup/service 등록은 후속 opt-in 운영 단계입니다.
+
 ### 3. 검증 명령
 
 ```powershell
@@ -149,6 +173,11 @@ npm run test:e2e
 | `ARI_DATA_DIR` | 프로젝트, 대화, Run, 이벤트, 사용량을 기록할 JSON 저장 위치 | 사용자 전용 권한을 적용하고 외부 동기화 폴더를 피합니다. |
 | `ARI_DEFAULT_PROJECT_NAME` | 처음 생성할 로컬 프로젝트 이름 | 비밀을 넣지 않습니다. |
 | `ARI_MAX_PARALLEL_AGENTS` | 인프로세스 동시 Agent 수 | 로컬 LLM 용량과 PC 자원을 넘지 않게 설정합니다. |
+| `ARI_AGENT_HOST_URL` | Web Gateway가 접속할 Agent Host loopback origin | `http://127.0.0.1:<port>`만 허용합니다. |
+| `ARI_AGENT_HOST_TOKEN` | Gateway와 Host 사이의 session RPC token | 32 bytes 이상이며 browser/DB/log에 기록하지 않습니다. |
+| `ARI_AGENT_HOST_PORT` | Agent Host loopback port | LAN address bind에는 사용하지 않습니다. |
+| `ARI_AGENT_HOST_DB` | SQLite WAL database 위치 | 사용자 전용 local disk에 두고 cloud sync를 피합니다. |
+| `ARI_AGENT_HOST_TIMEOUT_MS` | Gateway RPC timeout | 무한 대기를 허용하지 않습니다. |
 | `LOCAL_LLM_ENABLED` | 사내 로컬 LLM adapter 활성화 | 민감 데이터의 기본 경로입니다. |
 | `LOCAL_LLM_BASE_URL` | 로컬 LLM base URL | 관리자 설정만 허용하고 TLS 검증을 끄지 않습니다. |
 | `LOCAL_LLM_CHAT_PATH` | OpenAI-compatible chat endpoint path | 실제 서버 명세로 확인합니다. 추정하지 않습니다. |
@@ -168,6 +197,7 @@ npm run test:e2e
 ## 데이터와 결과물
 
 - JSON 상태는 `ARI_DATA_DIR` 아래에 저장됩니다.
+- AC-02A Host control state는 `ARI_AGENT_HOST_DB`의 SQLite WAL에 저장됩니다. 아직 기존 JSON metadata의 source of truth를 대체하지 않습니다.
 - Work 결과물과 임시 작업 공간은 `storage/workspaces` 아래에 둡니다.
 - 두 위치 모두 현재는 로컬 파일시스템이며 자동 암호화, 다중 사용자 격리, 원격 백업을 제공하지 않습니다.
 - 민감한 원문을 사용량·오류 로그에 복제하지 않습니다.
@@ -195,9 +225,9 @@ npm run test:e2e
 
 ## 현재 MVP의 의도적 제한
 
-- 단일 사용자, 단일 PC, 단일 Next.js 프로세스
-- 로컬 JSON 저장소; 트랜잭션 DB 없음
-- 인프로세스 동시 실행; 외부 queue/worker 없음
+- 단일 사용자, 단일 PC, loopback 전용 Web Gateway/Agent Host
+- 기존 metadata는 로컬 JSON source of truth; SQLite는 AC-02A durable control state와 migration shadow
+- durable queue/lease/outbox는 구현됐지만 실제 Provider/CLI dispatch는 아직 인프로세스 compatibility 경로
 - 프로세스 재시작 중 실행 중이던 작업은 `interrupted` 처리되며 자동 재개하지 않음
 - host와 분리된 컨테이너/VM 샌드박스 없음
 - 구독형 웹 UI를 범용 API로 사용하지 않음

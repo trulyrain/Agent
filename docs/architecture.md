@@ -7,10 +7,11 @@ Ari의 목표는 프로젝트 단위로 대화와 업무를 이어가고, Main A
 현재 MVP의 배포 단위는 다음과 같이 명확히 제한합니다.
 
 - 한 명의 사용자가 한 대의 PC에서 실행합니다.
-- UI, API, Main Agent, 하위 Agent 스케줄러와 Provider Gateway가 **하나의 Next.js 프로세스** 안에 있습니다.
-- 영속 상태는 `ARI_DATA_DIR` 아래의 **로컬 JSON 저장소**에 기록합니다.
+- UI, API, 현재 Main Agent와 Provider Gateway는 **Next.js Web Gateway** 안에 있습니다.
+- 기존 대화·설정 metadata는 `ARI_DATA_DIR` 아래의 **로컬 JSON 저장소**에 기록합니다.
+- 선택적 Ari Agent Host는 별도 process에서 SQLite WAL의 scheduler lease, durable queue, state/outbox와 migration shadow를 소유합니다.
 - 관리 작업 파일은 `ARI_WORKSPACE_ROOT` 또는 사용자 profile의 `.ari/workspaces` 아래에 두고, 연결 폴더는 서버가 canonical/real path를 검증한 read-only `WorkspaceBinding`으로만 읽습니다.
-- 별도 PostgreSQL, Redis, 메시지 브로커, worker service는 없습니다.
+- 별도 PostgreSQL, Redis와 외부 메시지 브로커는 없습니다. AC-02A Agent Host는 로컬 loopback service입니다.
 - host와 분리된 컨테이너·VM 샌드박스는 없습니다.
 
 이 구조는 로컬 제품 경험과 Agent 정책을 빠르게 검증하기 위한 것입니다. 다중 사용자 또는 다중 인스턴스 운영 구조로 해석하면 안 됩니다.
@@ -289,6 +290,18 @@ JSON 구현은 다음 규칙을 지켜야 합니다.
 - 파일시스템 권한 밖의 암호화·감사 기능을 제공하지 않습니다.
 
 따라서 Next.js 인스턴스를 두 개 이상 실행하거나 네트워크 파일시스템에서 JSON을 공유하지 않습니다.
+
+### 8.1 AC-02A SQLite strangler
+
+AC-02A는 JSON을 즉시 제거하거나 dual-write하지 않는다. 별도 Agent Host가 다음 새 control state만 SQLite WAL schema v1에서 소유한다.
+
+- scheduler sole-writer lease와 증가하는 epoch
+- durable queue의 claim/retry/timeout recovery
+- versioned aggregate state와 transactional outbox
+- method-scoped idempotency key와 canonical payload hash
+- JSON v3 dry-run/commit/rollback migration snapshot
+
+Web Gateway는 `ARI_AGENT_HOST_URL`의 loopback origin에 bearer token으로 RPC를 호출한다. token, DB 절대경로와 process environment는 browser 응답에 포함하지 않는다. JSON v3는 typed migration/cutover가 완료될 때까지 source of truth와 rollback 기준선으로 유지한다.
 
 ## 9. 인프로세스 Dispatcher
 
