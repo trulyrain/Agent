@@ -6,6 +6,7 @@ import type {
   RunTask,
   Sensitivity,
   UsageEntry,
+  UsageSource,
   WorkRun,
 } from "@/core/types";
 import {
@@ -27,6 +28,7 @@ export interface EnrichedRun extends WorkRun {
 export interface ProviderUsageSummary {
   provider: string;
   requests: number;
+  measuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -35,6 +37,7 @@ export interface ModelUsageSummary {
   provider: string;
   model: string;
   requests: number;
+  measuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -42,12 +45,16 @@ export interface ModelUsageSummary {
 export interface AgentUsageSummary {
   agentRole: string;
   requests: number;
+  measuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
 
 export interface UsageSummary {
   requests: number;
+  measuredRequests: number;
+  unavailableRequests: number;
+  sources: UsageSource[];
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -416,6 +423,9 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
   const byAgent = new Map<string, AgentUsageSummary>();
   const summary: UsageSummary = {
     requests: 0,
+    measuredRequests: 0,
+    unavailableRequests: 0,
+    sources: [],
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
@@ -425,44 +435,65 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     byAgent: [],
   };
 
+  const sources = new Set<UsageSource>();
   for (const entry of entries) {
+    const source = entry.source ?? "unavailable";
+    sources.add(source);
     summary.requests += 1;
-    summary.inputTokens += entry.inputTokens;
-    summary.outputTokens += entry.outputTokens;
-    summary.totalTokens += entry.totalTokens;
-    summary.estimatedCostUsd += entry.estimatedCostUsd;
+    const measured = source !== "unavailable";
+    if (measured) {
+      summary.measuredRequests += 1;
+      summary.inputTokens += entry.inputTokens;
+      summary.outputTokens += entry.outputTokens;
+      summary.totalTokens += entry.totalTokens;
+      summary.estimatedCostUsd += entry.estimatedCostUsd;
+    } else {
+      summary.unavailableRequests += 1;
+    }
     const provider = byProvider.get(entry.provider) ?? {
       provider: entry.provider,
       requests: 0,
+      measuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     provider.requests += 1;
-    provider.totalTokens += entry.totalTokens;
-    provider.estimatedCostUsd += entry.estimatedCostUsd;
+    if (measured) {
+      provider.measuredRequests += 1;
+      provider.totalTokens += entry.totalTokens;
+      provider.estimatedCostUsd += entry.estimatedCostUsd;
+    }
     byProvider.set(entry.provider, provider);
     const modelKey = `${entry.provider}\u0000${entry.model}`;
     const model = byModel.get(modelKey) ?? {
       provider: entry.provider,
       model: entry.model,
       requests: 0,
+      measuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     model.requests += 1;
-    model.totalTokens += entry.totalTokens;
-    model.estimatedCostUsd += entry.estimatedCostUsd;
+    if (measured) {
+      model.measuredRequests += 1;
+      model.totalTokens += entry.totalTokens;
+      model.estimatedCostUsd += entry.estimatedCostUsd;
+    }
     byModel.set(modelKey, model);
     const agentRole = entry.agentRole ?? "unknown";
     const agent = byAgent.get(agentRole) ?? {
       agentRole,
       requests: 0,
+      measuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     agent.requests += 1;
-    agent.totalTokens += entry.totalTokens;
-    agent.estimatedCostUsd += entry.estimatedCostUsd;
+    if (measured) {
+      agent.measuredRequests += 1;
+      agent.totalTokens += entry.totalTokens;
+      agent.estimatedCostUsd += entry.estimatedCostUsd;
+    }
     byAgent.set(agentRole, agent);
   }
 
@@ -473,6 +504,7 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     (left, right) => left.provider.localeCompare(right.provider) || left.model.localeCompare(right.model),
   );
   summary.byAgent = [...byAgent.values()].sort((left, right) => left.agentRole.localeCompare(right.agentRole));
+  summary.sources = [...sources].sort();
   return summary;
 }
 

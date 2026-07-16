@@ -202,10 +202,12 @@ OpenAI-compatible 응답 형식은 데이터 보존이나 보안 정책을 의�
 
 ## 10. 파일과 명령 실행
 
-현재 `storage/workspaces` 경계는 편의상 작업 범위를 제한하지만 강한 sandbox가 아닙니다.
+현재 `WorkspaceBackend` 경계는 관리 workspace와 연결된 read-only 폴더의 작업 범위를 제한하지만 강한 sandbox가 아닙니다. 브라우저는 filesystem을 직접 읽지 않고 `workspaceId + relativePath`만 서버에 보냅니다.
 
 - workspace root를 절대 경로로 해석하고 최종 대상이 그 내부인지 확인합니다.
 - symlink와 Windows junction을 따라간 최종 경로도 확인합니다.
+- 상대경로 traversal, NUL, Windows drive/UNC/device/ADS와 모호한 reserved segment를 거부합니다.
+- linked-folder의 upload, rename, write, delete는 AC-01에서 제공하지 않습니다.
 - 삭제와 이동은 대상 목록을 먼저 검토하고 사용자 승인을 받습니다.
 - Codex subprocess에는 전체 환경을 상속하지 않습니다. 현재 구현은 실행에 필요한 OS·경로·인증서·Codex 설정 변수 allowlist만 전달하고 Ari의 OpenAI, Gemini, local provider key는 전달하지 않습니다.
 - 비밀을 command line 인자로 넘기지 않습니다. 프로세스 목록과 셸 기록에 노출될 수 있습니다.

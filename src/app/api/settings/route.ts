@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { apiError } from "@/server/http";
 import { ariRuntime } from "@/server/runtime";
+import { publicRegistry } from "@/server/registry/api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,9 +47,10 @@ const settingsPatchSchema = z
 export async function GET(request: Request) {
   try {
     await ariRuntime.initialize();
-    const [settings, providers] = await Promise.all([
+    const [settings, providers, registry] = await Promise.all([
       ariRuntime.store.getSettings(),
       ariRuntime.providerStatuses(),
+      publicRegistry(ariRuntime),
     ]);
     const requestHost = new URL(request.url).hostname.toLocaleLowerCase();
     const demoMode = ["1", "true", "yes", "on"].includes(
@@ -58,11 +60,12 @@ export async function GET(request: Request) {
       {
         settings,
         providers,
+        registry,
         diagnostics: {
           storage: {
             data: "Server-managed data directory",
             workspaces: "Server-managed workspace directory",
-            schemaVersion: 2,
+            schemaVersion: 3,
           },
           security: {
             loopbackOnly: ["127.0.0.1", "localhost", "::1", "[::1]"].includes(requestHost),

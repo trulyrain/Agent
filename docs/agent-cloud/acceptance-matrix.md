@@ -1,0 +1,164 @@
+# Ari Agent Cloud 수용 기준
+
+## 완료 판정 원칙
+
+- 문서 또는 UI가 존재하는 것만으로 완료로 판정하지 않는다.
+- 각 항목은 자동 test, failure-injection test, 또는 재현 가능한 수동 test의 evidence가 있어야 한다.
+- Critical 항목 하나라도 실패하면 해당 단계와 후속 단계를 완료로 표시하지 않는다.
+- 외부 action은 성공 경로보다 cancel, timeout, crash, retry에서 중복되지 않는지가 더 중요하다.
+- terminal 복원은 실제 process 재연결과 화면 history 복원을 구분해서 판정한다.
+- telemetry가 없는 usage는 `unavailable`이어야 하며 임의 숫자를 만들면 실패다.
+
+## 단계 gate
+
+| ID | 단계 | Critical 수용 기준 | Evidence |
+|---|---|---|---|
+| G0-01 | Phase 1 | 기존 Terra Phase 1 acceptance 미충족 0개 | Phase 1 final report |
+| G0-02 | 기준선 | 현재 dirty 변경 정리, baseline commit/tag, backup/restore 성공 | Git ref, restore log |
+| AC00-01 | 환경 | Node/Git/CLI/LLM/Forge availability와 version을 side-effect 없이 probe | compatibility report |
+| AC00-02 | Orca PoC | exact version/schema 협상; start/send/cancel/attach/resume/crash 결과 기록 | PoC test log |
+| AC00-03 | fallback | Orca 및 모든 optional CLI가 없어도 Ari Chat 정상 | automated test |
+| AC01-01 | registry | Provider/Model/Runtime/Agent/Session이 별도 versioned object | schema/contract test |
+| AC01-02 | snapshot | 모든 Run이 requested/resolved model, runtime, agent/policy version을 고정 | DB assertion |
+| AC01-03 | capability | unsupported model/reasoning/tool 조합을 dispatch 전 거부 | negative test |
+| AC01-04 | partial health | provider 하나가 timeout이어도 나머지 catalog가 반환 | fault test |
+| AC01-05 | settings CRUD | Provider/Model/Runtime/Agent를 별도 객체로 생성·수정·disable하고 raw secret을 반환하지 않음 | API/component/E2E test |
+| AC01-06 | CLI detection | Codex/Gemini/Claude Code/Antigravity가 개별 probe되며 하나의 실패가 catalog 전체를 중단하지 않음 | compatibility fixture |
+| AC01-07 | model reasoning | model별 지원 reasoning만 선택·저장·dispatch되고 unsupported 조합은 400/409로 거부 | contract/E2E test |
+| AC01-08 | workspace boundary | 상대경로 traversal, symlink/junction escape, ADS/device/UNC 경로가 root 밖 파일을 읽지 못함 | security negative test |
+| AC01-09 | read-only files | linked folder는 기본 read-only이고 tree/text/image/PDF preview가 크기·MIME 제한을 지킴 | API/E2E test |
+| AC01-10 | preview tabs | 여러 파일 preview tab의 선택·닫기·복원이 Project/workspace를 교차 오염하지 않음 | component/E2E test |
+| AC01-11 | migration | 기존 env provider/model 선택과 workspace 없는 Project가 손실 없이 왕복·재시작됨 | migration/restart test |
+| AC02-01 | sole writer | 동시에 시작한 두 Host 중 하나만 scheduler lease 소유 | concurrency test |
+| AC02-02 | atomicity | 상태 전이와 outbox 사이 crash에도 유실/중복 0 | failure injection |
+| AC02-03 | idempotency | 같은 command/event 10회 전달 시 외부 state transition 1회 | replay test |
+| AC02-04 | migration | JSON -> SQLite dry-run checksum 일치, rollback 후 원본 정상 | migration report |
+| AC02-05 | gateway restart | Web Gateway 재시작 중 Run과 Agent process 유지 | end-to-end test |
+| AC02-06 | secret store | credential 원문은 set-only로 OS secret store에 저장되고 browser 응답/DB/log/argv에서 0건 | secret canary scan |
+| AC02-07 | provider activation | Settings에서 저장한 ready API Provider가 재시작 없이 실제 adapter로 호출됨 | adapter/E2E test |
+| AC02-08 | model discovery | provider 하나의 실패와 빈 catalog가 다른 catalog/Chat을 중단하지 않고 수동 model 검증도 가능 | fault/conformance test |
+| AC02-09 | immutable mode | 생성된 Thread의 Chat/Work mode 변경이 store/API/UI에서 모두 불가능 | migration/API/E2E test |
+| AC02-10 | exact Chat dispatch | 선택한 Provider/model/reasoning과 실제 adapter·ExecutionSnapshot이 10회 연속 일치 | call audit assertion |
+| AC03-01 | parallel PTY | 서로 다른 workspace에서 terminal/Agent 2개 동시 실행 | E2E recording/log |
+| AC03-02 | warm attach | browser refresh 뒤 동일 PID/PTY와 누락 없는 output 재연결 | sequence assertion |
+| AC03-03 | cold restore | Host/PC 종료 후 history-only, interrupted, resumable을 오표시하지 않음 | recovery test |
+| AC03-04 | backpressure | slow client에서도 다른 terminal, heartbeat, scheduler 지연 한도 내 | load test |
+| AC03-05 | process kill | cancel/terminate 뒤 child process와 handle orphan 0 | process audit |
+| AC03-06 | redaction | secret canary가 browser event, terminal log, server log에 없음 | secret scan |
+| AC03-07 | CLI dispatch | 활성 Codex/Gemini CLI/Claude Code/Antigravity가 독립 canary를 실제 실행하고 runtime/model revision을 기록 | runtime conformance/E2E |
+| AC04-01 | worktree isolation | 동일 repo 3개 attempt의 변경/branch/cwd가 섞이지 않음 | Git assertions |
+| AC04-02 | ownership delete | main/external/nested/dirty worktree의 위험 삭제 전부 거부 | destructive negative test |
+| AC04-03 | base drift | stale base를 감지하고 policy에 따라 stop/rebase/replan | integration test |
+| AC04-04 | credential boundary | Agent environment/argv/files에 remote credential 없음 | process/env scan |
+| AC04-05 | GitLab read | repo/branch/issue/MR/approval/pipeline/job을 self-managed와 GitLab.com 계약으로 조회 | conformance test |
+| AC04-06 | approved write | 승인된 payload만 push/draft MR/comment/check action 수행 | audit + remote state |
+| AC04-07 | protected action | protected branch push/merge/deploy/delete가 R3 승인 없이 0건 | negative test |
+| AC04-08 | webhook | 잘못된 서명/오래된 timestamp/replay 거부; 동일 delivery 10회 전이 1회 | webhook test |
+| AC04-09 | crash after push | push 직후 Host kill/restart에도 branch/MR 중복 생성 0 | failure injection |
+| AC04-10 | GitHub parity | 같은 Forge suite로 Issue/PR/Checks mapping 통과 | conformance report |
+| AC05-01 | plan validity | cycle, missing dependency, cross-Run reference, invalid grant 거부 | property/negative test |
+| AC05-02 | routing | capability/privacy/budget/quota hard constraint를 절대 위반하지 않음 | routing matrix |
+| AC05-03 | stale completion | 이전 attempt/dispatch/session/epoch의 완료가 Task 상태를 변경하지 않음 | replay test |
+| AC05-04 | failure recovery | Agent failure 후 허용된 runtime으로 재배정하고 evidence 유지 | E2E test |
+| AC05-05 | decision gate | gate가 열린 동안 downstream action 0, resolve 후 정확히 1회 진행 | state assertion |
+| AC05-06 | first Run | Local LLM 조사 + Codex 구현 + verifier + GitLab draft MR 전체 흐름 | acceptance run |
+| AC05-07 | usage | 성공/실패/fallback/cancel attempt 모두 source와 함께 기록 | usage audit |
+| AC05-08 | budget | 예약+누적 budget 100%에서 다음 model/tool/remote action 차단 | boundary test |
+| AC05-09 | Agent model policy | manual 선택은 정확한 model을, auto 선택은 hard constraint를 만족하는 결정론적 model을 사용 | routing replay matrix |
+| AC05-10 | Main decision | Work의 direct/delegate/clarify/approval 분기가 schema 검증되고 Chat은 하위 Agent를 dispatch하지 않음 | contract/negative test |
+| AC05-11 | conversation history | 이전 대화 선택 시 해당 Run/Task/Attempt/Agent session만 복원되고 다른 대화 혼입 0 | context-switch E2E |
+| AC05-12 | revision result | 수정 지시가 이전 Run을 덮어쓰지 않고 연결된 새 revision Run과 최종 합성을 생성 | lineage assertion |
+| AC06-01 | pane tree | tab 이동, 가로/세로 split, merge, resize, maximize, restore | component/E2E test |
+| AC06-02 | keyboard | 핵심 terminal/Inbox/Review 흐름을 mouse 없이 완료 | accessibility run |
+| AC06-03 | state clarity | running/waiting/approval/failed/recovery가 색상 외 label/icon/text로 구분 | UI audit |
+| AC06-04 | responsive | 360px, 768px, desktop에서 blocking overflow와 겹침 0 | visual test |
+| AC06-05 | context | Project/Conversation/Run/Workspace를 전환해도 잘못된 history/terminal 혼합 0 | E2E test |
+| AC06-06 | provider wizard | API/CLI type별 입력·probe·model sync·실패 수정 흐름을 keyboard로 완료 | component/E2E/a11y |
+| AC06-07 | Agent editor | built-in/custom 역할과 manual/auto 모델 정책을 생성·version·disable·rollback | component/E2E test |
+| AC06-08 | mode UX | 새 대화에서만 Chat/Work를 선택하고 기존 대화에는 잠긴 mode가 명확히 표시 | E2E/a11y audit |
+| AC06-09 | Agent provenance | 우측 panel에서 모든 Agent의 역할, Provider/runtime/model/reasoning/status/elapsed/usage source 확인 | UI/data assertion |
+| AC07-01 | unauthorized | 미인증/폐기 device가 metadata, transcript, file, action에 접근 0 | security test |
+| AC07-02 | revoke | device revoke 즉시 기존 token/WebSocket 모두 종료 | E2E security test |
+| AC07-03 | remote policy | 원격 `전체 권한`이 local/R3 제한을 우회하지 않음 | policy test |
+| AC07-04 | mobile | Inbox 확인, 질문 답변, 승인/거절, Run/diff 조회 가능 | mobile E2E |
+| AC08-01 | versioning | Agent 변경 시 새 version/snapshot 생성, 기존 Run 불변 | data test |
+| AC08-02 | capability | custom Agent의 미승인 tool/secret/network 요청을 실행 전 차단 | negative test |
+| AC08-03 | rollback | default version rollback 후 신규 Run만 변경되고 기존 Run은 재현 가능 | E2E test |
+
+## 공통 보안 기준
+
+다음은 모든 단계의 상시 Critical 조건이다.
+
+- source, Git history, browser payload, log, argv에 secret 원문 없음
+- workspace path는 canonical path와 symlink/junction resolution 후 정책 검사
+- browser가 shell command를 직접 실행하거나 credential을 소유하지 않음
+- Agent가 스스로 capability/approval grant를 확대하지 못함
+- 모든 remote write에 user/project/run/action/payload hash audit 존재
+- 승인 payload가 바뀌면 이전 승인은 무효
+- `전체 권한`이라는 이름으로 protected branch, merge, deploy, delete, secret action의 강제 정책을 우회하지 않음
+- worktree를 보안 sandbox라고 표시하지 않음
+- remote bind는 AC-07 이전에 loopback 외 주소에서 거부
+
+## 사용량·비용 기준
+
+| 상황 | 표시 |
+|---|---|
+| provider가 token/cost 제공 | `provider_reported` |
+| 공식 CLI JSONL이 usage 제공 | `cli_reported` |
+| 명시된 방법으로 계산 | `estimated`, 방법과 confidence 포함 |
+| 신뢰할 자료 없음 | `unavailable` |
+
+구독 기반 CLI에서 USD 추가 비용을 알 수 없으면 0원으로 기록하지 않는다. token telemetry가 없으면 token도 0으로 기록하지 않는다. 0은 실제 보고된 0일 때만 사용한다.
+
+## 첫 vertical slice 합격 조건
+
+다음 시나리오가 한 번 성공하는 것이 아니라 세 번 연속 성공해야 한다. 두 번째 실행 중에는 Web Gateway를, 세 번째 실행 중에는 Agent Host를 의도적으로 재시작한다.
+
+1. Git repository와 base SHA 선택
+2. Main Agent가 plan/DAG 제안
+3. 사용자 plan 승인
+4. local LLM researcher와 Codex coding Agent 병렬 dispatch
+5. 독립 worktree와 terminal 확인
+6. 질문/위험 작업을 Inbox에서 처리
+7. verifier가 acceptance, test, diff, secret scan 검증
+8. 정확한 payload의 remote write 승인
+9. GitLab draft MR과 pipeline 상태 생성/동기화
+10. 최종 응답에 Agent/runtime/model/usage source/artifact/MR 링크 제공
+
+합격 조건:
+
+- 중복 branch/MR/comment/action 0
+- 다른 Run 또는 worktree의 변경 혼입 0
+- 오래된 dispatch가 완료시킨 Task 0
+- 누락된 실패/fallback usage attempt 0
+- log/browser/Git에 노출된 secret 0
+- 재시작 후 수동 DB 수정 0
+
+## 중단 조건
+
+다음 중 하나가 발생하면 다음 단계를 시작하지 않는다.
+
+- Phase 1 acceptance 미완료
+- migration rollback 불가
+- Agent process에 remote credential이 전달됨
+- PTY/process orphan 또는 sequence loss 재현
+- Run 간 Task/message/approval 교차 오염
+- crash 뒤 외부 action 중복
+- 승인 없이 protected remote action 실행
+- secret redaction 실패
+- optional adapter 실패가 core Chat을 중단
+- 사용량 미제공 값을 0 또는 확정값으로 표현
+
+## Definition of Done
+
+단계 완료 보고에는 다음을 반드시 포함한다.
+
+- 충족/미충족 acceptance ID
+- 실행한 test command와 결과
+- failure-injection 결과
+- schema/migration/version 변화
+- 보안/secret scan 결과
+- 실제 활성 Agent/runtime/model과 fallback
+- usage 측정 출처와 unavailable 항목
+- 알려진 제한과 rollback 방법
+- 다음 단계 시작 가능 여부

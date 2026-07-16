@@ -7,6 +7,7 @@ import type {
   ReasoningEffort,
   RunMode,
   Sensitivity,
+  UsageSource,
 } from "@/core/types";
 
 export type ProviderId = "local" | "openai" | "gemini" | "codex" | "antigravity" | "demo" | (string & {});
@@ -159,4 +160,5 @@ export type {
   Role,
   RunMode,
   Sensitivity,
+  UsageSource,
 };

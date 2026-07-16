@@ -183,6 +183,7 @@ export class LocalOpenAICompatibleProvider implements ModelProvider {
       text,
       finishReason: body.choices?.[0]?.finish_reason,
       usage,
+      usageSource: body.usage ? "provider_reported" : "estimated",
       raw: body,
     });
   }

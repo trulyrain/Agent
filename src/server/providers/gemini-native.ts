@@ -201,6 +201,7 @@ export class GeminiNativeProvider implements ModelProvider {
           outputCostUsdPerMillion: this.config.outputCostUsdPerMillion,
         }),
       }),
+      usageSource: body.usageMetadata ? "provider_reported" : "estimated",
       raw: body,
     });
   }

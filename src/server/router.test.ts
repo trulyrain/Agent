@@ -14,6 +14,7 @@ function configuredEnvironment(): NodeJS.ProcessEnv {
     GEMINI_API_KEY: "test-only",
     GEMINI_MODEL: "gemini-test",
     CODEX_WORKER_ENABLED: "true",
+    CODEX_WORKER_MODELS: "gpt-5.6-terra",
     CODEX_WORKSPACE_ROOT: "./storage/workspaces",
     ARI_DEMO_MODE: "true",
   };
@@ -79,5 +80,34 @@ describe("DeterministicModelRouter", () => {
       budgetUsd: 0,
     });
     expect(decision.providerId).toBe("local");
+  });
+
+  it("rejects an unsupported model and reasoning combination before dispatch", async () => {
+    const router = new DeterministicModelRouter(
+      createProviderGateway(configuredEnvironment()),
+      "balanced",
+    );
+
+    await expect(
+      router.route({
+        role: "coder",
+        mode: "work",
+        sensitivity: "public",
+        requiredCapabilities: ["workspace"],
+        preferredProvider: "codex",
+        preferredModel: "gpt-5.6-terra",
+        reasoningEffort: "ultra",
+      }),
+    ).rejects.toMatchObject({
+      candidates: expect.arrayContaining([
+        expect.objectContaining({
+          providerId: "codex",
+          eligible: false,
+          reasons: expect.arrayContaining([
+            expect.stringContaining("Reasoning effort 'ultra' is not supported"),
+          ]),
+        }),
+      ]),
+    });
   });
 });

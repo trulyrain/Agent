@@ -31,24 +31,30 @@ class LifecycleProvider implements ModelProvider {
     capabilities: new Set(["text", "json", "workspace"]),
     roles: new Set(ALL_ROLES),
     qualityByRole: Object.fromEntries(ALL_ROLES.map((role) => [role, 100])),
+    reasoningEfforts: {
+      "test-model": ["high"],
+      "selected-work-model": ["high"],
+    },
   };
   activeSpecialists = 0;
   maxActiveSpecialists = 0;
   callsByRole = new Map<Role, number>();
   plannerCalls = 0;
   failNextPlanner = false;
+  requests: CompleteRequest[] = [];
 
   async readiness(): Promise<ProviderReadiness> {
     return { id: this.descriptor.id, configured: true, ready: true };
   }
 
   async complete(request: CompleteRequest): Promise<ModelResponse> {
+    this.requests.push(request);
     this.callsByRole.set(request.role, (this.callsByRole.get(request.role) ?? 0) + 1);
     const text = await this.text(request.role);
     return {
       id: crypto.randomUUID(),
       provider: this.descriptor.id,
-      model: this.descriptor.model,
+      model: request.model ?? this.descriptor.model,
       text,
       finishReason: "stop",
       usage: {
@@ -154,6 +160,33 @@ describe("AriOrchestrator", () => {
     expect(completed.response?.text).toBe("final synthesized result");
     expect(completed.taskResults).toHaveLength(2);
     expect(provider.maxActiveSpecialists).toBe(2);
+  });
+
+  it("keeps the selected model and reasoning effort throughout a Work run", async () => {
+    const { provider, orchestrator } = fixture();
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "use the selected model",
+      preferredProvider: "lifecycle-test",
+      preferredModel: "selected-work-model",
+      reasoningEffort: "high",
+    });
+    await orchestrator.approveWork({ runId: planned.run.id, approved: true });
+
+    expect(provider.requests.length).toBeGreaterThan(1);
+    expect(provider.requests.every((request) => request.model === "selected-work-model")).toBe(true);
+    expect(provider.requests.every((request) => request.reasoningEffort === "high")).toBe(true);
+    expect(planned.run.executionSnapshot).toMatchObject({
+      schemaVersion: 1,
+      resolutionStatus: "resolved",
+      requestedProviderId: "lifecycle-test",
+      requestedModel: "selected-work-model",
+      requestedReasoning: "high",
+      resolvedProviderId: "lifecycle-test",
+      resolvedModel: "selected-work-model",
+      resolvedReasoning: "high",
+    });
   });
 
   it("cancels a rejected plan without invoking specialists", async () => {

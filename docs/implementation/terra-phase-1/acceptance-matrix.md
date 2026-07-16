@@ -40,9 +40,9 @@ Terra는 `NOT RUN`을 실제 결과와 증거로 바꾼다. 일부 PASS와 설�
 | RESP-01 | 360px viewport 핵심 흐름, panel overlap 없음 | Playwright project | screenshot | PASS — `mobile-chromium` |
 | RESP-02 | 768px viewport 핵심 흐름, panel overlap 없음 | Playwright project | screenshot | PASS — `tablet-chromium` |
 | RESP-03 | desktop viewport 핵심 흐름 | Playwright project | screenshot | PASS — `desktop-chromium` |
-| REG-01 | typecheck, lint, unit/API/component, production build PASS | `npm run check` | test count/duration | PASS — 48 unit, production build |
-| REG-02 | 전체 E2E PASS, 격리 data와 Demo mode 사용 | `npm run test:e2e` | project별 count | PASS — 16 passed, 14 intentional viewport skips |
-| DOC-01 | README/parity/roadmap/register가 실제 구현 상태와 일치 | doc review | 변경 목록 | PASS — 2026-07-15 문서 동기화 |
+| REG-01 | typecheck, lint, unit/API/component, production build PASS | `npm run check` | test count/duration | PASS — 50 unit, production build |
+| REG-02 | 전체 E2E PASS, 격리 data와 Demo mode 사용 | `npm run test:e2e` | project별 count | PASS — 24 passed, 18 intentional viewport skips |
+| DOC-01 | README/parity/roadmap/register가 실제 구현 상태와 일치 | doc review | 변경 목록 | PASS — 2026-07-16 문서 동기화 |
 | REP-01 | Agent별·Model별 측정 사용량만 보고 | final report review | telemetry source 또는 측정 불가 | PASS — telemetry 미제공을 측정 불가로 명시 |
 
 ## 필수 E2E 시나리오

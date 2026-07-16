@@ -40,7 +40,7 @@ function modelList(value: string | undefined, fallback: string[] = []): string[]
 }
 
 export function readProviderEnvironment(
-  env: NodeJS.ProcessEnv = process.env,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): ProviderEnvironment {
   return {
     local: {

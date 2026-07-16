@@ -14,6 +14,10 @@ import type {
   WorkTask,
 } from "@/core/types";
 import {
+  createUnresolvedExecutionSnapshot,
+  type ExecutionSnapshot,
+} from "@/core/registry";
+import {
   createProviderGateway,
   parseJsonText,
   ProviderError,
@@ -30,6 +34,10 @@ import {
 } from "./router";
 import { redactText } from "./security";
 import type { AriJsonStore } from "./store";
+import {
+  resolveExecutionSnapshot,
+  type ExecutionResolutionInput,
+} from "./registry/resolution";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -41,10 +49,11 @@ export interface NewMessage
 }
 
 export interface NewWorkRun
-  extends Omit<WorkRun, "id" | "createdAt" | "updatedAt"> {
+  extends Omit<WorkRun, "id" | "createdAt" | "updatedAt" | "executionSnapshot"> {
   id?: string;
   createdAt?: string;
   updatedAt?: string;
+  executionSnapshot?: WorkRun["executionSnapshot"];
 }
 
 export interface NewRunTask
@@ -73,6 +82,7 @@ export interface NewUsageEntry
 export interface OrchestratorPersistence {
   listMessages?(threadId: string): Awaitable<readonly Message[]>;
   appendMessage?(threadId: string, message: NewMessage): Awaitable<Message>;
+  updateMessage?(messageId: string, patch: Partial<Message>): Awaitable<Message>;
   createRun?(run: NewWorkRun): Awaitable<WorkRun>;
   getRun?(runId: string): Awaitable<WorkRun | undefined>;
   listRunTasks?(runId: string): Awaitable<readonly RunTask[]>;
@@ -81,6 +91,7 @@ export interface OrchestratorPersistence {
   createRunTask?(task: NewRunTask): Awaitable<RunTask>;
   updateRunTask?(taskId: string, patch: Partial<RunTask>): Awaitable<RunTask>;
   appendUsage?(usage: NewUsageEntry): Awaitable<UsageEntry>;
+  resolveExecutionSnapshot?(input: ExecutionResolutionInput): Awaitable<ExecutionSnapshot>;
 }
 
 export interface OrchestratorOptions {
@@ -119,6 +130,8 @@ export interface PlanWorkInput {
   requestedByMessageId?: string;
   approvalRequired?: boolean;
   preferredProvider?: ProviderId;
+  preferredModel?: string;
+  reasoningEffort?: CompleteRequest["reasoningEffort"];
   policy?: RoutingPolicy;
   budgetUsd?: number;
   workspaceDir?: string;
@@ -169,6 +182,8 @@ export interface ApproveWorkResult {
 
 interface RuntimeWorkOptions {
   preferredProvider?: ProviderId;
+  preferredModel?: string;
+  reasoningEffort?: CompleteRequest["reasoningEffort"];
   policy?: RoutingPolicy;
   budgetUsd?: number;
   workspaceDir?: string;
@@ -184,6 +199,7 @@ interface RuntimeWork {
 interface InvokeResult {
   response: ModelResponse;
   route: RoutingDecision;
+  snapshot: ExecutionSnapshot;
 }
 
 const SPECIALIST_ROLES = new Set<Role>([
@@ -251,6 +267,17 @@ export class AriOrchestrator {
       content: input.userMessage,
       status: "completed",
     });
+    const pendingAssistant = await this.persistMessage(input.threadId, {
+      role: "assistant",
+      content: "",
+      status: "pending",
+      metadata: {
+        startedAt: new Date().toISOString(),
+        requestedProvider: input.preferredProvider ?? "auto",
+        requestedModel: input.preferredModel ?? "auto",
+        reasoningEffort: input.reasoningEffort ?? "auto",
+      },
+    });
     const messages: ChatMessage[] = [
       {
         role: "system",
@@ -264,39 +291,60 @@ export class AriOrchestrator {
       ...persistedHistory.map(toChatMessage),
       { role: "user", content: input.userMessage },
     ];
-    const invoked = await this.invoke({
-      request: {
-        messages,
-        role: "main",
-        mode: "chat",
-        sensitivity,
-        reasoningEffort: input.reasoningEffort,
-        signal: input.signal,
-      },
-      route: {
-        role: "main",
-        mode: "chat",
-        sensitivity,
-        preferredProvider: input.preferredProvider,
-        preferredModel: input.preferredModel,
-        policy: input.policy,
-        budgetUsd: input.budgetUsd,
-        estimatedInputTokens: estimateMessages(messages),
-        maxOutputTokens: 4_000,
-      },
-      context: { threadId: input.threadId },
-    });
-    const message: ChatMessage = {
-      role: "assistant",
-      content: invoked.response.text,
-    };
-    await this.persistMessage(input.threadId, {
-      ...message,
-      status: "completed",
-      provider: invoked.response.provider,
-      model: invoked.response.model,
-    });
-    return { message, response: invoked.response, route: invoked.route };
+    try {
+      const invoked = await this.invoke({
+        request: {
+          messages,
+          role: "main",
+          mode: "chat",
+          sensitivity,
+          reasoningEffort: input.reasoningEffort,
+          signal: input.signal,
+        },
+        route: {
+          role: "main",
+          mode: "chat",
+          sensitivity,
+          preferredProvider: input.preferredProvider,
+          preferredModel: input.preferredModel,
+          policy: input.policy,
+          budgetUsd: input.budgetUsd,
+          estimatedInputTokens: estimateMessages(messages),
+          maxOutputTokens: 4_000,
+        },
+        context: { threadId: input.threadId },
+      });
+      const message: ChatMessage = {
+        role: "assistant",
+        content: invoked.response.text,
+      };
+      await this.updatePersistedMessage(pendingAssistant.id, {
+        content: invoked.response.text,
+        status: "completed",
+        provider: invoked.response.provider,
+        model: invoked.response.model,
+        metadata: {
+          ...(pendingAssistant.metadata ?? {}),
+          completedAt: new Date().toISOString(),
+          actualProvider: invoked.response.provider,
+          actualModel: invoked.response.model,
+          reasoningEffort: input.reasoningEffort ?? "auto",
+        },
+      });
+      return { message, response: invoked.response, route: invoked.route };
+    } catch (error) {
+      await this.updatePersistedMessage(pendingAssistant.id, {
+        content: "응답을 생성하지 못했습니다.",
+        status: "failed",
+        error: errorMessage(error),
+        metadata: {
+          ...(pendingAssistant.metadata ?? {}),
+          failedAt: new Date().toISOString(),
+          reasoningEffort: input.reasoningEffort ?? "auto",
+        },
+      });
+      throw error;
+    }
   }
 
   async planWork(input: PlanWorkInput): Promise<PlanWorkResult> {
@@ -328,6 +376,8 @@ export class AriOrchestrator {
       run,
       options: {
         preferredProvider: input.preferredProvider,
+        preferredModel: input.preferredModel,
+        reasoningEffort: input.reasoningEffort,
         policy: input.policy,
         budgetUsd: input.budgetUsd,
         workspaceDir: input.workspaceDir,
@@ -359,6 +409,7 @@ export class AriOrchestrator {
           sensitivity,
           responseFormat: "json",
           schema: PLAN_SCHEMA,
+          reasoningEffort: input.reasoningEffort,
           maxOutputTokens: 4_000,
           signal: input.signal,
         },
@@ -368,6 +419,7 @@ export class AriOrchestrator {
           sensitivity,
           requiredCapabilities: ["json"],
           preferredProvider: input.preferredProvider,
+          preferredModel: input.preferredModel,
           policy: input.policy,
           budgetUsd: input.budgetUsd,
           estimatedInputTokens: estimateMessages(messages),
@@ -375,7 +427,18 @@ export class AriOrchestrator {
         },
         context: { threadId: input.threadId, runId: run.id },
       });
-      const plan = validatePlan(parseJsonText<unknown>(invoked.response.text));
+      let plan: WorkPlan;
+      try {
+        plan = validatePlan(parseJsonText<unknown>(invoked.response.text));
+      } catch (planError) {
+        plan = fallbackWorkPlan(input.objective);
+        await this.event(run.id, {
+          type: "run.updated",
+          label: "Invalid model plan repaired",
+          message: errorMessage(planError),
+          data: { fallback: true },
+        });
+      }
       const status: WorkRunStatus = run.approvalRequired
         ? "awaiting_approval"
         : "queued";
@@ -384,6 +447,7 @@ export class AriOrchestrator {
         status,
         provider: invoked.response.provider,
         model: invoked.response.model,
+        executionSnapshot: invoked.snapshot,
       });
       runtime.run = run;
       for (const task of plan.tasks) {
@@ -474,6 +538,7 @@ export class AriOrchestrator {
           sensitivity: previous.sensitivity,
           responseFormat: "json",
           schema: PLAN_SCHEMA,
+          reasoningEffort: runtime.options.reasoningEffort,
           maxOutputTokens: 4_000,
           signal: input.signal,
         },
@@ -483,6 +548,7 @@ export class AriOrchestrator {
           sensitivity: previous.sensitivity,
           requiredCapabilities: ["json"],
           preferredProvider: runtime.options.preferredProvider,
+          preferredModel: runtime.options.preferredModel,
           policy: runtime.options.policy,
           budgetUsd: runtime.options.budgetUsd,
           estimatedInputTokens: estimateMessages(messages),
@@ -516,6 +582,7 @@ export class AriOrchestrator {
       status: "awaiting_approval",
       provider: invoked.response.provider,
       model: invoked.response.model,
+      executionSnapshot: invoked.snapshot,
       metadata: {
         ...(previous.metadata ?? {}),
         planRevision: revision,
@@ -750,6 +817,7 @@ export class AriOrchestrator {
           mode: "work",
           sensitivity: runtime.run.sensitivity,
           workspaceDir: runtime.options.workspaceDir,
+          reasoningEffort: runtime.options.reasoningEffort,
           maxOutputTokens: 8_000,
           signal,
         },
@@ -762,6 +830,7 @@ export class AriOrchestrator {
               ? ["workspace"]
               : undefined,
           preferredProvider: runtime.options.preferredProvider,
+          preferredModel: runtime.options.preferredModel,
           policy: runtime.options.policy,
           budgetUsd: runtime.options.budgetUsd,
           estimatedInputTokens: estimateMessages(messages),
@@ -842,6 +911,7 @@ export class AriOrchestrator {
           mode: "work",
           sensitivity: runtime.run.sensitivity,
           responseFormat: "json",
+          reasoningEffort: runtime.options.reasoningEffort,
           maxOutputTokens: 2_000,
           signal,
         },
@@ -850,6 +920,8 @@ export class AriOrchestrator {
           mode: "work",
           sensitivity: runtime.run.sensitivity,
           requiredCapabilities: ["json"],
+          preferredProvider: runtime.options.preferredProvider,
+          preferredModel: runtime.options.preferredModel,
           policy: runtime.options.policy,
           budgetUsd: runtime.options.budgetUsd,
           estimatedInputTokens: estimateMessages(messages),
@@ -896,6 +968,7 @@ export class AriOrchestrator {
         role: "synthesizer",
         mode: "work",
         sensitivity: runtime.run.sensitivity,
+        reasoningEffort: runtime.options.reasoningEffort,
         maxOutputTokens: 6_000,
         signal,
       },
@@ -904,6 +977,7 @@ export class AriOrchestrator {
         mode: "work",
         sensitivity: runtime.run.sensitivity,
         preferredProvider: runtime.options.preferredProvider,
+        preferredModel: runtime.options.preferredModel,
         policy: runtime.options.policy,
         budgetUsd: runtime.options.budgetUsd,
         estimatedInputTokens: estimateMessages(messages),
@@ -925,6 +999,7 @@ export class AriOrchestrator {
       try {
         route = await this.router.route({
           ...options.route,
+          reasoningEffort: options.request.reasoningEffort,
           excludedProviders: [...excluded],
         });
       } catch (error) {
@@ -963,7 +1038,31 @@ export class AriOrchestrator {
             },
           });
         }
-        return { response, route };
+        const resolution: ExecutionResolutionInput = {
+          role: options.request.role,
+          sensitivity: options.request.sensitivity,
+          policy: route.policy,
+          requiredCapabilities: options.route.requiredCapabilities ?? [],
+          requestedProviderId: options.route.preferredProvider,
+          requestedModel: options.route.preferredModel,
+          requestedReasoning: options.request.reasoningEffort,
+          resolvedProviderId: response.provider,
+          resolvedModel: response.model,
+          resolvedReasoning: options.request.reasoningEffort ?? "auto",
+          capturedAt: new Date().toISOString(),
+        };
+        const snapshot = this.persistence?.resolveExecutionSnapshot
+          ? await this.persistence.resolveExecutionSnapshot(resolution)
+          : resolveExecutionSnapshot(
+              {
+                providerConnections: [],
+                modelProfiles: [],
+                runtimeProfiles: [],
+                agentDefinitions: [],
+              },
+              resolution,
+            );
+        return { response, route, snapshot };
       } catch (error) {
         lastError = error;
         excluded.add(route.providerId);
@@ -999,6 +1098,13 @@ export class AriOrchestrator {
     return {
       ...input,
       id: input.id ?? crypto.randomUUID(),
+      executionSnapshot:
+        input.executionSnapshot ??
+        createUnresolvedExecutionSnapshot({
+          provider: input.provider,
+          model: input.model,
+          capturedAt: input.createdAt ?? now,
+        }),
       createdAt: input.createdAt ?? now,
       updatedAt: input.updatedAt ?? now,
     };
@@ -1061,6 +1167,21 @@ export class AriOrchestrator {
     };
   }
 
+  private async updatePersistedMessage(messageId: string, patch: Partial<Message>): Promise<Message> {
+    if (this.persistence?.updateMessage) return this.persistence.updateMessage(messageId, patch);
+    const now = new Date().toISOString();
+    return {
+      id: messageId,
+      threadId: patch.threadId ?? "",
+      role: patch.role ?? "assistant",
+      content: patch.content ?? "",
+      status: patch.status ?? "completed",
+      ...patch,
+      createdAt: patch.createdAt ?? now,
+      updatedAt: now,
+    };
+  }
+
   private async persistUsage(
     response: ModelResponse,
     context: {
@@ -1074,6 +1195,7 @@ export class AriOrchestrator {
     await this.persistence?.appendUsage?.({
       provider: response.provider,
       model: response.model,
+      source: response.usageSource ?? "unavailable",
       ...response.usage,
       ...context,
     });
@@ -1096,6 +1218,16 @@ export function createStorePersistence(store: AriJsonStore): OrchestratorPersist
       const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...input } =
         message;
       return store.appendMessage({ threadId, ...input });
+    },
+    updateMessage: (messageId, patch) => {
+      const {
+        id: _id,
+        threadId: _threadId,
+        createdAt: _createdAt,
+        updatedAt: _updatedAt,
+        ...input
+      } = patch;
+      return store.updateMessage(messageId, input);
     },
     createRun: (run) => {
       const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...input } = run;
@@ -1134,6 +1266,7 @@ export function createStorePersistence(store: AriJsonStore): OrchestratorPersist
       const { id: _id, createdAt: _createdAt, ...input } = usage;
       return store.appendUsage(input);
     },
+    resolveExecutionSnapshot: (input) => store.resolveExecutionSnapshot(input),
   };
 }
 
@@ -1181,6 +1314,22 @@ function validatePlan(value: unknown): WorkPlan {
   return { summary: value.summary.trim(), tasks };
 }
 
+function fallbackWorkPlan(objective: string): WorkPlan {
+  const summary = objective.trim() || "요청한 업무를 분석하고 검증 가능한 결과를 만듭니다.";
+  return {
+    summary: `모델 계획 응답을 자동 복구했습니다. ${summary}`,
+    tasks: [
+      {
+        id: "recovered-task-1",
+        title: "요청 분석 및 결과 작성",
+        description: summary,
+        role: "analyst",
+        dependsOn: [],
+      },
+    ],
+  };
+}
+
 function assertAcyclic(tasks: readonly WorkTask[]): void {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const visiting = new Set<string>();
@@ -1199,6 +1348,8 @@ function assertAcyclic(tasks: readonly WorkTask[]): void {
 function runtimeMetadata(input: PlanWorkInput): Record<string, JsonValue> {
   return withoutUndefined({
     preferredProvider: input.preferredProvider,
+    preferredModel: input.preferredModel,
+    reasoningEffort: input.reasoningEffort,
     routingPolicy: input.policy,
     budgetUsd: input.budgetUsd,
     workspaceDir: input.workspaceDir,
@@ -1216,6 +1367,17 @@ function optionsFromMetadata(
     preferredProvider:
       typeof metadata?.preferredProvider === "string"
         ? metadata.preferredProvider
+        : undefined,
+    preferredModel:
+      typeof metadata?.preferredModel === "string"
+        ? metadata.preferredModel
+        : undefined,
+    reasoningEffort:
+      metadata?.reasoningEffort === "low" ||
+      metadata?.reasoningEffort === "medium" ||
+      metadata?.reasoningEffort === "high" ||
+      metadata?.reasoningEffort === "xhigh"
+        ? metadata.reasoningEffort
         : undefined,
     policy:
       metadata?.routingPolicy === "economy" ||

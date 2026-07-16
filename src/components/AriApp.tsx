@@ -13,9 +13,11 @@ import {
   Clock3,
   FileText,
   Folder,
+  FolderOpen,
   Gauge,
   LoaderCircle,
   Menu,
+  MessageSquarePlus,
   MessageSquareText,
   MoreHorizontal,
   Pencil,
@@ -44,6 +46,8 @@ import {
   useState,
 } from "react";
 import { AccessibleDialog } from "./AccessibleDialog";
+import { SettingsApp } from "./SettingsApp";
+import { ProjectWorkspaceSettings, WorkspaceFilesPanel } from "./WorkspaceFilesPanel";
 
 type Mode = "chat" | "work";
 type RunStatus =
@@ -62,6 +66,8 @@ interface ProjectView {
   id: string;
   name: string;
   instructions?: string;
+  description?: string;
+  sensitivity?: "public" | "internal" | "confidential";
   status: "active" | "archived";
   pinnedAt?: string;
   updatedAt: string;
@@ -92,6 +98,9 @@ interface MessageView {
   content: string;
   provider?: string;
   model?: string;
+  status?: "pending" | "streaming" | "completed" | "failed";
+  error?: string;
+  metadata?: Record<string, unknown>;
   createdAt: string;
 }
 
@@ -156,6 +165,7 @@ interface ProviderView {
 interface ProviderUsageView {
   provider: string;
   requests: number;
+  measuredRequests?: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -180,6 +190,9 @@ interface BootstrapState {
   settings?: SettingsView;
   usage?: {
     requests?: number;
+    measuredRequests?: number;
+    unavailableRequests?: number;
+    sources?: Array<"provider_reported" | "cli_reported" | "estimated" | "unavailable">;
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
@@ -250,6 +263,18 @@ function formatTime(value: string) {
   }).format(new Date(value));
 }
 
+function metadataText(message: MessageView, key: string) {
+  const value = message.metadata?.[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function elapsedLabel(startedAt: string | undefined, now: number) {
+  const started = startedAt ? new Date(startedAt).getTime() : Number.NaN;
+  const seconds = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : 0;
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes}분 ${String(seconds % 60).padStart(2, "0")}초` : `${seconds}초`;
+}
+
 function cleanError(error: unknown) {
   return error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";
 }
@@ -285,7 +310,7 @@ function handleMenuKeys(event: ReactKeyboardEvent<HTMLElement>, close: () => voi
 }
 
 function requestsSystemInfo(content: string) {
-  return /(?:pc|컴퓨터|시스템).{0,12}(?:정보|사양)|(?:cpu|ram|gpu).{0,12}(?:정보|사양)|현재.{0,12}(?:pc|컴퓨터).{0,12}(?:정보|사양)/i.test(content);
+  return /(?:pc|컴퓨터|시스템).{0,18}(?:정보|사양|info(?:rmation)?|spec(?:ification)?s?)|(?:cpu|ram|gpu|hardware).{0,18}(?:정보|사양|info(?:rmation)?|spec(?:ification)?s?)|현재.{0,12}(?:pc|컴퓨터).{0,12}(?:정보|사양)|system\s+(?:info(?:rmation)?|spec(?:ification)?s?)/i.test(content);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -329,12 +354,16 @@ export function AriApp() {
   const [activeThreadId, setActiveThreadId] = useState<string>();
   const [composer, setComposer] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendingStartedAt, setSendingStartedAt] = useState<string>();
   const [error, setError] = useState<string>();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorView, setInspectorView] = useState<"run" | "files">("run");
+  const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [projectDialog, setProjectDialog] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProjectId, setSearchProjectId] = useState("all");
   const [searchStatus, setSearchStatus] = useState<"active" | "archived" | "all">("active");
@@ -355,6 +384,10 @@ export function AriApp() {
   const [renamingProject, setRenamingProject] = useState<ProjectView>();
   const [renameValue, setRenameValue] = useState("");
   const [deletingProject, setDeletingProject] = useState<ProjectView>();
+  const [editingProject, setEditingProject] = useState<ProjectView>();
+  const [projectDescription, setProjectDescription] = useState("");
+  const [projectInstructions, setProjectInstructions] = useState("");
+  const [projectSensitivity, setProjectSensitivity] = useState<"public" | "internal" | "confidential">("internal");
   const [renamingThread, setRenamingThread] = useState<ThreadView>();
   const [threadRenameValue, setThreadRenameValue] = useState("");
   const [movingThread, setMovingThread] = useState<ThreadView>();
@@ -362,8 +395,11 @@ export function AriApp() {
   const [deletingThread, setDeletingThread] = useState<ThreadView>();
   const [workFeedbackMode, setWorkFeedbackMode] = useState<"revise" | "reject">();
   const [workFeedback, setWorkFeedback] = useState("");
+  const [clock, setClock] = useState(() => Date.now());
   const bottomRef = useRef<HTMLDivElement>(null);
   const activeTemporaryThreadRef = useRef<string | undefined>(undefined);
+  const activeProjectIdRef = useRef<string | undefined>(undefined);
+  const activeThreadIdRef = useRef<string | undefined>(undefined);
 
   const loadState = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -374,21 +410,26 @@ export function AriApp() {
         : "/api/bootstrap";
       const next = await requestJson<BootstrapState>(bootstrapUrl, { cache: "no-store" });
       setState({ ...emptyState, ...next });
-      setActiveProjectId((current) =>
-        current && next.projects.some((project) => project.id === current)
-          ? current
-          : next.projects.find((project) => project.id === next.settings?.ui?.lastActiveProjectId)?.id ?? next.projects[0]?.id,
-      );
-      setActiveThreadId((current) =>
-        current && next.threads.some((thread) => thread.id === current) ? current : undefined,
-      );
-      setError(undefined);
+      const selectedProjectId = activeProjectIdRef.current && next.projects.some((project) => project.id === activeProjectIdRef.current)
+        ? activeProjectIdRef.current
+        : next.projects.find((project) => project.id === next.settings?.ui?.lastActiveProjectId)?.id ?? next.projects[0]?.id;
+      const currentThread = next.threads.find((thread) => thread.id === activeThreadIdRef.current && thread.projectId === selectedProjectId);
+      const selectedThread = currentThread ?? next.threads
+        .filter((thread) => thread.projectId === selectedProjectId && thread.status === "active" && !thread.temporary)
+        .sort(byPinnedAndUpdated)[0];
+      setActiveProjectId(selectedProjectId);
+      setActiveThreadId(selectedThread?.id);
+      if (selectedThread) setMode(selectedThread.mode);
+      if (!quiet) setError(undefined);
     } catch (loadError) {
       setError(cleanError(loadError));
     } finally {
       if (!quiet) setLoading(false);
     }
   }, []);
+
+  useEffect(() => { activeProjectIdRef.current = activeProjectId; }, [activeProjectId]);
+  useEffect(() => { activeThreadIdRef.current = activeThreadId; }, [activeThreadId]);
 
   useEffect(() => {
     queueMicrotask(() => void loadState());
@@ -438,18 +479,21 @@ export function AriApp() {
   const selectedReasoningEffort = selectedReasoningOptions.includes(state.settings?.modelSelection?.reasoningEffort ?? "auto")
     ? state.settings?.modelSelection?.reasoningEffort ?? "auto"
     : "auto";
+  const hasPendingChat = messages.some((message) => message.status === "pending" || message.status === "streaming");
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, activeRun?.status]);
 
   useEffect(() => {
-    if (!activeRun || terminalRunStatuses.has(activeRun.status) || activeRun.status === "awaiting_approval") {
-      return;
-    }
-    const timer = window.setInterval(() => void loadState(true), 1400);
+    const workActive = activeRun && !terminalRunStatuses.has(activeRun.status) && activeRun.status !== "awaiting_approval";
+    if (!workActive && !sending && !hasPendingChat) return;
+    const timer = window.setInterval(() => {
+      setClock(Date.now());
+      void loadState(true);
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeRun, loadState]);
+  }, [activeRun, hasPendingChat, loadState, sending]);
 
   useEffect(() => {
     const compact = window.matchMedia("(max-width: 850px)");
@@ -498,6 +542,7 @@ export function AriApp() {
     () => state.providers.filter(providerReady).length,
     [state.providers],
   );
+  const hasMeasuredUsage = (state.usage?.measuredRequests ?? 0) > 0;
 
   const createThread = useCallback(async (targetMode = mode, temporary = false) => {
     if (!activeProjectId) throw new Error("먼저 프로젝트를 만들어 주세요.");
@@ -514,6 +559,10 @@ export function AriApp() {
       activeTemporaryThreadRef.current = undefined;
       await loadState(true);
     }
+    // loadState may still observe the previous active-thread ref. Re-assert the
+    // newly created session so a Chat -> Work switch cannot snap back to Chat.
+    setMode(targetMode);
+    setActiveThreadId(result.thread.id);
     return result.thread;
   }, [activeProjectId, loadState, mode]);
 
@@ -544,6 +593,8 @@ export function AriApp() {
       return;
     }
     setSending(true);
+    setSendingStartedAt(new Date().toISOString());
+    setClock(Date.now());
     setError(undefined);
     setComposer("");
 
@@ -568,6 +619,7 @@ export function AriApp() {
       await loadState(true);
     } finally {
       setSending(false);
+      setSendingStartedAt(undefined);
     }
   }
 
@@ -583,11 +635,19 @@ export function AriApp() {
     }
   }
 
-  async function setModelSelection(providerId?: string, model?: string, reasoningEffort: ReasoningEffort = "auto") {
+  async function setModelSelection(providerId?: string, model?: string, reasoningEffort?: ReasoningEffort) {
     try {
+      const provider = selectableProviders.find((item) => item.id === providerId);
+      const supported = provider && model ? provider.reasoningEfforts?.[model] ?? [] : [];
+      const previous = state.settings?.modelSelection?.reasoningEffort;
+      const nextReasoning = reasoningEffort ?? (
+        previous && previous !== "auto" && supported.includes(previous)
+          ? previous
+          : supported.includes("medium") ? "medium" : "auto"
+      );
       const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
         method: "PATCH",
-        body: JSON.stringify({ modelSelection: { providerId, model, reasoningEffort } }),
+        body: JSON.stringify({ modelSelection: { providerId, model, reasoningEffort: nextReasoning } }),
       });
       setState((current) => ({ ...current, settings: result.settings }));
       setModelsOpen(false);
@@ -604,7 +664,11 @@ export function AriApp() {
     setProjectPickerOpen(false);
     activeTemporaryThreadRef.current = undefined;
     setActiveProjectId(projectId);
-    setActiveThreadId(undefined);
+    const latestThread = state.threads
+      .filter((thread) => thread.projectId === projectId && thread.status === "active" && !thread.temporary)
+      .sort(byPinnedAndUpdated)[0];
+    setActiveThreadId(latestThread?.id);
+    if (latestThread) setMode(latestThread.mode);
     try {
       const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
         method: "PATCH",
@@ -642,7 +706,12 @@ export function AriApp() {
 
   async function quickUpdateThread(threadId: string, body: Record<string, unknown>) {
     try {
-      await updateThread(threadId, body);
+      const updated = await updateThread(threadId, body);
+      if (body.archived === false) {
+        setSidebarView("projects");
+        setExpandedProjects((current) => ({ ...current, [updated.projectId]: true }));
+        selectThread(updated);
+      }
     } catch (threadError) {
       setError(cleanError(threadError));
     }
@@ -677,6 +746,31 @@ export function AriApp() {
     } catch (projectError) {
       setError(cleanError(projectError));
     }
+  }
+
+  async function saveProjectSettings(event: FormEvent) {
+    event.preventDefault();
+    if (!editingProject || !renameValue.trim()) return;
+    try {
+      await updateProject(editingProject.id, {
+        name: renameValue.trim(),
+        description: projectDescription.trim(),
+        instructions: projectInstructions.trim(),
+        sensitivity: projectSensitivity,
+      });
+      setEditingProject(undefined);
+    } catch (projectError) {
+      setError(cleanError(projectError));
+    }
+  }
+
+  function openProjectSettings(project: ProjectView) {
+    setRenameValue(project.name);
+    setProjectDescription(project.description ?? "");
+    setProjectInstructions(project.instructions ?? "");
+    setProjectSensitivity(project.sensitivity ?? "internal");
+    setEditingProject(project);
+    setProjectMenuId(undefined);
   }
 
   async function deleteProject() {
@@ -845,11 +939,18 @@ export function AriApp() {
   }
 
   function toggleInspector() {
+    setInspectorView("run");
     setInspectorOpen((open) => {
       const next = !open;
       if (next && window.matchMedia("(max-width: 850px)").matches) setSidebarOpen(false);
       return next;
     });
+  }
+
+  function openFiles() {
+    setInspectorView("files");
+    setInspectorOpen(true);
+    if (window.matchMedia("(max-width: 850px)").matches) setSidebarOpen(false);
   }
 
   useEffect(() => {
@@ -882,7 +983,7 @@ export function AriApp() {
       .map((thread) => ({ thread, matched: "title" as const, snippet: "최근 대화" }));
 
   return (
-    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"}`}>
+    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"} ${inspectorView === "files" ? "files-inspector" : ""}`}>
       <aside className="sidebar">
         <div className="brand-row">
           <AriMark />
@@ -920,6 +1021,7 @@ export function AriApp() {
                   <button
                     className="project-name-button"
                     onClick={() => void selectProject(project.id)}
+                    title={`${project.name}\n${project.description || "설명 없음"}\n${project.status === "active" ? "활성" : "보관됨"} · 최근 수정 ${new Date(project.updatedAt).toLocaleString("ko-KR")}`}
                   >
                     <span className="folder-glyph"><Folder size={15} /></span>
                     <span>{project.name}</span>
@@ -941,6 +1043,7 @@ export function AriApp() {
                     {projectMenuId === project.id && (
                       <div className="project-menu" role="menu" aria-label={`${project.name} 설정`} onKeyDown={(event) => handleMenuKeys(event, () => setProjectMenuId(undefined))}>
                         <button autoFocus type="button" role="menuitem" onClick={() => { void updateProject(project.id, { pinned: !project.pinnedAt }); setProjectMenuId(undefined); }}><Pin size={16} />{project.pinnedAt ? "프로젝트 고정 해제" : "프로젝트 고정"}</button>
+                        <button type="button" role="menuitem" onClick={() => openProjectSettings(project)}><Settings2 size={16} />프로젝트 설정</button>
                         <button type="button" role="menuitem" onClick={() => { setRenameValue(project.name); setRenamingProject(project); setProjectMenuId(undefined); }}><Pencil size={16} />프로젝트 이름 변경</button>
                         <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { archived: project.status !== "archived" }); setProjectMenuId(undefined); }}><Archive size={16} />{project.status === "archived" ? "프로젝트 복원" : "작업 보관"}</button>
                         <button type="button" role="menuitem" onClick={() => { void downloadExport("project", project.id, "json"); setProjectMenuId(undefined); }}><FileText size={16} />JSON 내보내기</button>
@@ -949,6 +1052,13 @@ export function AriApp() {
                       </div>
                     )}
                   </div>
+                  <button
+                    className="project-new-thread"
+                    type="button"
+                    aria-label={`${project.name}에서 새 대화`}
+                    title="새 대화"
+                    onClick={() => void selectProject(project.id).then(() => beginDraft("chat"))}
+                  ><MessageSquarePlus size={16} /></button>
                 </div>
                 {expandedProjects[project.id] === true && (
                   <div className="project-conversation-list">
@@ -963,8 +1073,8 @@ export function AriApp() {
                             {thread.pinnedAt && <Pin size={12} aria-label="고정됨" />}
                           </button>
                           <div className="project-menu-anchor">
-                            <button className="thread-menu-trigger" type="button" aria-label={`${thread.title} 대화 메뉴`} aria-haspopup="menu" aria-expanded={threadMenuId === thread.id} onClick={() => setThreadMenuId((current) => current === thread.id ? undefined : thread.id)}><MoreHorizontal size={14} /></button>
-                            {threadMenuId === thread.id && <ThreadMenu thread={thread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(thread)} move={() => openThreadMove(thread)} remove={() => { setDeletingThread(thread); setThreadMenuId(undefined); }} />}
+                            <button className="thread-menu-trigger" type="button" aria-label={`${thread.title} 추가 작업`} aria-haspopup="menu" aria-expanded={threadMenuId === `sidebar:${thread.id}`} onClick={() => setThreadMenuId((current) => current === `sidebar:${thread.id}` ? undefined : `sidebar:${thread.id}`)}><MoreHorizontal size={14} /></button>
+                            {threadMenuId === `sidebar:${thread.id}` && <ThreadMenu thread={thread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(thread)} move={() => openThreadMove(thread)} remove={() => { setDeletingThread(thread); setThreadMenuId(undefined); }} />}
                           </div>
                         </div>
                       ))}
@@ -977,11 +1087,11 @@ export function AriApp() {
           </div>
         </div>
 
-        <a className="account-row" href="/settings">
+        <button className="account-row" type="button" aria-label="Ari 설정 열기" onClick={() => setSettingsOpen(true)}>
           <div className="avatar">L</div>
           <div><strong>Local workspace</strong><span>{enabledProviders}개 모델 경로 준비</span></div>
           <Settings2 size={17} />
-        </a>
+        </button>
       </aside>
 
       <section className="workspace">
@@ -995,14 +1105,15 @@ export function AriApp() {
             {projectPickerOpen && <div className="project-picker-menu" role="menu" aria-label="프로젝트 선택" onKeyDown={(event) => handleMenuKeys(event, () => setProjectPickerOpen(false))}>{activeProjects.map((project, index) => <button autoFocus={index === 0} role="menuitem" type="button" key={project.id} onClick={() => void selectProject(project.id)}>{project.name}{project.id === activeProjectId && <Check size={14} />}</button>)}</div>}
           </div>
           <div className="mode-switch" aria-label="작업 모드">
-            <button className={mode === "chat" ? "active" : ""} onClick={() => setMode("chat")}>
+            <button className={mode === "chat" ? "active" : ""} disabled={loading || !activeProjectId} onClick={() => setMode("chat")}>
               <MessageSquareText size={15} /> Chat
             </button>
-            <button className={mode === "work" ? "active" : ""} onClick={() => setMode("work")}>
+            <button className={mode === "work" ? "active" : ""} disabled={loading || !activeProjectId} onClick={() => setMode("work")}>
               <Waypoints size={15} /> Work
             </button>
           </div>
           <div className="topbar-actions">
+            <button className={`topbar-files ${inspectorOpen && inspectorView === "files" ? "active" : ""}`} type="button" disabled={!activeProjectId} onClick={openFiles}><FolderOpen size={15} /> Files</button>
             <span className="privacy-pill"><ShieldCheck size={14} /> {state.settings?.routing?.localOnly ? "로컬 전용" : ({ auto: "자동 라우팅", "local-first": "로컬 우선", fast: "빠른 응답", deep: "심층 처리" }[state.settings?.routing?.profile ?? "auto"])}</span>
             <button className="icon-button" onClick={toggleInspector} aria-label="실행 패널 전환">
               {inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
@@ -1037,7 +1148,7 @@ export function AriApp() {
                   <span>{activeThread?.temporary ? "TEMPORARY CHAT" : activeThread?.mode === "work" ? "WORK" : "CHAT"}</span>
                   <h1>{activeThread?.title}</h1>
                 </div>
-                {activeThread?.temporary ? <button className="temporary-close" type="button" onClick={() => void closeTemporaryThread()}>임시 대화 종료</button> : activeThread && <div className="project-menu-anchor"><button className="icon-button" type="button" aria-label="대화 메뉴" aria-haspopup="menu" aria-expanded={threadMenuId === activeThread.id} onClick={() => setThreadMenuId((current) => current === activeThread.id ? undefined : activeThread.id)}><MoreHorizontal size={18} /></button>{threadMenuId === activeThread.id && <ThreadMenu thread={activeThread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(activeThread)} move={() => openThreadMove(activeThread)} remove={() => { setDeletingThread(activeThread); setThreadMenuId(undefined); }} />}</div>}
+                {activeThread?.temporary ? <button className="temporary-close" type="button" onClick={() => void closeTemporaryThread()}>임시 대화 종료</button> : activeThread && <div className="project-menu-anchor"><button className="icon-button" type="button" aria-label="대화 메뉴" aria-haspopup="menu" aria-expanded={threadMenuId === `header:${activeThread.id}`} onClick={() => setThreadMenuId((current) => current === `header:${activeThread.id}` ? undefined : `header:${activeThread.id}`)}><MoreHorizontal size={18} /></button>{threadMenuId === `header:${activeThread.id}` && <ThreadMenu thread={activeThread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(activeThread)} move={() => openThreadMove(activeThread)} remove={() => { setDeletingThread(activeThread); setThreadMenuId(undefined); }} />}</div>}
               </div>
               {messages.map((message) => (
                 <article key={message.id} className={`message ${message.role}`}>
@@ -1046,17 +1157,20 @@ export function AriApp() {
                     <div className="message-meta">
                       <strong>{message.role === "assistant" ? "Ari" : "나"}</strong>
                       <time>{formatTime(message.createdAt)}</time>
-                      {message.model && <span>{message.model}</span>}
+                      {(message.provider || message.model) && <span title="실제 요청 처리 모델">{[message.provider, message.model].filter(Boolean).join(" / ")}</span>}
+                      {metadataText(message, "reasoningEffort") && <span title="적용된 추론 강도">추론 {reasoningEffortLabels[metadataText(message, "reasoningEffort") as ReasoningEffort] ?? metadataText(message, "reasoningEffort")}</span>}
                     </div>
-                    <div className="message-content">{message.content}</div>
+                    {message.status === "pending" || message.status === "streaming" ? (
+                      <div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다 <time>{elapsedLabel(metadataText(message, "startedAt") ?? message.createdAt, clock)}</time></div>
+                    ) : <div className={`message-content ${message.status === "failed" ? "failed" : ""}`}>{message.content || message.error}</div>}
                   </div>
                 </article>
               ))}
               {mode === "work" && activeRun && <WorkRunCard run={activeRun} onApprove={approveRun} onRevise={() => { setWorkFeedbackMode("revise"); setWorkFeedback(""); }} onReject={() => { setWorkFeedbackMode("reject"); setWorkFeedback(""); }} onCancel={cancelRun} busy={sending} />}
-              {sending && mode === "chat" && (
+              {sending && mode === "chat" && !hasPendingChat && (
                 <article className="message assistant pending-message">
                   <div className="message-avatar"><Bot size={17} /></div>
-                  <div className="message-body"><div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다</div></div>
+                  <div className="message-body"><div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다 <time>{elapsedLabel(sendingStartedAt, clock)}</time></div></div>
                 </article>
               )}
               <div ref={bottomRef} />
@@ -1077,6 +1191,7 @@ export function AriApp() {
                 }
               }}
               placeholder={mode === "chat" ? "Ari에게 메시지 보내기" : "완료할 업무와 원하는 결과를 설명하세요"}
+              disabled={loading || !activeProjectId}
               rows={1}
             />
             <div className="composer-footer">
@@ -1097,7 +1212,7 @@ export function AriApp() {
                       <PermissionOption mode="ask" current={state.settings?.localTools?.systemInfo ?? "ask"} title="승인 요청" description="PC 정보 조회 전마다 확인합니다." onSelect={() => { void setSystemInfoPermission("ask"); setPermissionsOpen(false); }} />
                       <PermissionOption mode="auto" current={state.settings?.localTools?.systemInfo ?? "ask"} title="나 대신 승인" description="읽기 전용 PC 정보 조회는 자동으로 실행합니다." onSelect={() => { void setSystemInfoPermission("auto"); setPermissionsOpen(false); }} />
                       <PermissionOption mode="full" current={state.settings?.localTools?.systemInfo ?? "ask"} title="전체 권한" description="현재 등록된 로컬 도구를 자동으로 실행합니다." onSelect={() => { void setSystemInfoPermission("full"); setPermissionsOpen(false); }} />
-                      <p className="popover-note">임의 명령 실행이나 파일 수정은 아직 제공하지 않습니다.</p>
+                      <p className="popover-note">장치·OS·CPU·메모리·GPU·디스크·네트워크·런타임은 서버에서 읽을 수 있습니다. 자격 증명과 개인 파일 내용은 권한과 무관하게 보호됩니다.</p>
                     </div>
                   )}
                 </div>
@@ -1105,23 +1220,27 @@ export function AriApp() {
                   <button
                     type="button"
                     className="composer-pill model-pill"
-                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); setModelProviderId(selectedProvider?.id); }}
+                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); setModelProviderId(selectedProvider?.id ?? state.providers[0]?.id); }}
                     aria-expanded={modelsOpen}
                     aria-haspopup="menu"
-                  ><Bot size={15} />{selectedModel ?? "자동 선택"}<ChevronDown size={14} /></button>
+                  ><Bot size={15} /><span>{selectedModel ?? "자동 선택"}{selectedReasoningOptions.length > 0 ? ` · ${reasoningEffortLabels[selectedReasoningEffort]}` : ""}</span><ChevronDown size={14} /></button>
                   {modelsOpen && (
                     <div className="composer-popover model-popover" role="menu" aria-label="모델 설정">
                       <div className="popover-title"><span>모델 제공자</span><small>{selectedProvider?.label ?? "자동 선택"}</small></div>
                       <div className="model-options">
-                        {selectableProviders.map((provider) => <button key={provider.id} type="button" className={`provider-choice ${provider.id === modelProviderId ? "selected" : ""}`} onMouseEnter={() => setModelProviderId(provider.id)} onFocus={() => setModelProviderId(provider.id)} onClick={() => setModelProviderId(provider.id)}><span>{provider.label}</span><ChevronRight size={16} /></button>)}
-                        {selectableProviders.length === 0 && <p className="empty-list">연결된 모델이 없습니다. 실행 패널에서 연결 점검을 해주세요.</p>}
+                        {state.providers.map((provider) => {
+                          const ready = providerReady(provider) && Boolean(provider.model);
+                          return <button key={provider.id} type="button" className={`provider-choice ${provider.id === modelProviderId ? "selected" : ""} ${ready ? "" : "unavailable"}`} aria-disabled={!ready} onMouseEnter={() => setModelProviderId(provider.id)} onFocus={() => setModelProviderId(provider.id)} onClick={() => setModelProviderId(provider.id)}><span><strong>{provider.label}</strong><small>{ready ? "사용 가능" : providerStatusLabel(provider.status)}</small></span><ChevronRight size={16} /></button>;
+                        })}
+                        {state.providers.length === 0 && <p className="empty-list">서버에서 Provider 정보를 불러오지 못했습니다.</p>}
                       </div>
                       {modelProviderId && (() => {
-                        const provider = selectableProviders.find((item) => item.id === modelProviderId);
+                        const provider = state.providers.find((item) => item.id === modelProviderId);
                         if (!provider) return null;
                         const models = Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean)));
+                        const ready = providerReady(provider) && Boolean(provider.model);
                         const supportsChat = provider.roles?.includes("main") ?? true;
-                        return <div className="model-submenu"><div><strong>{provider.label}</strong><small>{supportsChat ? "사용 가능한 모델" : "전문 Agent 전용"}</small></div>{models.map((model) => <button key={model} type="button" disabled={!supportsChat} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}><span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}</button>)}</div>;
+                        return <div className="model-submenu"><div><strong>{provider.label}</strong><small>{ready ? supportsChat ? "사용 가능한 모델" : "전문 Agent 전용" : "서버 설정 필요"}</small></div>{ready ? models.map((model) => <button key={model} type="button" disabled={!supportsChat} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}><span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}</button>) : <div className="model-unavailable"><p>{provider.detail || "이 Provider가 서버에서 활성화되지 않았습니다."}</p><button type="button" onClick={() => { setModelsOpen(false); setSettingsOpen(true); }}>설정과 연결 상태 보기</button></div>}</div>;
                       })()}
                       <div className="reasoning-options" aria-label="추론 강도">
                         <div className="popover-static-row"><span>추론 강도</span><small>{selectedReasoningOptions.length ? reasoningEffortLabels[selectedReasoningEffort] : "이 모델은 별도 설정 없음"}</small></div>
@@ -1130,13 +1249,13 @@ export function AriApp() {
                         </div>}
                       </div>
                       <div className="popover-static-row"><span>속도</span><small>Provider 기본값 사용</small></div>
-                      {selectableProviders[0] && <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button>}
+                      {selectableProviders[0] ? <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button> : <button type="button" className="popover-reset" onClick={() => { setModelsOpen(false); setSettingsOpen(true); }}>모델 설정 안내 열기</button>}
                     </div>
                   )}
                 </div>
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
               </div>
-              <button className="send-button" type="submit" disabled={!composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
+              <button className="send-button" type="submit" disabled={loading || !activeProjectId || !composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
                 {sending ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}
               </button>
             </div>
@@ -1146,7 +1265,9 @@ export function AriApp() {
       </section>
 
       <aside className="inspector">
+        {inspectorView === "files" ? <WorkspaceFilesPanel key={`${activeProjectId ?? "none"}:${workspaceRevision}`} projectId={activeProjectId} onClose={() => setInspectorOpen(false)} /> : <>
         <div className="inspector-header"><div><Activity size={17} /><strong>실행 상태</strong></div><button className="icon-button" onClick={() => setInspectorOpen(false)} aria-label="실행 패널 닫기"><X size={17} /></button></div>
+        <div className="inspector-scroll">
         {activeRun ? (
           <RunInspector run={activeRun} />
         ) : (
@@ -1200,10 +1321,11 @@ export function AriApp() {
           <div className="usage-title"><Gauge size={16} /><strong>이번 로컬 저장소</strong></div>
           <dl>
             <div><dt>요청</dt><dd>{state.usage?.requests ?? 0}</dd></div>
-            <div><dt>입력 토큰</dt><dd>{(state.usage?.inputTokens ?? 0).toLocaleString()}</dd></div>
-            <div><dt>출력 토큰</dt><dd>{(state.usage?.outputTokens ?? 0).toLocaleString()}</dd></div>
-            <div><dt>전체 토큰</dt><dd>{(state.usage?.totalTokens ?? 0).toLocaleString()}</dd></div>
-            <div><dt>예상 API 비용</dt><dd>${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}</dd></div>
+            <div><dt>입력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.inputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>출력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.outputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>전체 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.totalTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>API 비용</dt><dd>{hasMeasuredUsage ? `$${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}` : "측정 불가"}</dd></div>
+            <div><dt>측정 출처</dt><dd>{state.usage?.sources?.filter((source) => source !== "unavailable").join(", ") || "unavailable"}</dd></div>
           </dl>
           {(state.usage?.byProvider?.length ?? 0) > 0 && (
             <div className="usage-breakdown">
@@ -1211,17 +1333,19 @@ export function AriApp() {
               {state.usage?.byProvider?.map((entry) => (
                 <div className="usage-provider-row" key={entry.provider}>
                   <div><strong>{entry.provider}</strong><small>{entry.requests.toLocaleString()}회</small></div>
-                  <span>{entry.totalTokens.toLocaleString()} tokens</span>
-                  <b>${entry.estimatedCostUsd.toFixed(3)}</b>
+                  <span>{(entry.measuredRequests ?? 0) > 0 ? `${entry.totalTokens.toLocaleString()} tokens` : "측정 불가"}</span>
+                  <b>{(entry.measuredRequests ?? 0) > 0 ? `$${entry.estimatedCostUsd.toFixed(3)}` : "unavailable"}</b>
                 </div>
               ))}
             </div>
           )}
         </div>
+        </div>
+        </>}
       </aside>
 
       {sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="사이드바 닫기" onClick={() => setSidebarOpen(false)} />}
-      {inspectorOpen && !sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="실행 패널 닫기" onClick={() => setInspectorOpen(false)} />}
+      {inspectorOpen && !sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label={inspectorView === "files" ? "파일 패널 닫기" : "실행 패널 닫기"} onClick={() => setInspectorOpen(false)} />}
 
       {projectDialog && (
         <AccessibleDialog title="새 프로젝트" onClose={() => setProjectDialog(false)}>
@@ -1243,6 +1367,22 @@ export function AriApp() {
             <p>이 프로젝트의 기존 대화와 Work 기록은 그대로 유지됩니다.</p>
             <label>프로젝트 이름<input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={80} /></label>
             <div className="modal-actions"><button type="button" onClick={() => setRenamingProject(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+          </form>
+        </AccessibleDialog>
+      )}
+
+      {editingProject && (
+        <AccessibleDialog title="프로젝트 설정" onClose={() => setEditingProject(undefined)} className="project-settings-dialog">
+          <form onSubmit={saveProjectSettings}>
+            <div className="modal-icon"><Settings2 size={21} /></div>
+            <h2>프로젝트 설정</h2>
+            <p>프로젝트의 기본 정보와 Agent가 따를 지침을 관리합니다.</p>
+            <label>프로젝트 이름<input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={80} required /></label>
+            <label>설명<textarea value={projectDescription} onChange={(event) => setProjectDescription(event.target.value)} rows={3} maxLength={500} placeholder="프로젝트의 목적과 범위" /></label>
+            <label>프로젝트 지침<textarea value={projectInstructions} onChange={(event) => setProjectInstructions(event.target.value)} rows={7} maxLength={10000} placeholder="이 프로젝트에서 Ari와 하위 Agent가 항상 따라야 할 지침" /></label>
+            <label>데이터 민감도<select value={projectSensitivity} onChange={(event) => setProjectSensitivity(event.target.value as typeof projectSensitivity)}><option value="public">공개</option><option value="internal">내부</option><option value="confidential">기밀</option></select></label>
+            <ProjectWorkspaceSettings projectId={editingProject.id} onChanged={() => setWorkspaceRevision((value) => value + 1)} />
+            <div className="modal-actions"><button type="button" onClick={() => setEditingProject(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
           </form>
         </AccessibleDialog>
       )}
@@ -1318,7 +1458,8 @@ export function AriApp() {
                 }
               }}
             />
-            {searching ? <LoaderCircle className="spin" size={17} /> : <kbd>ESC</kbd>}
+            {searching && <LoaderCircle className="spin" size={17} />}
+            <button className="search-close" type="button" onClick={() => setSearchOpen(false)} aria-label="검색 닫기" title="닫기 (Esc)"><X size={18} /></button>
           </div>
           <div className="search-filters">
             <label>프로젝트<select value={searchProjectId} onChange={(event) => setSearchProjectId(event.target.value)}><option value="all">전체</option>{activeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
@@ -1347,11 +1488,17 @@ export function AriApp() {
         <AccessibleDialog title="PC 정보 조회 승인" onClose={() => setPendingSystemApproval(false)}>
           <div className="modal-icon"><ShieldCheck size={21} /></div>
           <h2>PC 정보 조회를 허용할까요?</h2>
-          <p>서버가 내 PC에서 OS, CPU, 메모리, GPU, 디스크 여유 공간만 읽습니다. 파일, 환경 변수, 개인 계정 정보는 읽지 않습니다.</p>
+          <p>서버가 내 PC에서 장치, OS, CPU, 메모리, GPU, 디스크, 네트워크 주소, 가동 시간과 Ari 런타임 정보를 읽습니다. 일반 파일 내용, 환경 변수 값, 브라우저 데이터와 자격 증명은 읽지 않습니다.</p>
           <div className="modal-actions">
             <button type="button" onClick={() => setPendingSystemApproval(false)}>거절</button>
             <button className="primary" type="button" onClick={() => { setPendingSystemApproval(false); void sendMessage(undefined, "system.info"); }}>허용하고 실행</button>
           </div>
+        </AccessibleDialog>
+      )}
+      {settingsOpen && (
+        <AccessibleDialog title="Ari 설정" onClose={() => setSettingsOpen(false)} className="settings-dialog">
+          <button className="settings-dialog-close" type="button" onClick={() => setSettingsOpen(false)} aria-label="설정 닫기"><X size={19} /></button>
+          <SettingsApp embedded onSaved={() => void loadState(true)} />
         </AccessibleDialog>
       )}
     </main>

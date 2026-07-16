@@ -198,6 +198,7 @@ export class CodexCliProvider implements ModelProvider {
       text: parsed.text,
       finishReason: "stop",
       usage,
+      usageSource: parsed.usage ? "cli_reported" : "estimated",
     });
   }
 

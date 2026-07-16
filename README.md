@@ -25,6 +25,17 @@ Ari는 개인 PC에서 실행하는 로컬 우선(local-first) 개인 업무 에
 
 Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/acceptance-matrix.md)와 [최종 보고서](docs/implementation/terra-phase-1/final-report.md)에 기록합니다. Streaming, 메시지 편집/재생성/분기, 파일 첨부와 강한 실행 sandbox는 이후 단계입니다.
 
+## Agent Cloud AC-01에서 추가된 기능
+
+- Settings의 Agent Registry에서 Provider, Model, Runtime, Agent를 별도 객체로 추가·수정·비활성화하고 Codex/Gemini/Claude Code/Antigravity를 서버에서 독립 점검할 수 있습니다.
+- 모든 신규 Run은 실제로 선택된 Agent·Runtime·Model revision, 요청/해석 model·reasoning과 policy hash를 snapshot으로 고정합니다.
+- Project 설정에서 서버 관리 workspace를 만들거나 서버 PC의 로컬 폴더를 read-only로 연결할 수 있습니다.
+- 상단 `Files`에서 lazy tree와 검색을 사용하고 Markdown/JSON/text/code/image/PDF를 여러 preview tab으로 열어 정렬·닫기·세션 복원할 수 있습니다.
+- 파일 API는 traversal, Windows drive/UNC/device/ADS와 symlink/junction root escape를 차단합니다. 브라우저 업로드·이름 변경·삭제는 아직 비활성화되어 있습니다.
+- token/cost는 측정 출처를 함께 기록하며 telemetry가 없으면 0이 아니라 `측정 불가`로 표시합니다.
+
+구현 범위와 검증 evidence는 [AC-01 완료 보고서](docs/agent-cloud/ac01-final-report.md)를 참고하세요.
+
 ## 현재 MVP 구조
 
 ```text
@@ -39,7 +50,7 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
    └─ 승인·이벤트·사용량 기록
           │
           ├─ 로컬 JSON 저장소 (ARI_DATA_DIR)
-          └─ 작업 디렉터리 (storage/workspaces)
+          └─ 서버 관리/연결 workspace (`ARI_WORKSPACE_ROOT` 또는 사용자 profile의 `.ari/workspaces`)
 ```
 
 이 경계는 의도적인 MVP 선택입니다. 한 대의 PC에서 빠르게 검증하기에는 단순하지만, 프로세스가 종료되면 실행 중인 메모리 작업은 중단되고 여러 Next.js 인스턴스가 같은 JSON 파일을 안전하게 공유할 수 없습니다. 확장 시 교체할 경계는 [로드맵](docs/roadmap.md)에 정리되어 있습니다.
@@ -97,6 +108,8 @@ LOCAL_LLM_MODEL=<validated-model-id>
 ```
 
 이 스크립트는 기존 Demo 개발 서버와 충돌하지 않도록 `http://127.0.0.1:3100`에서 시작합니다. 다른 포트가 필요하면 `-Port`를 지정합니다.
+
+모델은 브라우저에서 자격 증명을 입력해 등록하지 않습니다. 서버를 위 스크립트로 시작하면 사용자 환경에 저장된 Local LLM 설정을 읽고, 로그인된 Codex CLI와 Antigravity CLI를 탐지합니다. 메인 화면 작성창의 모델 버튼에는 준비된 모델과 준비되지 않은 Provider 상태가 모두 표시됩니다. 상태를 새로 확인하려면 `설정 → Providers & Models → 연결 점검`을 실행합니다. 단순히 `npm run dev`만 실행하면 해당 PowerShell 프로세스에 Provider 환경이 전달되지 않아 Demo 외 모델이 보이지 않을 수 있습니다.
 
 ### 2. 설치 및 실행
 

@@ -191,6 +191,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
           outputCostUsdPerMillion: this.config.outputCostUsdPerMillion,
         }),
       }),
+      usageSource: body.usage ? "provider_reported" : "estimated",
       raw: body,
     });
   }

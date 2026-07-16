@@ -1,3 +1,14 @@
+import type {
+  AgentDefinition,
+  AgentSession,
+  ExecutionSnapshot,
+  ModelProfile,
+  ProviderConnection,
+  RuntimeProfile,
+  RegistryAuditEvent,
+  WorkspaceBinding,
+} from "./registry";
+
 export type IsoDateTime = string;
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -39,6 +50,8 @@ export interface ModelUsage {
   estimatedCostUsd: number;
 }
 
+export type UsageSource = "provider_reported" | "cli_reported" | "estimated" | "unavailable";
+
 export interface ModelResponse {
   id: string;
   provider: string;
@@ -46,6 +59,7 @@ export interface ModelResponse {
   text: string;
   finishReason: string;
   usage: ModelUsage;
+  usageSource?: UsageSource;
   raw?: unknown;
 }
 
@@ -139,6 +153,7 @@ export interface WorkRun {
   error?: string;
   provider?: string;
   model?: string;
+  executionSnapshot: ExecutionSnapshot;
   requestedByMessageId?: string;
   approvalRequired: boolean;
   metadata?: Record<string, JsonValue>;
@@ -216,6 +231,7 @@ export interface UsageEntry extends ModelUsage {
   /** Ari role that issued the provider call; never user content or credentials. */
   agentRole?: Role;
   latencyMs?: number;
+  source?: UsageSource;
   createdAt: IsoDateTime;
 }
 
@@ -273,7 +289,7 @@ export interface AriSettings {
 }
 
 export interface AriStoreData {
-  version: 2;
+  version: 3;
   projects: Project[];
   threads: Thread[];
   messages: Message[];
@@ -282,5 +298,12 @@ export interface AriStoreData {
   runEvents: RunEvent[];
   usageEntries: UsageEntry[];
   providerStatuses: ProviderStatus[];
+  providerConnections: ProviderConnection[];
+  modelProfiles: ModelProfile[];
+  runtimeProfiles: RuntimeProfile[];
+  agentDefinitions: AgentDefinition[];
+  agentSessions: AgentSession[];
+  workspaceBindings: WorkspaceBinding[];
+  registryEvents: RegistryAuditEvent[];
   settings: AriSettings;
 }

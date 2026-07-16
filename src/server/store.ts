@@ -16,12 +16,26 @@ import type {
   UsageEntry,
   WorkRun,
 } from "@/core/types";
+import type { RegistryCollections, WorkspaceBinding } from "@/core/registry";
+import {
+  createUnresolvedExecutionSnapshot,
+  executionSnapshotSchema,
+  registryCollectionsSchema,
+} from "@/core/registry";
 import {
   exportProject,
   exportThread,
   materializeImport,
   type AriExportBundle,
 } from "./data-transfer";
+import {
+  createRegistrySeed,
+  reconcileRegistryCollections,
+} from "./registry/environment";
+import {
+  resolveExecutionSnapshot as resolveRegistryExecutionSnapshot,
+  type ExecutionResolutionInput,
+} from "./registry/resolution";
 
 type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity">> &
   Pick<Project, "name">;
@@ -67,6 +81,7 @@ export interface StoreOptions {
   dataDir?: string;
   filePath?: string;
   defaultProjectName?: string;
+  registryEnvironment?: Readonly<Record<string, string | undefined>>;
 }
 
 export const DEFAULT_ARI_SETTINGS: AriSettings = {
@@ -115,7 +130,7 @@ const RESTART_ACTIVE_TASK_STATUSES = new Set<RunTask["status"]>([
 ]);
 
 const EMPTY_DATA: AriStoreData = {
-  version: 2,
+  version: 3,
   projects: [],
   threads: [],
   messages: [],
@@ -124,6 +139,13 @@ const EMPTY_DATA: AriStoreData = {
   runEvents: [],
   usageEntries: [],
   providerStatuses: [],
+  providerConnections: [],
+  modelProfiles: [],
+  runtimeProfiles: [],
+  agentDefinitions: [],
+  agentSessions: [],
+  workspaceBindings: [],
+  registryEvents: [],
   settings: structuredClone(DEFAULT_ARI_SETTINGS),
 };
 
@@ -132,6 +154,7 @@ export class AriJsonStore {
   lastMigrationBackupPath?: string;
   private readonly dataDir: string;
   private readonly defaultProjectName: string;
+  private readonly registryEnvironment: Readonly<Record<string, string | undefined>>;
   private initialized = false;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -142,6 +165,7 @@ export class AriJsonStore {
     this.filePath = path.resolve(/*turbopackIgnore: true*/ configuredFilePath);
     this.defaultProjectName =
       options.defaultProjectName ?? process.env.ARI_DEFAULT_PROJECT_NAME ?? "My workspace";
+    this.registryEnvironment = options.registryEnvironment ?? process.env;
   }
 
   async initialize(): Promise<void> {
@@ -151,11 +175,17 @@ export class AriJsonStore {
       await mkdir(path.dirname(this.filePath), { recursive: true });
       try {
         const loaded = await this.loadFromDisk();
+        const registryChanged = reconcileRegistryCollections(
+          loaded.data,
+          createRegistrySeed(this.registryEnvironment),
+        );
         if (loaded.migrated) {
-          const backupPath = `${this.filePath}.v1-backup-${backupTimestamp()}-${randomUUID()}.json`;
+          const backupPath = `${this.filePath}.v${loaded.sourceVersion}-backup-${backupTimestamp()}-${randomUUID()}.json`;
           await writeFile(backupPath, loaded.source, { encoding: "utf8", flag: "wx" });
-          await this.writeAtomic(loaded.data);
           this.lastMigrationBackupPath = backupPath;
+        }
+        if (loaded.migrated || registryChanged) {
+          await this.writeAtomic(loaded.data);
         }
       } catch (error) {
         if (!isMissingFile(error)) throw error;
@@ -175,6 +205,11 @@ export class AriJsonStore {
             },
           ],
         };
+        reconcileRegistryCollections(
+          seeded,
+          createRegistrySeed(this.registryEnvironment, now),
+          now,
+        );
         await this.writeAtomic(seeded);
       }
       this.initialized = true;
@@ -339,6 +374,7 @@ export class AriJsonStore {
       data.runs = data.runs.filter((run) => !runIds.has(run.id));
       data.runTasks = data.runTasks.filter((task) => !runIds.has(task.runId));
       data.runEvents = data.runEvents.filter((event) => !runIds.has(event.runId));
+      data.workspaceBindings = data.workspaceBindings.filter((binding) => binding.projectId !== id);
       anonymizeUsage(data, threadIds, runIds, taskIds);
       return undefined;
     });
@@ -530,6 +566,13 @@ export class AriJsonStore {
       ...(input.error ? { error: input.error } : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.model ? { model: input.model } : {}),
+      executionSnapshot:
+        input.executionSnapshot ??
+        createUnresolvedExecutionSnapshot({
+          provider: input.provider,
+          model: input.model,
+          capturedAt: now,
+        }),
       ...(input.requestedByMessageId ? { requestedByMessageId: input.requestedByMessageId } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
       createdAt: now,
@@ -550,6 +593,11 @@ export class AriJsonStore {
 
   async getRun(id: string): Promise<WorkRun | undefined> {
     return (await this.snapshot()).runs.find((run) => run.id === id);
+  }
+
+  async resolveExecutionSnapshot(input: ExecutionResolutionInput) {
+    const data = await this.snapshot();
+    return resolveRegistryExecutionSnapshot(data, input);
   }
 
   async updateRun(id: string, patch: RunUpdate): Promise<WorkRun> {
@@ -650,6 +698,82 @@ export class AriJsonStore {
 
   async getSettings(): Promise<AriSettings> {
     return structuredClone((await this.snapshot()).settings);
+  }
+
+  async registrySnapshot(): Promise<RegistryCollections> {
+    const data = await this.snapshot();
+    return structuredClone({
+      providerConnections: data.providerConnections,
+      modelProfiles: data.modelProfiles,
+      runtimeProfiles: data.runtimeProfiles,
+      agentDefinitions: data.agentDefinitions,
+      agentSessions: data.agentSessions,
+      workspaceBindings: data.workspaceBindings,
+      registryEvents: data.registryEvents,
+    });
+  }
+
+  async mutateRegistry<T>(mutation: (registry: RegistryCollections) => T): Promise<T> {
+    return this.mutate((data) => mutation(data));
+  }
+
+  async bindProjectWorkspace(input: {
+    binding: WorkspaceBinding;
+    replace: boolean;
+  }): Promise<WorkspaceBinding> {
+    return this.mutate((data) => {
+      const project = required(
+        data.projects.find((item) => item.id === input.binding.projectId),
+        "Project",
+        input.binding.projectId,
+      );
+      if (project.status !== "active") {
+        throw new StoreConflictError("A workspace can only be connected to an active project.");
+      }
+      const current = data.workspaceBindings.filter(
+        (item) => item.projectId === project.id && item.enabled,
+      );
+      if (current.length && !input.replace) {
+        throw new StoreConflictError("This project already has an active workspace binding.");
+      }
+      const projectRunIds = new Set(
+        data.runs.filter((run) => run.projectId === project.id).map((run) => run.id),
+      );
+      assertNoActiveRuns(
+        data,
+        projectRunIds,
+        "A project with active Work cannot change its workspace binding.",
+      );
+      for (const existing of current) {
+        const fromRevision = existing.revision;
+        existing.enabled = false;
+        existing.revision += 1;
+        existing.updatedAt = input.binding.createdAt;
+        data.registryEvents.push({
+          schemaVersion: 1,
+          id: `registry-event:${randomUUID()}`,
+          entityType: "workspace",
+          entityId: existing.id,
+          action: "disabled",
+          fromRevision,
+          toRevision: existing.revision,
+          changedFields: ["enabled"],
+          createdAt: input.binding.createdAt,
+        });
+      }
+      data.workspaceBindings.push(input.binding);
+      data.registryEvents.push({
+        schemaVersion: 1,
+        id: `registry-event:${randomUUID()}`,
+        entityType: "workspace",
+        entityId: input.binding.id,
+        action: "created",
+        toRevision: input.binding.revision,
+        changedFields: ["projectId", "kind", "rootPath", "access", "status"],
+        createdAt: input.binding.createdAt,
+      });
+      return input.binding;
+    });
   }
 
   async exportProject(projectId: string): Promise<AriExportBundle> {
@@ -786,6 +910,7 @@ export const store = new AriJsonStore();
 interface MigratedStoreData {
   data: AriStoreData;
   migrated: boolean;
+  sourceVersion: 1 | 2 | 3;
 }
 
 interface LoadedStoreData extends MigratedStoreData {
@@ -794,9 +919,51 @@ interface LoadedStoreData extends MigratedStoreData {
 
 function migrateStoreData(value: unknown): MigratedStoreData {
   if (!isRecord(value)) throw new StoreCorruptError("Unsupported or missing Ari data version.");
-  if (value.version === 2) return { data: value as unknown as AriStoreData, migrated: false };
-  if (value.version !== 1) throw new StoreCorruptError("Unsupported Ari data version.");
+  if (value.version === 3) {
+    return { data: value as unknown as AriStoreData, migrated: false, sourceVersion: 3 };
+  }
+  if (value.version !== 1 && value.version !== 2) {
+    throw new StoreCorruptError("Unsupported Ari data version.");
+  }
 
+  const sourceVersion = value.version;
+  const versionTwo = value.version === 1 ? migrateVersionOne(value) : value;
+  const legacy = versionTwo as Record<string, unknown>;
+  const runs = requiredArray(legacy, "runs").map((item) => {
+    const run = requiredRecord(item, "run");
+    const capturedAt = typeof run.createdAt === "string" ? run.createdAt : isoNow();
+    return {
+      ...run,
+      executionSnapshot:
+        executionSnapshotSchema.safeParse(run.executionSnapshot).success
+          ? run.executionSnapshot
+          : createUnresolvedExecutionSnapshot({
+              provider: typeof run.provider === "string" ? run.provider : undefined,
+              model: typeof run.model === "string" ? run.model : undefined,
+              capturedAt,
+            }),
+    };
+  });
+
+  return {
+    data: {
+      ...legacy,
+      version: 3,
+      runs,
+      providerConnections: [],
+      modelProfiles: [],
+      runtimeProfiles: [],
+      agentDefinitions: [],
+      agentSessions: [],
+      workspaceBindings: [],
+      registryEvents: [],
+    } as unknown as AriStoreData,
+    migrated: true,
+    sourceVersion,
+  };
+}
+
+function migrateVersionOne(value: Record<string, unknown>): Record<string, unknown> {
   const legacy = value as Record<string, unknown>;
   const projects = requiredArray(legacy, "projects").map((item) => {
     const project = requiredRecord(item, "project");
@@ -819,25 +986,22 @@ function migrateStoreData(value: unknown): MigratedStoreData {
   });
 
   return {
-    data: {
-      ...legacy,
-      version: 2,
-      projects,
-      threads,
-      messages: requiredArray(legacy, "messages"),
-      runs: requiredArray(legacy, "runs"),
-      runTasks: requiredArray(legacy, "runTasks"),
-      runEvents: requiredArray(legacy, "runEvents"),
-      usageEntries: requiredArray(legacy, "usageEntries"),
-      providerStatuses: requiredArray(legacy, "providerStatuses"),
-      settings: structuredClone(DEFAULT_ARI_SETTINGS),
-    } as unknown as AriStoreData,
-    migrated: true,
+    ...legacy,
+    version: 2,
+    projects,
+    threads,
+    messages: requiredArray(legacy, "messages"),
+    runs: requiredArray(legacy, "runs"),
+    runTasks: requiredArray(legacy, "runTasks"),
+    runEvents: requiredArray(legacy, "runEvents"),
+    usageEntries: requiredArray(legacy, "usageEntries"),
+    providerStatuses: requiredArray(legacy, "providerStatuses"),
+    settings: structuredClone(DEFAULT_ARI_SETTINGS),
   };
 }
 
 function validateData(value: unknown): asserts value is AriStoreData {
-  if (!isRecord(value) || value.version !== 2) {
+  if (!isRecord(value) || value.version !== 3) {
     throw new StoreCorruptError("Unsupported or missing Ari data version.");
   }
   const arrays = [
@@ -853,6 +1017,10 @@ function validateData(value: unknown): asserts value is AriStoreData {
   for (const field of arrays) requiredArray(value, field);
   const data = value as unknown as AriStoreData;
   validateSettings(data.settings);
+  const registry = registryCollectionsSchema.safeParse(data);
+  if (!registry.success) {
+    throw new StoreCorruptError(`Ari registry data is invalid: ${registry.error.issues[0]?.message ?? "unknown error"}`);
+  }
 
   const projectIds = new Set<string>();
   let activeProjectCount = 0;
@@ -909,6 +1077,9 @@ function validateData(value: unknown): asserts value is AriStoreData {
       throw new StoreCorruptError("Run project and thread do not match.");
     }
     if (runIds.has(run.id as string)) throw new StoreCorruptError("Duplicate run ID.");
+    if (!executionSnapshotSchema.safeParse(run.executionSnapshot).success) {
+      throw new StoreCorruptError("Run execution snapshot is invalid.");
+    }
     runIds.add(run.id as string);
   }
 
@@ -940,7 +1111,79 @@ function validateData(value: unknown): asserts value is AriStoreData {
       throw new StoreCorruptError("Usage task reference is missing.");
     }
   }
+
+  validateRegistryReferences(data, { projectIds, runIds, taskIds });
 }
+
+function validateRegistryReferences(
+  data: AriStoreData,
+  references: {
+    projectIds: ReadonlySet<string>;
+    runIds: ReadonlySet<string>;
+    taskIds: ReadonlySet<string>;
+  },
+): void {
+  assertUniqueRegistryIds(data.providerConnections, "provider connection");
+  assertUniqueRegistryIds(data.modelProfiles, "model profile");
+  assertUniqueRegistryIds(data.runtimeProfiles, "runtime profile");
+  assertUniqueRegistryIds(data.agentDefinitions, "agent definition");
+  assertUniqueRegistryIds(data.agentSessions, "agent session");
+  assertUniqueRegistryIds(data.workspaceBindings, "workspace binding");
+  assertUniqueRegistryIds(data.registryEvents, "registry event");
+
+  const providerIds = new Set(data.providerConnections.map((item) => item.id));
+  const modelIds = new Set(data.modelProfiles.map((item) => item.id));
+  const runtimeIds = new Set(data.runtimeProfiles.map((item) => item.id));
+  const agentIds = new Set(data.agentDefinitions.map((item) => item.id));
+
+  for (const model of data.modelProfiles) {
+    if (model.providerConnectionId && !providerIds.has(model.providerConnectionId)) {
+      throw new StoreCorruptError("Model profile provider connection is missing.");
+    }
+    if (model.runtimeProfileId && !runtimeIds.has(model.runtimeProfileId)) {
+      throw new StoreCorruptError("Model profile runtime is missing.");
+    }
+  }
+  for (const agent of data.agentDefinitions) {
+    if (agent.runtimeSelector.allowedRuntimeIds.some((id) => !runtimeIds.has(id))) {
+      throw new StoreCorruptError("Agent definition runtime selector is invalid.");
+    }
+    if (agent.modelSelector.allowedModelIds.some((id) => !modelIds.has(id))) {
+      throw new StoreCorruptError("Agent definition model selector is invalid.");
+    }
+  }
+  for (const session of data.agentSessions) {
+    if (!references.projectIds.has(session.projectId) || !references.runIds.has(session.runId)) {
+      throw new StoreCorruptError("Agent session project or run is missing.");
+    }
+    if (session.taskId && !references.taskIds.has(session.taskId)) {
+      throw new StoreCorruptError("Agent session task is missing.");
+    }
+    if (!agentIds.has(session.agentDefinitionId) || !runtimeIds.has(session.runtimeProfileId)) {
+      throw new StoreCorruptError("Agent session definition or runtime is missing.");
+    }
+    if (session.modelProfileId && !modelIds.has(session.modelProfileId)) {
+      throw new StoreCorruptError("Agent session model is missing.");
+    }
+  }
+  for (const workspace of data.workspaceBindings) {
+    if (!references.projectIds.has(workspace.projectId)) {
+      throw new StoreCorruptError("Workspace binding project is missing.");
+    }
+  }
+}
+
+function assertUniqueRegistryIds(
+  records: RegistryCollections[keyof RegistryCollections],
+  label: string,
+): void {
+  const ids = new Set<string>();
+  for (const record of records) {
+    if (ids.has(record.id)) throw new StoreCorruptError(`Duplicate ${label} ID.`);
+    ids.add(record.id);
+  }
+}
+
 
 function validateSettings(value: unknown): asserts value is AriSettings {
   if (!isRecord(value)) throw new StoreCorruptError("Ari settings are missing.");

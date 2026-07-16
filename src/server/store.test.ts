@@ -20,6 +20,7 @@ import type {
 } from "./providers/types";
 import {
   AriJsonStore,
+  DEFAULT_ARI_SETTINGS,
   StoreConflictError,
   StoreCorruptError,
 } from "./store";
@@ -61,6 +62,11 @@ describe("AriJsonStore", () => {
     expect(message.status).toBe("completed");
     expect(await store.listMessages(thread.id)).toHaveLength(1);
     expect((await store.getThread(thread.id))?.lastMessageAt).toBeDefined();
+    const snapshot = await store.snapshot();
+    expect(snapshot.version).toBe(3);
+    expect(snapshot.providerConnections.length).toBeGreaterThan(0);
+    expect(snapshot.runtimeProfiles.length).toBeGreaterThan(0);
+    expect(snapshot.agentDefinitions.length).toBeGreaterThan(0);
   });
 
   it("serializes concurrent writes without losing messages", async () => {
@@ -105,14 +111,14 @@ describe("AriJsonStore", () => {
     expect(await readFile(store.filePath, "utf8")).toBe(corrupt);
   });
 
-  it("migrates a v1 file to v2 with a backup and preserves it across restart", async () => {
+  it("migrates a v1 file through v3 with a backup and preserves it across restart", async () => {
     const { directory, filePath, source } = await createLegacyV1Store();
     const store = new AriJsonStore({ dataDir: directory });
 
     await store.initialize();
 
     const migrated = await store.snapshot();
-    expect(migrated.version).toBe(2);
+    expect(migrated.version).toBe(3);
     expect(migrated.projects[0]).toMatchObject({ status: "active" });
     expect(migrated.threads[0]).toMatchObject({ temporary: false, status: "active" });
     expect(migrated.settings).toMatchObject({
@@ -125,9 +131,48 @@ describe("AriJsonStore", () => {
 
     const restarted = new AriJsonStore({ dataDir: directory });
     await restarted.initialize();
-    expect((await restarted.snapshot()).version).toBe(2);
+    expect((await restarted.snapshot()).version).toBe(3);
     expect(restarted.lastMigrationBackupPath).toBeUndefined();
     expect(await readFile(filePath, "utf8")).not.toBe(source);
+  });
+
+  it("migrates v2 registry state without persisting raw environment secrets", async () => {
+    const { directory, filePath, source } = await createLegacyV2Store();
+    const registryEnvironment = {
+      LOCAL_LLM_ENABLED: "true",
+      LOCAL_LLM_BASE_URL: "https://llm.example.test/api",
+      LOCAL_LLM_API_KEY: "test-migration-secret-value",
+      LOCAL_LLM_MODEL: "local-model-a",
+      CODEX_WORKER_ENABLED: "true",
+      CODEX_WORKER_MODELS: "gpt-5.6-terra,gpt-5.6-luna",
+    };
+    const store = new AriJsonStore({ dataDir: directory, registryEnvironment });
+
+    await store.initialize();
+
+    const migrated = await store.snapshot();
+    expect(migrated.version).toBe(3);
+    expect(migrated.runs[0].executionSnapshot).toMatchObject({
+      schemaVersion: 1,
+      resolutionStatus: "legacy-unresolved",
+      resolvedProviderId: "demo",
+      resolvedModel: "demo-model",
+    });
+    expect(migrated.providerConnections.find((item) => item.id === "provider:env:local")).toMatchObject({
+      managedBy: "environment",
+      secretConfigured: true,
+      secretRef: { kind: "environment", reference: "LOCAL_LLM_API_KEY" },
+    });
+    expect(migrated.modelProfiles.some((item) => item.modelId === "gpt-5.6-terra")).toBe(true);
+    expect(store.lastMigrationBackupPath).toBeDefined();
+    expect(await readFile(store.lastMigrationBackupPath!, "utf8")).toBe(source);
+    expect(await readFile(filePath, "utf8")).not.toContain("test-migration-secret-value");
+
+    const afterMigration = await readFile(filePath, "utf8");
+    const restarted = new AriJsonStore({ dataDir: directory, registryEnvironment });
+    await restarted.initialize();
+    expect(await readFile(filePath, "utf8")).toBe(afterMigration);
+    expect(restarted.lastMigrationBackupPath).toBeUndefined();
   });
 
   it("fails closed for unknown schema versions without changing the original file", async () => {
@@ -289,6 +334,18 @@ describe("AriJsonStore", () => {
     expect(after.threads.some((candidate) => candidate.id === thread.id)).toBe(true);
     expect(after.threads.some((candidate) => candidate.projectId === imported.project.id)).toBe(true);
     expect(after.messages.some((candidate) => candidate.content === "portable message")).toBe(true);
+  });
+
+  it("previews and imports a Project export with no threads", async () => {
+    const store = await createStore();
+    const project = await store.createProject({ name: "Empty export", sensitivity: "public" });
+    const bundle = await store.exportProject(project.id);
+
+    const { preview, bundle: validated } = prepareImport(bundle);
+    expect(preview.counts.threads).toBe(0);
+
+    const imported = await store.importBundle(validated);
+    expect(imported.counts).toEqual({ threads: 0, messages: 0, runs: 0 });
   });
 
   it("rejects an invalid import before it can write data", async () => {
@@ -489,15 +546,29 @@ describe("AriRuntime reliability", () => {
 
     expect(summary).toMatchObject({
       requests: 3,
+      measuredRequests: 3,
+      unavailableRequests: 0,
       inputTokens: 170,
       outputTokens: 45,
       totalTokens: 215,
     });
     expect(summary.estimatedCostUsd).toBeCloseTo(0.03);
     expect(summary.byProvider).toEqual([
-      { provider: "local", requests: 1, totalTokens: 60, estimatedCostUsd: 0 },
-      { provider: "openai", requests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
+      { provider: "local", requests: 1, measuredRequests: 1, totalTokens: 60, estimatedCostUsd: 0 },
+      { provider: "openai", requests: 2, measuredRequests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
     ]);
+  });
+
+  it("does not present usage without provenance as a measured zero", () => {
+    const legacy = usageEntry("legacy", 10, 4, 0);
+    delete legacy.source;
+    expect(summarizeUsage([legacy])).toMatchObject({
+      requests: 1,
+      measuredRequests: 0,
+      unavailableRequests: 1,
+      totalTokens: 0,
+      sources: ["unavailable"],
+    });
   });
 });
 
@@ -548,6 +619,7 @@ function usageEntry(
     outputTokens,
     totalTokens: inputTokens + outputTokens,
     estimatedCostUsd,
+    source: "estimated",
     createdAt: new Date().toISOString(),
   };
 }
@@ -587,6 +659,64 @@ async function createLegacyV1Store() {
     runEvents: [],
     usageEntries: [],
     providerStatuses: [],
+  });
+  await writeFile(filePath, source, "utf8");
+  return { directory, filePath, source };
+}
+
+async function createLegacyV2Store() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ari-store-v2-"));
+  tempDirs.push(directory);
+  const filePath = path.join(directory, "ari.json");
+  const now = "2026-07-14T00:00:00.000Z";
+  const source = JSON.stringify({
+    version: 2,
+    projects: [
+      {
+        id: "project-v2",
+        name: "Legacy v2",
+        description: "",
+        instructions: "",
+        sensitivity: "internal",
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    threads: [
+      {
+        id: "thread-v2",
+        projectId: "project-v2",
+        title: "Legacy work",
+        mode: "work",
+        status: "active",
+        temporary: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    messages: [],
+    runs: [
+      {
+        id: "run-v2",
+        projectId: "project-v2",
+        threadId: "thread-v2",
+        mode: "work",
+        sensitivity: "internal",
+        objective: "Legacy objective",
+        status: "completed",
+        provider: "demo",
+        model: "demo-model",
+        approvalRequired: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    runTasks: [],
+    runEvents: [],
+    usageEntries: [],
+    providerStatuses: [],
+    settings: structuredClone(DEFAULT_ARI_SETTINGS),
   });
   await writeFile(filePath, source, "utf8");
   return { directory, filePath, source };

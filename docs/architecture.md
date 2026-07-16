@@ -9,7 +9,7 @@ Ari의 목표는 프로젝트 단위로 대화와 업무를 이어가고, Main A
 - 한 명의 사용자가 한 대의 PC에서 실행합니다.
 - UI, API, Main Agent, 하위 Agent 스케줄러와 Provider Gateway가 **하나의 Next.js 프로세스** 안에 있습니다.
 - 영속 상태는 `ARI_DATA_DIR` 아래의 **로컬 JSON 저장소**에 기록합니다.
-- 작업 파일은 허용된 `storage/workspaces` 루트 아래에 둡니다.
+- 관리 작업 파일은 `ARI_WORKSPACE_ROOT` 또는 사용자 profile의 `.ari/workspaces` 아래에 두고, 연결 폴더는 서버가 canonical/real path를 검증한 read-only `WorkspaceBinding`으로만 읽습니다.
 - 별도 PostgreSQL, Redis, 메시지 브로커, worker service는 없습니다.
 - host와 분리된 컨테이너·VM 샌드박스는 없습니다.
 
@@ -255,6 +255,8 @@ locality/privacy   5%
 - 모델 호출 재시도와 도구의 외부 부작용 실행을 분리합니다. 도구에는 idempotency key가 필요합니다.
 
 ## 8. 현재 JSON 저장소
+
+현재 schema v3은 기존 aggregate와 함께 별도 versioned `ProviderConnection`, `ModelProfile`, `RuntimeProfile`, `AgentDefinition`, `AgentSession`, `WorkspaceBinding` collection을 둡니다. 실제 파일 content는 JSON에 넣지 않고 workspace에 두며, 모든 영속 변경은 같은 atomic mutation 경계를 통과합니다.
 
 JSON 저장소는 Repository 인터페이스 뒤에 둡니다. Route Handler나 Agent가 직접 파일을 열지 않게 해야 이후 저장 구현을 교체할 수 있습니다.
 

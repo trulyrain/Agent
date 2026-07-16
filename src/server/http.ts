@@ -2,8 +2,10 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
 import { NoEligibleProviderError } from "./router";
+import { ProviderError } from "./providers";
 import { redactText } from "./security";
 import { StoreConflictError, StoreNotFoundError, StoreValidationError } from "./store";
+import { WorkspaceHttpError } from "./workspaces/backend";
 
 export function apiError(error: unknown) {
   if (error instanceof ZodError) {
@@ -21,6 +23,9 @@ export function apiError(error: unknown) {
   if (error instanceof StoreValidationError) {
     return NextResponse.json({ error: error.message }, { status: 400 });
   }
+  if (error instanceof WorkspaceHttpError) {
+    return NextResponse.json({ error: error.message }, { status: error.status });
+  }
   if (error instanceof NoEligibleProviderError) {
     return NextResponse.json(
       {
@@ -31,6 +36,13 @@ export function apiError(error: unknown) {
         })),
       },
       { status: 503 },
+    );
+  }
+  if (error instanceof ProviderError) {
+    const status = error.code === "aborted" ? 504 : error.code === "not_ready" || error.code === "circuit_open" ? 503 : 502;
+    return NextResponse.json(
+      { error: redactText(error.message).slice(0, 800), provider: error.provider, code: error.code },
+      { status },
     );
   }
   const message = error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";

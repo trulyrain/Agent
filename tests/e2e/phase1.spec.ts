@@ -1,8 +1,16 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 function desktopOnly(projectName: string) {
   test.skip(projectName !== "desktop-chromium", "Mutating lifecycle scenarios run once on desktop; responsive coverage has its own test.");
+}
+
+async function showProjectActions(page: Page, projectName: string) {
+  const row = page.locator(".project-row").filter({
+    has: page.getByRole("button", { name: projectName, exact: true }),
+  });
+  await row.hover();
+  return row;
 }
 
 test("browser payloads expose provider state without secrets or private environment names", async ({ page, request }, testInfo) => {
@@ -45,24 +53,29 @@ test("Project lifecycle is connected through accessible menus and archive", asyn
   await page.getByRole("button", { name: "프로젝트 추가" }).click();
   await page.getByRole("dialog", { name: "새 프로젝트" }).getByLabel("프로젝트 이름").fill(name);
   await page.getByRole("button", { name: "프로젝트 만들기" }).click();
+  await showProjectActions(page, name);
   await expect(page.getByRole("button", { name: `${name} 프로젝트 메뉴` })).toBeVisible();
 
   await page.getByRole("button", { name: `${name} 프로젝트 메뉴` }).click();
   await page.getByRole("menuitem", { name: "프로젝트 이름 변경" }).click();
   await page.getByRole("dialog", { name: "프로젝트 이름 변경" }).getByLabel("프로젝트 이름").fill(renamed);
   await page.getByRole("dialog", { name: "프로젝트 이름 변경" }).getByRole("button", { name: "저장" }).click();
+  await showProjectActions(page, renamed);
   await expect(page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` })).toBeVisible();
 
   await page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` }).click();
   await page.getByRole("menuitem", { name: "프로젝트 고정" }).click();
+  await showProjectActions(page, renamed);
   await page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` }).click();
   await page.getByRole("menuitem", { name: "작업 보관" }).click();
   await expect(page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` })).toHaveCount(0);
 
   await page.getByRole("button", { name: "보관함" }).click();
+  await showProjectActions(page, renamed);
   await page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` }).click();
   await page.getByRole("menuitem", { name: "프로젝트 복원" }).click();
   await page.getByRole("button", { name: "프로젝트로 돌아가기" }).click();
+  await showProjectActions(page, renamed);
   await page.getByRole("button", { name: `${renamed} 프로젝트 메뉴` }).click();
   await page.getByRole("menuitem", { name: "제거하기" }).click();
   await page.getByRole("dialog", { name: "프로젝트 제거 확인" }).getByRole("button", { name: "제거하기" }).click();

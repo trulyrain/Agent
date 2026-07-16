@@ -56,6 +56,19 @@ export async function POST(
     }
 
     if (thread.mode === "chat") {
+      if (systemInfoFallback) {
+        await ariRuntime.store.appendMessage({ threadId: thread.id, role: "user", content: input.content, status: "completed" });
+        const message = await ariRuntime.store.appendMessage({
+          threadId: thread.id,
+          role: "assistant",
+          content: systemInfoFallback,
+          status: "completed",
+          provider: "server-tool",
+          model: "system.info",
+          metadata: { completedAt: new Date().toISOString(), tool: "system.info", access: "read-only" },
+        });
+        return NextResponse.json({ mode: "chat", message, provider: "server-tool", model: "system.info" });
+      }
       try {
         const result = await ariRuntime.orchestrator.chat({
           projectId: project.id,
@@ -77,14 +90,12 @@ export async function POST(
         });
       } catch (error) {
         if (!systemInfoFallback) throw error;
-        const message = await ariRuntime.store.appendMessage({
-          threadId: thread.id,
-          role: "assistant",
-          content: systemInfoFallback,
-          status: "completed",
-          provider: "server-tool",
-          model: "system.info",
-        });
+        const failed = (await ariRuntime.store.listMessages(thread.id))
+          .filter((message) => message.role === "assistant" && message.status === "failed")
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+        const message = failed
+          ? await ariRuntime.store.updateMessage(failed.id, { content: systemInfoFallback, status: "completed", provider: "server-tool", model: "system.info", error: undefined })
+          : await ariRuntime.store.appendMessage({ threadId: thread.id, role: "assistant", content: systemInfoFallback, status: "completed", provider: "server-tool", model: "system.info" });
         return NextResponse.json({ mode: "chat", message, provider: "server-tool", model: "system.info" });
       }
     }
@@ -102,7 +113,9 @@ export async function POST(
       sensitivity,
       requestedByMessageId: userMessage.id,
       approvalRequired: true,
-      preferredProvider: input.preferredProvider,
+      preferredProvider: modelSelection?.providerId ?? input.preferredProvider,
+      preferredModel: modelSelection?.model,
+      reasoningEffort: modelSelection?.reasoningEffort,
     });
     await ariRuntime.store.updateMessage(userMessage.id, { runId: result.run.id });
     return NextResponse.json(

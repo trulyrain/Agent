@@ -20,7 +20,8 @@
 | P1-05 | PASS | Temporary 격리, JSON/Markdown export, 2단계 import |
 | P1-06 | PASS | Work revise/reject/approve/cancel 의미 분리 |
 | P1-07 | PASS | keyboard/focus, 360/768/1440, axe 0 |
-| P1-08 | PASS | 48 unit, 30 E2E 조합, build와 문서 동기화 |
+| P1-08 | PASS | 50 unit, 36 E2E 조합, build와 문서 동기화 |
+| Feedback hardening | PASS | 독립 panel scroll, 고정 composer/header, 설정·검색 modal, project hover controls, Provider 상태 안내, 영속 pending/경과시간, Work 모델·추론 전달 |
 
 ## 3. 사용자가 새로 할 수 있는 일
 
@@ -29,7 +30,9 @@
 - Temporary Chat을 일반 이력·검색·내보내기와 분리해 사용하고 명시적으로 닫는다.
 - theme/timezone/a11y/routing/privacy/model/reasoning/usage/data 정책을 저장한다.
 - Project/Thread를 JSON/Markdown으로 내보내고 JSON을 검증·preview한 뒤 승인해 가져온다.
-- Work 계획을 수정 요청, 거절 또는 승인 실행하고 실행 상태와 사용량을 확인한다.
+- Work 계획을 수정 요청, 거절 또는 승인 실행하고 실행 상태와 사용량을 확인한다. 선택한 Provider·모델·추론 강도는 planner, 하위 Agent, verifier와 synthesizer에 유지된다.
+- 설정을 현재 화면 위 modal로 열고, 검색은 `Esc`와 명시적 닫기 버튼으로 종료한다.
+- 응답 대기 상태와 경과시간을 저장된 assistant message에서 복원하고, 세 panel을 독립적으로 스크롤한다.
 
 ## 4. Schema migration과 rollback
 
@@ -68,11 +71,12 @@
 | `npm run check:secrets` | PASS | non-fixture credential candidate 0 |
 | `npm run typecheck` | PASS | TypeScript 오류 0 |
 | `npm run lint` | PASS | ESLint 오류/경고 0 |
-| `npm test` | PASS | 6 files, 48 tests |
+| `npm test` | PASS | 6 files, 50 tests |
 | `npm run build` | PASS | Next.js production build |
-| `npm run test:e2e` | PASS | 30 조합: 16 passed, 14 intentional cross-viewport skips |
+| `npm run test:e2e` | PASS | 42 조합: 24 passed, 18 intentional cross-viewport skips |
 | axe | PASS | 360/768/1440 critical/serious 0 |
 | browser payload scan | PASS | raw secret/private environment name 0 |
+| in-app browser QA | PASS | composer viewport 고정, 문서 scroll 없음, settings/search modal URL 유지, console error 0 |
 
 ## 8. 접근성·반응형
 
@@ -100,9 +104,10 @@
 ## 11. 변경 편차와 남은 위험
 
 - Windows atomic JSON replace와 백신 지연을 반영해 unit/E2E timeout을 현실적으로 조정했다. 검증 assertion은 완화하지 않았다.
+- Next dev 생성물과 production build의 동일 `.next` 재사용으로 동적 API route가 일시 404가 되는 Windows 회귀를 확인했다. E2E는 매 실행 새 production build/server를 사용해 배포 경로를 결정론적으로 검증한다.
 - 전체 app에 글자 배율을 적용하므로 모바일의 가장 큰 글자에서는 sidebar가 화면 대부분을 차지할 수 있다. 내부 닫기 control은 유지된다.
 - JSON은 단일 프로세스 MVP 경계이며 DB, PTY, GitLab, durable queue, sandbox는 이번 Phase에 포함하지 않았다.
-- streaming/stop/edit/retry/branch, files/Library/Memory와 action-level approval는 다음 Phase 대상이다.
+- streaming/stop/edit/retry/branch, files/Library/Memory와 action-level approval는 다음 Phase 대상이다. 서버 workspace 산출물, 우측 탭 미리보기와 다운로드도 Phase 1의 금지된 파일 계층이므로 이번 구현에는 포함하지 않았다.
 
 ## 12. Agent별·Model별 사용량
 

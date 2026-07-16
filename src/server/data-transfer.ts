@@ -9,6 +9,10 @@ import type {
   Thread,
   WorkRun,
 } from "@/core/types";
+import {
+  createUnresolvedExecutionSnapshot,
+  executionSnapshotSchema,
+} from "@/core/registry";
 import { StoreNotFoundError, StoreValidationError } from "./store";
 
 export interface AriExportBundle {
@@ -202,7 +206,6 @@ function parseBundle(value: unknown): AriExportBundle {
   assertUniqueIds(runs, "run");
   assertUniqueIds(runTasks, "run task");
   assertUniqueIds(runEvents, "run event");
-  if (threads.length === 0) throw new StoreValidationError("Import must contain at least one thread.");
   if (root.scope === "thread" && threads.length !== 1) {
     throw new StoreValidationError("A thread import must contain exactly one thread.");
   }
@@ -302,6 +305,8 @@ function messageFrom(value: Record<string, unknown>): Message {
 
 function runFrom(value: Record<string, unknown>): WorkRun {
   const status = runStatus(value.status);
+  const createdAt = text(value.createdAt, "run createdAt");
+  const parsedSnapshot = executionSnapshotSchema.safeParse(value.executionSnapshot);
   return {
     id: text(value.id, "run id"),
     projectId: text(value.projectId, "run projectId"),
@@ -311,12 +316,19 @@ function runFrom(value: Record<string, unknown>): WorkRun {
     objective: text(value.objective, "run objective"),
     status,
     approvalRequired: value.approvalRequired === true,
+    executionSnapshot: parsedSnapshot.success
+      ? parsedSnapshot.data
+      : createUnresolvedExecutionSnapshot({
+          provider: typeof value.provider === "string" ? value.provider : undefined,
+          model: typeof value.model === "string" ? value.model : undefined,
+          capturedAt: createdAt,
+        }),
     ...(typeof value.result === "string" ? { result: value.result } : {}),
     ...(typeof value.error === "string" ? { error: value.error } : {}),
     ...(typeof value.provider === "string" ? { provider: value.provider } : {}),
     ...(typeof value.model === "string" ? { model: value.model } : {}),
     ...(typeof value.requestedByMessageId === "string" ? { requestedByMessageId: value.requestedByMessageId } : {}),
-    createdAt: text(value.createdAt, "run createdAt"),
+    createdAt,
     updatedAt: text(value.updatedAt, "run updatedAt"),
     ...(typeof value.startedAt === "string" ? { startedAt: value.startedAt } : {}),
     ...(typeof value.approvedAt === "string" ? { approvedAt: value.approvedAt } : {}),

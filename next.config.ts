@@ -17,6 +17,20 @@ const contentSecurityPolicy = [
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
+  outputFileTracingExcludes: {
+    "/*": [
+      "./.env*",
+      "./data/**/*",
+      "./storage/**/*",
+      "./src/**/*",
+      "./docs/**/*",
+      "./tests/**/*",
+      "./scripts/**/*",
+      "./playwright-report/**/*",
+      "./.playwright/**/*",
+      "./.git/**/*",
+    ],
+  },
   async headers() {
     return [
       {

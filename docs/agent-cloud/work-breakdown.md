@@ -1,0 +1,325 @@
+# Ari Agent Cloud 구현 순서
+
+## 실행 규칙
+
+1. `docs/implementation/terra-phase-1/acceptance-matrix.md`가 전부 충족되기 전에는 AC production code를 시작하지 않는다.
+2. Phase 1 완료 commit/tag에서 별도 Agent Cloud branch를 만든다.
+3. 각 단계는 [수용 기준](./acceptance-matrix.md)을 자동 또는 재현 가능한 수동 시험으로 통과해야 다음 단계로 넘어간다.
+4. 외부 CLI 설치, native module, 서비스 등록, firewall/network 변경, Git 원격 쓰기는 별도의 사용자 승인 후 수행한다.
+5. Orca는 AC-00 PoC 대상이며 필수 dependency가 아니다.
+6. 기존 JSON store는 migration 검증이 끝날 때까지 삭제하지 않는다.
+
+## 의존 관계
+
+```mermaid
+flowchart LR
+    G0["G0 Phase 1 종료"] --> A0["AC-00 기준선 / PoC"]
+    A0 --> A1["AC-01 계약 / Registry"]
+    A1 --> A2["AC-02 Durable Agent Host"]
+    A2 --> A3["AC-03 PTY / CLI Runtime"]
+    A2 --> A4["AC-04 Workspace / Git / Forge"]
+    A3 --> A5["AC-05 Multi-Agent Orchestration"]
+    A4 --> A5
+    A5 --> A6["AC-06 Web Agent IDE"]
+    A6 --> A7["AC-07 Remote / Mobile / Security"]
+    A6 --> A8["AC-08 Custom Agent Platform"]
+```
+
+## G0 — Terra Phase 1 종료
+
+목표: 현재 구현을 안정된 기준선으로 닫고 미래 아키텍처 변경과 섞이지 않게 한다.
+
+작업:
+
+- Phase 1 acceptance matrix 전체 재검증
+- 현재 dirty 변경의 소유와 의도 확인
+- secret scan과 테스트 결과 기록
+- baseline commit/tag 생성
+- JSON 데이터 backup 및 복구 시험
+- Agent Cloud 작업 branch 생성
+
+완료 조건: Phase 1의 미충족 항목이 0개이고 회귀 테스트 기준선이 보존된다.
+
+## AC-00 — Discovery, ADR, compatibility PoC
+
+목표: 설치와 아키텍처 위험을 production code 전에 제거한다.
+
+작업:
+
+- 현재 PC의 CPU/RAM/GPU/storage, Node, Git, shell 환경 inventory
+- Node 24 LTS 전환과 Next.js/native dependency compatibility 확인
+- `git`, Codex, Gemini CLI, Antigravity runtime, `glab`, `gh`, 선택적 Orca의 존재/버전/auth를 side-effect 없이 probe
+- Local LLM의 model list, JSON, streaming, tool schema, cancellation, usage canary
+- Orca exact version pin 후 `serve`/JSON CLI의 start, prompt, cancel, attach, resume, crash semantics PoC
+- Windows Unicode/space/long path와 process tree 종료 시험
+- ADR: native Agent Host, adapter boundary, SQLite ownership, transport, secret store
+- 위협 모델과 데이터 분류 작성
+
+현재 조사 시점의 server PATH에서는 Git과 Codex만 확인됐고 `glab`, `gh`, Gemini CLI, Antigravity CLI, Orca는 확인되지 않았다. 이는 설치 여부를 단정하는 결과가 아니며 AC-00에서 사용자 환경과 실행 경로를 다시 probe한다.
+
+산출물:
+
+- runtime/CLI compatibility matrix
+- version pin과 capability probe fixture
+- threat model/ADR
+- benchmark 및 PoC 결과
+
+완료 조건: 어떤 adapter도 없는 상태에서 Ari Chat이 계속 동작하고, 실패한 probe가 UI/API를 중단시키지 않는다.
+
+## AC-01 — Domain contract와 동적 Registry
+
+목표: 현재 provider 중심 객체를 Provider/Model/Runtime/Agent/Session으로 분해한다. 이 단계는 동작을 크게 바꾸지 않는 strangler layer다.
+
+작업:
+
+- versioned schema와 Zod validator 작성
+- `ProviderConnection`, `ModelProfile`, `RuntimeProfile`, `AgentDefinition`, `ExecutionSnapshot`
+- `Workspace`, `RepositoryBinding`, `ForgeConnection`
+- `Run`, `Task`, `Attempt`, `Dispatch`, `DecisionGate`, `Approval`, `Artifact`, `UsageAttempt`
+- capability taxonomy와 risk level
+- `RuntimeAdapter`, `ModelAdapter`, `WorkspaceBackend`, `ForgeProvider` interface
+- 기존 Local/OpenAI/Gemini/Codex provider를 compatibility adapter로 감싸기
+- dynamic probe와 model/runtime availability endpoint
+- Agent definition versioning, enable/disable, default/fallback policy
+- adapter conformance test kit
+
+완료 조건:
+
+- 현재 Chat/provider 테스트가 유지됨
+- runtime 또는 model이 없어도 registry 응답은 부분 성공
+- Run마다 resolved execution snapshot이 저장됨
+- unsupported reasoning/model 조합은 dispatch 전에 거부됨
+
+세부 실행 계약은 `registry-workspace-spec.md`를 따른다. 사용자가 우선 요청한 서버 workspace를 조기에 검증하기 위해 AC-01을 다음 네 묶음으로 나눈다.
+
+- **AC-01A Registry contract**: Provider/Model/Runtime/Agent schema, migration, redaction
+- **AC-01B Settings CRUD**: provider/model/runtime/Agent 편집과 partial-health probe
+- **AC-01C Workspace bootstrap**: Project binding과 read-only tree/content/preview API
+- **AC-01D File browser**: 오른쪽 preview tab, search, responsive/accessibility E2E
+
+AC-01C의 서버 내부 구현은 `WorkspaceBackend` 뒤의 임시 bootstrap adapter다. AC-02에서 Agent Host RPC로 이동하며 React/browser가 filesystem에 직접 접근하지 않는다. rename/write/delete/upload는 승인·audit·recovery가 준비되는 후속 단계까지 disabled다.
+
+## AC-02 — Durable Agent Host
+
+목표: 실행 수명을 Next.js request와 분리하고 crash/restart 후 정확히 복구한다.
+
+작업:
+
+- Node 24 LTS 기반 별도 Agent Host package/process
+- authenticated loopback RPC와 health/version negotiation
+- SQLite WAL schema, migration, backup, integrity check
+- Agent Host 단일 writer와 transaction boundary
+- durable queue, scheduler lease/epoch, retry, timeout
+- state transition + outbox atomic transaction
+- idempotency key와 payload hash
+- JSON store -> SQLite dry-run migration, checksum, rollback
+- startup reconciliation과 interrupted state 분류
+- structured event subscription
+- Windows Credential Manager/DPAPI-backed secret store와 set/replace/delete-only API
+- Registry revision을 실제 adapter로 만드는 Provider Controller와 hot activation/drain
+- OpenAI-compatible/OpenAI/Gemini/Anthropic API adapter conformance와 model discovery
+- `Thread.mode` 생성 후 불변 계약과 Registry 기반 직접 Chat dispatch
+- Windows startup 등록은 opt-in 설치 단계로 분리
+
+완료 조건:
+
+- 계획/dispatch/외부 action의 임의 지점에서 process를 종료해도 상태가 중복 없이 복구됨
+- 두 Host가 동시에 같은 Run을 소유하지 못함
+- JSON migration dry-run과 rollback이 데이터 손실 없이 성공
+- Web Gateway만 재시작해도 Agent Host Run이 유지됨
+- Settings에서 저장한 ready API Provider가 서버 재시작 없이 실제 Chat에 사용됨
+- 기존 대화의 Chat/Work mode 변경은 API와 UI 모두 거부됨
+
+## AC-03 — PTY supervisor와 CLI Agent runtime
+
+목표: Codex, Gemini CLI, Antigravity/custom Agent를 독립 terminal에서 지속 실행하고 Web에서 재연결한다.
+
+순서:
+
+1. shell terminal
+2. Codex adapter
+3. Gemini CLI adapter
+4. Claude Code adapter
+5. Antigravity 공식 SDK/runtime adapter
+6. custom process adapter
+7. 선택적 Orca adapter
+
+작업:
+
+- `node-pty`/ConPTY supervisor와 process tree lifecycle
+- control stream과 output stream의 논리 분리
+- output sequence/generation, bounded buffer, pause/resume, snapshot
+- framed append log, atomic checkpoint, torn-tail/gap detection
+- create/attach/detach/resize/input/signal/terminate
+- JSONL/exit/usage parser와 structured worker protocol translator
+- CLI별 capability/version/readiness/resume probe
+- 중앙 permission policy를 CLI option으로 최소 변환하되 Tool Gateway에서 재검사
+- terminal secret redaction과 transcript retention
+- xterm.js 기본 surface와 reconnect client
+
+완료 조건:
+
+- 서로 다른 workspace에서 terminal 두 개와 Agent 두 개를 병렬 실행
+- browser 새로고침 후 동일 process에 warm reattach
+- Agent Host 재시작 후 history-only와 resumable 상태를 정확히 구분
+- slow client에도 다른 terminal과 scheduler가 멈추지 않음
+- cancel이 자식 process tree까지 종료하고 orphan이 남지 않음
+
+## AC-04 — Workspace, Git worktree, GitLab-first Forge
+
+목표: coding Agent 결과를 격리된 실제 변경, 검증, review로 연결한다.
+
+### AC-04A Local workspace/Git
+
+- repository register/clone와 canonical base fetch
+- base SHA pin과 stale-base policy
+- attempt별 worktree/lease/provenance
+- branch, diff, status, test artifact
+- trusted Git broker의 commit
+- dirty preservation과 ownership-aware GC
+- symlink/junction/UNC/path boundary 방어
+
+### AC-04B GitLab read
+
+- provider-neutral Forge contract
+- GitLab.com/self-managed host probe
+- `glab` bootstrap 또는 OAuth Code + PKCE
+- repository, branch, issue, MR, reviewer/approval, pipeline/job 조회
+- token health/expiry/revoke 진단
+
+### AC-04C 승인된 write와 event
+
+- branch push, draft MR, comment, pipeline trigger/retry
+- protected branch/merge/deploy risk policy
+- webhook verification, replay guard, idempotent queue
+- webhook 유실 대비 polling reconciliation
+- Agent process와 remote credential 분리
+
+### AC-04D GitHub parity
+
+- GitHub App 연결
+- PR, Issue, Checks/Actions mapping
+- 동일 Forge conformance suite 통과
+
+완료 조건: 세 개 attempt가 동일 repository에서 병렬 변경되어도 파일과 branch가 섞이지 않고, 사용자 승인 전 원격 side effect가 0건이다.
+
+## AC-05 — Multi-Agent scheduler와 orchestration
+
+목표: Ari의 plan/verifier/synthesizer를 durable Agent fleet에 연결한다.
+
+작업:
+
+- LLM plan proposal -> deterministic DAG validation
+- dependency edge, cycle detection, plan revision/approval
+- capability/privacy/model/quota/cost/latency/reliability routing
+- provider/runtime별 concurrency와 circuit breaker
+- Task/Attempt/Dispatch lifecycle와 completion authority
+- heartbeat, lease reclaim, cancel, retry, fallback, replan
+- 확장형 Agent role template과 manual/auto model selection 정책
+- Project별 Main Agent 선택과 global fallback
+- Main decision의 direct/delegate/clarify/approval 구조화 계약
+- Agent message, question, escalation, decision gate
+- approval/budget reservation 및 settlement
+- verifier와 synthesizer evidence contract
+- multi-attempt compare/winner recommendation
+- manual Agent/model override와 run pause/resume
+
+첫 기준 Run:
+
+- local LLM researcher
+- Codex coding Agent
+- verifier
+- 별도 terminal/worktree
+- 사용자 approval gate
+- GitLab draft MR
+
+완료 조건: 오래된 dispatch 완료가 거부되고, Agent 실패를 다른 runtime으로 재배정하며, 재시작 후 같은 외부 action을 중복 실행하지 않는다.
+
+## AC-06 — Web Agent IDE
+
+목표: Orca의 생산성은 가져오되 Ari의 Chat/Work 중심 UX로 통합한다.
+
+작업:
+
+- 전역 Home/Chat, Work, Agents, Inbox, Repositories, Usage, Settings
+- Project의 Conversation, Run, Workspace, Artifact, Review
+- universal surface와 recursive pane tree
+- terminal/editor/diff/timeline/review/artifact tabs
+- split, tab move, merge, maximize, focus cycle, preset
+- workspace layout/focus/session restore
+- Task DAG와 structured Timeline
+- Agent fleet 상태/heartbeat/model/cost
+- 대화별 Run/Task/Attempt/Agent session 이력과 실제 Provider/runtime/model/reasoning provenance
+- 새 대화 생성 시 Chat/Work 선택, 생성 후 immutable mode badge
+- Provider 연결 wizard와 Agent 역할/model routing editor
+- Approval Inbox quick action
+- GitLab MR/pipeline과 GitHub PR/check 중립 Review UI
+- compare attempts, verifier evidence, diff annotation
+- 16px 이상 기본 본문, terminal zoom, keyboard/accessibility
+- 360/768/desktop responsive behavior
+
+Browser Lab은 terminal/Run/Review 핵심이 안정된 뒤 AC-06 후반에 추가한다. arbitrary site iframe 대신 Agent Host가 소유한 managed browser runtime을 사용한다.
+
+완료 조건: mouse 없이 terminal 두 개를 분할/이동/닫고, Inbox에서 승인 후 해당 Run/diff로 이동하며, refresh 뒤 layout과 실제 process 상태가 복구된다.
+
+## AC-07 — Remote PWA와 운영 보안
+
+목표: PC의 Agent Host를 개인 Agent Cloud처럼 안전하게 원격 관리한다.
+
+작업:
+
+- private network 우선 배포
+- device pairing, WebAuthn/passkey, short-lived session
+- token rotation/revocation와 device inventory
+- TLS, origin/CSRF, WebSocket auth, rate limit
+- method/capability allowlist와 원격 권한 축소
+- 모바일 Inbox, running Agents, Run summary, approval, diff
+- push notification은 민감 내용을 포함하지 않음
+- audit export, backup/restore, incident revoke
+- optional sandbox/container runtime와 network egress allowlist
+
+완료 조건: 미인증 device의 정보 노출과 action 실행이 0건이고, device revoke가 기존 WebSocket과 token을 즉시 무효화한다.
+
+## AC-08 — Custom Agent Platform
+
+목표: 사용자가 향후 맞춤형 Agent를 안전하게 추가하고 평가·배포·rollback한다.
+
+작업:
+
+- Agent Studio와 manifest editor
+- instructions/schema/skill/tool bundle
+- capability와 secret requirement review
+- evaluation dataset, canary, benchmark
+- version publish/default promotion/rollback
+- MCP/tool registry와 signed package/source metadata
+- Agent별 budget, concurrency, runtime/model policy
+- Project template와 Agent team template
+
+완료 조건: 새 Agent version의 Run snapshot이 재현 가능하고, rollback이 기존 Run을 변경하지 않으며, 허용하지 않은 capability를 요청하면 실행 전에 차단된다.
+
+## 첫 구현 묶음
+
+Phase 1이 닫힌 직후에는 다음 순서만 수행한다.
+
+1. AC-00 환경/compatibility report
+2. AC-01 순수 TypeScript/Zod 계약과 conformance test
+3. 기존 provider를 compatibility adapter로 연결
+4. execution snapshot과 usage source 필드 추가
+5. 회귀 테스트 통과
+
+이 묶음에서는 PTY, SQLite migration, worktree, GitLab write를 동시에 넣지 않는다. 계약과 현재 동작의 호환성이 고정된 뒤 AC-02로 넘어간다.
+
+## 설치 및 외부 상태 변경 목록
+
+다음은 계획에 포함되지만 자동으로 수행하지 않는다.
+
+- Node 24 LTS 전환
+- `node-pty` 등 native dependency 설치
+- Gemini CLI, `glab`, `gh`, Orca 또는 Antigravity runtime 설치/로그인
+- Windows background service/startup 등록
+- GitLab/GitHub OAuth/App 생성
+- repository clone/push/MR/PR
+- firewall, TLS, Tailscale/WireGuard 설정
+- self-managed GitLab Linux VM 구축
+
+각 작업은 해당 단계에서 필요성과 영향, rollback을 제시하고 승인받는다.

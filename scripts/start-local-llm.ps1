@@ -8,21 +8,29 @@ param(
   [string] $ModelsPath = '/v1/models',
   [bool] $EnableCodex = $true,
   [bool] $EnableAntigravity = $true,
+  [switch] $DisableAntigravity,
   [string] $WorkspaceRoot = './storage/workspaces'
 )
 
 $ErrorActionPreference = 'Stop'
 
+if ($DisableAntigravity) { $EnableAntigravity = $false }
+
 function Get-PersistedValue([string] $Name) {
-  $value = [Environment]::GetEnvironmentVariable($Name, 'Process')
-  if ([string]::IsNullOrWhiteSpace($value)) { $value = [Environment]::GetEnvironmentVariable($Name, 'User') }
+  # User-scoped ARI_* values are the single-user installation source of truth.
+  # A stale parent shell must not silently override the saved provider endpoint.
+  $value = [Environment]::GetEnvironmentVariable($Name, 'User')
   if ([string]::IsNullOrWhiteSpace($value)) { $value = [Environment]::GetEnvironmentVariable($Name, 'Machine') }
+  if ([string]::IsNullOrWhiteSpace($value)) { $value = [Environment]::GetEnvironmentVariable($Name, 'Process') }
   return $value
 }
 
 function Join-ProviderUrl([string] $Base, [string] $Path) {
   return "$($Base.TrimEnd('/'))/$($Path.TrimStart('/'))"
 }
+
+$WorkspaceRoot = (New-Item -ItemType Directory -Path $WorkspaceRoot -Force).FullName
+$env:ARI_WORKSPACE_ROOT = $WorkspaceRoot
 
 $apiKey = Get-PersistedValue 'ARI_LOCAL_LLM_API_KEY'
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) { $BaseUrl = Get-PersistedValue 'ARI_LOCAL_LLM_BASE_URL' }
@@ -93,24 +101,43 @@ try {
     }
     $env:CODEX_WORKER_ENABLED = 'true'
     $env:CODEX_EXECUTABLE = (Get-Command codex).Source
-    $env:CODEX_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
+    $env:CODEX_WORKSPACE_ROOT = $WorkspaceRoot
     # Current account-visible Codex model IDs; update this list after selecting models in `codex /model`.
     $env:CODEX_WORKER_MODELS = 'gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5,gpt-5.4,gpt-5.4-mini'
     $env:CODEX_WORKER_MODEL = 'gpt-5.6-sol'
     # Explicitly authorized by this single-user installation: internal projects
     # may use the ChatGPT-authenticated Codex CLI worker. Confidential stays blocked.
     $env:CODEX_MAX_SENSITIVITY = 'internal'
+  } else {
+    $env:CODEX_WORKER_ENABLED = 'false'
   }
 
   if ($EnableAntigravity) {
     $agyPath = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
-    if (-not (Test-Path $agyPath)) { throw "Antigravity CLI를 찾을 수 없습니다. -EnableAntigravity `$false로 실행하거나 설치하세요." }
-    $agyModels = @(& $agyPath models 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    if ($agyModels.Count -eq 0) { throw 'Antigravity CLI 모델 목록을 확인하지 못했습니다. 먼저 agy에 로그인하세요.' }
-    $env:ANTIGRAVITY_WORKER_ENABLED = 'true'
-    $env:ANTIGRAVITY_EXECUTABLE = $agyPath
-    $env:ANTIGRAVITY_WORKSPACE_ROOT = (Resolve-Path $WorkspaceRoot).Path
-    $env:ANTIGRAVITY_WORKER_MODEL = $agyModels[0].Trim()
+    $agyModels = @()
+    $agyExitCode = 1
+    if (Test-Path $agyPath) {
+      $agyModels = @(& $agyPath models 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      $agyExitCode = $LASTEXITCODE
+    }
+    if ((Test-Path $agyPath) -and $agyExitCode -eq 0 -and $agyModels.Count -gt 0 -and -not ($agyModels -join ' ' -match 'fetching|sign in|login|error')) {
+      $env:ANTIGRAVITY_WORKER_ENABLED = 'true'
+      $env:ANTIGRAVITY_EXECUTABLE = $agyPath
+      $env:ANTIGRAVITY_WORKSPACE_ROOT = $WorkspaceRoot
+      $env:ANTIGRAVITY_WORKER_MODEL = $agyModels[0].Trim()
+    } else {
+      $EnableAntigravity = $false
+      $env:ANTIGRAVITY_WORKER_ENABLED = 'false'
+      Remove-Item Env:ANTIGRAVITY_EXECUTABLE -ErrorAction SilentlyContinue
+      Remove-Item Env:ANTIGRAVITY_WORKER_MODEL -ErrorAction SilentlyContinue
+      Write-Warning 'Antigravity CLI가 없거나 로그인되지 않아 비활성화했습니다. agy에 로그인한 뒤 서버를 다시 시작하면 자동 등록됩니다.'
+    }
+  } else {
+    # Override stale inherited/.env values so a disabled optional adapter never
+    # appears selectable from an earlier successful diagnostic.
+    $env:ANTIGRAVITY_WORKER_ENABLED = 'false'
+    Remove-Item Env:ANTIGRAVITY_EXECUTABLE -ErrorAction SilentlyContinue
+    Remove-Item Env:ANTIGRAVITY_WORKER_MODEL -ErrorAction SilentlyContinue
   }
 
   $workers = 'Local LLM'

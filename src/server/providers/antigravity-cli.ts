@@ -40,7 +40,7 @@ export class AntigravityCliProvider implements ModelProvider {
     if (result.code !== 0) throw new ProviderError({ provider: "antigravity", code: "agy_failed", message: redactText(result.stderr || "Antigravity CLI failed.").slice(0, 500), retryable: true });
     const text = result.stdout.trim();
     if (!text) throw new ProviderError({ provider: "antigravity", code: "empty_response", message: "Antigravity CLI returned no final response.", retryable: true });
-    return makeResponse({ provider: "antigravity", model, text, finishReason: "stop", usage: normalizedUsage({ inputTokens: estimateMessageTokens(request.messages), outputTokens: Math.ceil(text.length / 4) }) });
+    return makeResponse({ provider: "antigravity", model, text, finishReason: "stop", usage: normalizedUsage({ inputTokens: estimateMessageTokens(request.messages), outputTokens: Math.ceil(text.length / 4) }), usageSource: "estimated" });
   }
 
   private safeWorkspace(requested?: string) {

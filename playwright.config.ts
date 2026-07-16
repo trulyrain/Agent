@@ -29,12 +29,13 @@ export default defineConfig({
     video: "retain-on-failure",
   },
   webServer: {
-    command: `npm run dev -- --hostname ${host} --port ${port}`,
+    command: `npm run build && npm run start -- -p ${port}`,
     url: baseURL,
     reuseExistingServer: false,
-    timeout: 180_000,
+    timeout: 300_000,
     env: {
       ARI_DATA_DIR: isolatedDataDir,
+      ARI_WORKSPACE_ROOT: path.join(isolatedDataDir, "workspaces"),
       ARI_DEFAULT_PROJECT_NAME: "E2E workspace",
       ARI_MAX_PARALLEL_AGENTS: "2",
       ARI_DEMO_MODE: "true",

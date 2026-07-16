@@ -1,4 +1,4 @@
-import type { Role, RunMode, Sensitivity } from "@/core/types";
+import type { ReasoningEffort, Role, RunMode, Sensitivity } from "@/core/types";
 import type {
   ProviderCapability,
   ProviderDescriptor,
@@ -18,6 +18,7 @@ export interface RouteRequest {
   budgetUsd?: number;
   preferredProvider?: ProviderId;
   preferredModel?: string;
+  reasoningEffort?: ReasoningEffort;
   excludedProviders?: readonly ProviderId[];
   policy?: RoutingPolicy;
 }
@@ -129,9 +130,13 @@ export class DeterministicModelRouter {
   }): RouteCandidate {
     const { descriptor, request, policy } = options;
     const reasons: string[] = [];
+    const selectedModel =
+      request.preferredProvider === descriptor.id && request.preferredModel
+        ? request.preferredModel
+        : descriptor.model;
     const reject = (reason: string): RouteCandidate => ({
       providerId: descriptor.id,
-      model: request.preferredProvider === descriptor.id && request.preferredModel ? request.preferredModel : descriptor.model,
+      model: selectedModel,
       eligible: false,
       reasons: [reason, ...reasons],
     });
@@ -161,6 +166,14 @@ export class DeterministicModelRouter {
     for (const capability of request.requiredCapabilities ?? []) {
       if (!descriptor.capabilities.has(capability)) {
         return reject(`Required capability '${capability}' is missing.`);
+      }
+    }
+    if (request.reasoningEffort && request.reasoningEffort !== "auto") {
+      const supported = descriptor.reasoningEfforts?.[selectedModel] ?? [];
+      if (!supported.includes(request.reasoningEffort)) {
+        return reject(
+          `Reasoning effort '${request.reasoningEffort}' is not supported by model '${selectedModel}'.`,
+        );
       }
     }
 
@@ -199,7 +212,7 @@ export class DeterministicModelRouter {
 
     return {
       providerId: descriptor.id,
-      model: request.preferredProvider === descriptor.id && request.preferredModel ? request.preferredModel : descriptor.model,
+      model: selectedModel,
       eligible: true,
       score: round(score, 4),
       estimatedCostUsd,
