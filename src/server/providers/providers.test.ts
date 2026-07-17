@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AntigravityCliProvider } from "./antigravity-cli";
 import { readProviderEnvironment } from "./env";
 import { GeminiNativeProvider } from "./gemini-native";
 import { LocalOpenAICompatibleProvider } from "./local-openai-compatible";
@@ -35,6 +36,26 @@ describe("provider environment", () => {
     expect((await new GeminiNativeProvider(config.gemini).readiness()).ready).toBe(
       false,
     );
+  });
+
+  it("keeps every registered Antigravity model in configuration readiness", async () => {
+    const config = readProviderEnvironment({
+      NODE_ENV: "test",
+      ANTIGRAVITY_WORKER_ENABLED: "true",
+      ANTIGRAVITY_WORKER_MODEL: "agy-model-a",
+    });
+    const provider = new AntigravityCliProvider(config.antigravity, {
+      id: "runtime:user:antigravity-test",
+      label: "Registered Antigravity",
+      models: ["agy-model-a", "agy-model-b", "agy-model-a"],
+    });
+
+    await expect(provider.readiness()).resolves.toMatchObject({
+      id: "runtime:user:antigravity-test",
+      configured: true,
+      ready: true,
+      models: ["agy-model-a", "agy-model-b"],
+    });
   });
 });
 
@@ -124,6 +145,7 @@ describe("canonical provider completion", () => {
     const response = await new OpenAIResponsesProvider(config.openai).complete({
       ...request,
       responseFormat: "json",
+      reasoningEffort: "high",
     });
 
     expect(response.provider).toBe("openai");
@@ -132,6 +154,7 @@ describe("canonical provider completion", () => {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     expect(url).toBe("https://api.openai.com/v1/responses");
     expect(body).toMatchObject({ model: "gpt-test", store: false });
+    expect(body.reasoning).toEqual({ effort: "high" });
     expect(body.text).toEqual({ format: { type: "json_object" } });
   });
 

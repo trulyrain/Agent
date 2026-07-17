@@ -110,6 +110,8 @@ export interface ChatInput {
   preferredProvider?: ProviderId;
   preferredModel?: string;
   reasoningEffort?: CompleteRequest["reasoningEffort"];
+  agentDefinitionId?: string;
+  agentDefinitionRevision?: number;
   policy?: RoutingPolicy;
   budgetUsd?: number;
   signal?: AbortSignal;
@@ -120,6 +122,7 @@ export interface ChatResult {
   message: ChatMessage;
   response: ModelResponse;
   route: RoutingDecision;
+  executionSnapshot: ExecutionSnapshot;
 }
 
 export interface PlanWorkInput {
@@ -313,6 +316,8 @@ export class AriOrchestrator {
           maxOutputTokens: 4_000,
         },
         context: { threadId: input.threadId },
+        agentDefinitionId: input.agentDefinitionId,
+        agentDefinitionRevision: input.agentDefinitionRevision,
       });
       const message: ChatMessage = {
         role: "assistant",
@@ -329,9 +334,15 @@ export class AriOrchestrator {
           actualProvider: invoked.response.provider,
           actualModel: invoked.response.model,
           reasoningEffort: input.reasoningEffort ?? "auto",
+          executionSnapshot: invoked.snapshot as unknown as JsonValue,
         },
       });
-      return { message, response: invoked.response, route: invoked.route };
+      return {
+        message,
+        response: invoked.response,
+        route: invoked.route,
+        executionSnapshot: invoked.snapshot,
+      };
     } catch (error) {
       await this.updatePersistedMessage(pendingAssistant.id, {
         content: "응답을 생성하지 못했습니다.",
@@ -991,6 +1002,8 @@ export class AriOrchestrator {
     request: CompleteRequest;
     route: RouteRequest;
     context: { threadId: string; runId?: string; taskId?: string };
+    agentDefinitionId?: string;
+    agentDefinitionRevision?: number;
   }): Promise<InvokeResult> {
     const excluded = new Set(options.route.excludedProviders ?? []);
     let lastError: unknown;
@@ -1034,7 +1047,10 @@ export class AriOrchestrator {
               provider: response.provider,
               model: response.model,
               totalTokens: response.usage.totalTokens,
-              estimatedCostUsd: response.usage.estimatedCostUsd,
+              costSource: response.costSource ?? "unavailable",
+              ...((response.costSource ?? "unavailable") !== "unavailable"
+                ? { estimatedCostUsd: response.usage.estimatedCostUsd }
+                : {}),
             },
           });
         }
@@ -1049,6 +1065,8 @@ export class AriOrchestrator {
           resolvedProviderId: response.provider,
           resolvedModel: response.model,
           resolvedReasoning: options.request.reasoningEffort ?? "auto",
+          agentDefinitionId: options.agentDefinitionId,
+          agentDefinitionRevision: options.agentDefinitionRevision,
           capturedAt: new Date().toISOString(),
         };
         const snapshot = this.persistence?.resolveExecutionSnapshot
@@ -1196,6 +1214,7 @@ export class AriOrchestrator {
       provider: response.provider,
       model: response.model,
       source: response.usageSource ?? "unavailable",
+      costSource: response.costSource ?? "unavailable",
       ...response.usage,
       ...context,
     });

@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { apiError } from "@/server/http";
 import { createRegistryRecord } from "@/server/registry/api";
 import { registryCollectionSchema } from "@/server/registry/service";
+import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
@@ -13,6 +14,7 @@ export async function POST(
   context: { params: Promise<{ collection: string }> },
 ) {
   try {
+    assertLoopbackSameOrigin(request);
     await ariRuntime.initialize();
     const collection = registryCollectionSchema.parse((await context.params).collection);
     const registry = await createRegistryRecord(ariRuntime, collection, await request.json());

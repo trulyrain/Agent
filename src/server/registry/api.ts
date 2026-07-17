@@ -28,6 +28,7 @@ export async function createRegistryRecord(
   else if (collection === "models") await service.createModel(modelCreateSchema.parse(value));
   else if (collection === "runtimes") await service.createRuntime(runtimeCreateSchema.parse(value));
   else await service.createAgent(agentCreateSchema.parse(value));
+  if (collection === "providers" || collection === "models" || collection === "runtimes") await runtime.syncRegisteredProviders();
   return publicRegistry(runtime);
 }
 
@@ -42,6 +43,7 @@ export async function updateRegistryRecord(
   else if (collection === "models") await service.updateModel(id, modelPatchSchema.parse(value));
   else if (collection === "runtimes") await service.updateRuntime(id, runtimePatchSchema.parse(value));
   else await service.updateAgent(id, agentPatchSchema.parse(value));
+  if (collection === "providers" || collection === "models" || collection === "runtimes") await runtime.syncRegisteredProviders();
   return publicRegistry(runtime);
 }
 
@@ -51,5 +53,6 @@ export async function deleteRegistryRecord(
   id: string,
 ) {
   await new RegistryService(runtime.store).delete(collection, id);
+  if (collection === "providers" || collection === "models" || collection === "runtimes") await runtime.syncRegisteredProviders();
   return publicRegistry(runtime);
 }

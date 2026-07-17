@@ -12,6 +12,7 @@ import { ProviderError } from "./types";
 
 const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_OPEN_DURATION_MS = 60_000;
+const DEFAULT_READINESS_TIMEOUT_MS = 5_000;
 
 interface CircuitState {
   consecutiveFailures: number;
@@ -21,6 +22,7 @@ interface CircuitState {
 export interface ProviderGatewayOptions {
   failureThreshold?: number;
   openDurationMs?: number;
+  readinessTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -36,6 +38,7 @@ export class ProviderGateway {
   private readonly circuits = new Map<ProviderId, CircuitState>();
   private readonly failureThreshold: number;
   private readonly openDurationMs: number;
+  private readonly readinessTimeoutMs: number;
   private readonly now: () => number;
 
   constructor(
@@ -50,6 +53,10 @@ export class ProviderGateway {
       options.openDurationMs,
       DEFAULT_OPEN_DURATION_MS,
     );
+    this.readinessTimeoutMs = positiveInteger(
+      options.readinessTimeoutMs,
+      DEFAULT_READINESS_TIMEOUT_MS,
+    );
     this.now = options.now ?? Date.now;
     for (const provider of providers) {
       const id = provider.descriptor.id;
@@ -62,6 +69,16 @@ export class ProviderGateway {
 
   descriptors(): ProviderDescriptor[] {
     return [...this.providers.values()].map((provider) => provider.descriptor);
+  }
+
+  upsert(provider: ModelProvider): void {
+    this.providers.set(provider.descriptor.id, provider);
+    this.circuits.delete(provider.descriptor.id);
+  }
+
+  remove(id: ProviderId): void {
+    this.providers.delete(id);
+    this.circuits.delete(id);
   }
 
   get(id: ProviderId): ModelProvider {
@@ -78,7 +95,29 @@ export class ProviderGateway {
 
   async readiness(options: ReadinessOptions = {}): Promise<ProviderReadiness[]> {
     return Promise.all(
-      [...this.providers.values()].map((provider) => provider.readiness(options)),
+      [...this.providers.values()].map(async (provider) => {
+        try {
+          return await withTimeout(
+            provider.readiness(options),
+            this.readinessTimeoutMs,
+            () => ({
+              id: provider.descriptor.id,
+              configured: false,
+              ready: false,
+              reason: "Provider readiness check timed out.",
+            }),
+          );
+        } catch {
+          // Readiness is a partial-health boundary. One broken adapter must not
+          // prevent diagnostics or routing from observing every other provider.
+          return {
+            id: provider.descriptor.id,
+            configured: false,
+            ready: false,
+            reason: "Provider readiness check failed.",
+          };
+        }
+      }),
     );
   }
 
@@ -115,6 +154,7 @@ export class ProviderGateway {
           retryable: false,
         });
       }
+      this.assertModelAvailable(provider, readiness, request.model);
       const response = await provider.complete(request);
       this.recordSuccess(providerId);
       return response;
@@ -141,6 +181,7 @@ export class ProviderGateway {
           retryable: false,
         });
       }
+      this.assertModelAvailable(provider, readiness, request.model);
       if (provider.stream) {
         yield* provider.stream(request);
       } else {
@@ -224,6 +265,40 @@ export class ProviderGateway {
         message: `${provider.descriptor.id} is not allowed for '${request.sensitivity}' data.`,
       });
     }
+  }
+
+  private assertModelAvailable(
+    provider: ModelProvider,
+    readiness: ProviderReadiness,
+    requestedModel: string | undefined,
+  ): void {
+    const model = requestedModel ?? provider.descriptor.model;
+    if (readiness.models?.length && !readiness.models.includes(model)) {
+      throw new ProviderError({
+        provider: provider.descriptor.id,
+        code: "invalid_model",
+        message: `Model '${model}' is not active for provider '${provider.descriptor.id}'.`,
+      });
+    }
+  }
+}
+
+async function withTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  fallback: () => T,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback()), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

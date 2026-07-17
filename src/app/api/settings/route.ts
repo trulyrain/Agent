@@ -4,6 +4,7 @@ import { z } from "zod";
 import { apiError } from "@/server/http";
 import { ariRuntime } from "@/server/runtime";
 import { publicRegistry } from "@/server/registry/api";
+import { secretStore } from "@/server/secrets/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,7 +39,7 @@ const settingsPatchSchema = z
       .object({ systemInfo: z.enum(["ask", "auto", "full", "deny"]).optional() })
       .strict()
       .optional(),
-    modelSelection: z.object({ providerId: z.string().trim().min(1).max(60).optional(), model: z.string().trim().min(1).max(160).optional(), reasoningEffort: z.enum(["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
+    modelSelection: z.object({ providerId: z.string().trim().min(1).max(160).optional(), model: z.string().trim().min(1).max(300).optional(), reasoningEffort: z.enum(["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
     ui: z.object({ lastActiveProjectId: z.string().uuid().optional() }).strict().optional(),
   })
   .strict()
@@ -47,10 +48,12 @@ const settingsPatchSchema = z
 export async function GET(request: Request) {
   try {
     await ariRuntime.initialize();
-    const [settings, providers, registry] = await Promise.all([
+    const [settings, providers, registry, modelCatalog, defaultModelSelection] = await Promise.all([
       ariRuntime.store.getSettings(),
       ariRuntime.providerStatuses(),
       publicRegistry(ariRuntime),
+      ariRuntime.selectableModelCatalog(),
+      ariRuntime.defaultModelSelection(),
     ]);
     const requestHost = new URL(request.url).hostname.toLocaleLowerCase();
     const demoMode = ["1", "true", "yes", "on"].includes(
@@ -61,6 +64,8 @@ export async function GET(request: Request) {
         settings,
         providers,
         registry,
+        modelCatalog,
+        defaultModelSelection,
         diagnostics: {
           storage: {
             data: "Server-managed data directory",
@@ -71,6 +76,10 @@ export async function GET(request: Request) {
             loopbackOnly: ["127.0.0.1", "localhost", "::1", "[::1]"].includes(requestHost),
             browserCredentials: false,
             demoMode,
+            credentialStore: {
+              available: secretStore.available(),
+              kind: secretStore.kind,
+            },
           },
           app: { version: "0.1.0", persistence: "Local JSON · atomic replace" },
         },
@@ -100,11 +109,24 @@ export async function PATCH(request: Request) {
       }
     }
     const current = await ariRuntime.store.getSettings();
-    const modelSelection = { ...current.modelSelection, ...input.modelSelection };
-    if (input.modelSelection && modelSelection.providerId && modelSelection.model) {
+    const clearModelSelection = input.modelSelection !== undefined &&
+      Object.keys(input.modelSelection).length === 0;
+    const modelSelection = clearModelSelection
+      ? {}
+      : { ...current.modelSelection, ...input.modelSelection };
+    if (!clearModelSelection && input.modelSelection && modelSelection.providerId && modelSelection.model) {
       await ariRuntime.assertSelectableModel(modelSelection.providerId, modelSelection.model, modelSelection.reasoningEffort);
     }
-    const settings = await ariRuntime.store.updateSettings(input);
+    const settings = await ariRuntime.store.updateSettings(clearModelSelection
+      ? {
+          ...input,
+          modelSelection: {
+            providerId: undefined,
+            model: undefined,
+            reasoningEffort: undefined,
+          },
+        }
+      : input);
     return NextResponse.json({ settings }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     return apiError(error);

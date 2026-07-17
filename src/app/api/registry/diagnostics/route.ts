@@ -3,6 +3,6 @@ import { POST as diagnoseProvidersAndRuntimes } from "../../providers/diagnostic
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function POST() {
-  return diagnoseProvidersAndRuntimes();
+export async function POST(request: Request) {
+  return diagnoseProvidersAndRuntimes(request);
 }

@@ -175,12 +175,16 @@ export class AriJsonStore {
       await mkdir(path.dirname(this.filePath), { recursive: true });
       try {
         const loaded = await this.loadFromDisk();
+        const registryMigrationRequired = hasLegacyConnectionPolicies(loaded.data);
         const registryChanged = reconcileRegistryCollections(
           loaded.data,
           createRegistrySeed(this.registryEnvironment),
         );
-        if (loaded.migrated) {
-          const backupPath = `${this.filePath}.v${loaded.sourceVersion}-backup-${backupTimestamp()}-${randomUUID()}.json`;
+        if (loaded.migrated || registryMigrationRequired) {
+          const sourceLabel = loaded.migrated
+            ? `v${loaded.sourceVersion}`
+            : "registry-connection-v1";
+          const backupPath = `${this.filePath}.${sourceLabel}-backup-${backupTimestamp()}-${randomUUID()}.json`;
           await writeFile(backupPath, loaded.source, { encoding: "utf8", flag: "wx" });
           this.lastMigrationBackupPath = backupPath;
         }
@@ -961,6 +965,12 @@ function migrateStoreData(value: unknown): MigratedStoreData {
     migrated: true,
     sourceVersion,
   };
+}
+
+function hasLegacyConnectionPolicies(data: AriStoreData): boolean {
+  return [...data.providerConnections, ...data.runtimeProfiles].some(
+    (item) => (item as { schemaVersion?: unknown }).schemaVersion === 1,
+  );
 }
 
 function migrateVersionOne(value: Record<string, unknown>): Record<string, unknown> {

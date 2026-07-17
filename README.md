@@ -43,7 +43,7 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
 - SQLite WAL schema v1이 sole-writer scheduler lease/epoch, durable queue, state+outbox transaction과 idempotency key/payload hash를 저장합니다.
 - JSON v3 migration은 운영 데이터를 직접 건드리지 않고 dry-run/checksum/commit/rollback을 수행할 수 있습니다.
 - `/api/agent-host/health`와 `/api/health`는 token, DB 경로와 환경변수를 제외한 safe status만 제공합니다.
-- 실제 Provider hot activation, credential wizard, immutable Chat/Work와 CLI/PTY 실행은 AC-02B 이후 범위입니다.
+- 사용자 API Provider의 encrypted credential wizard, model discovery와 Web Gateway hot activation, immutable Chat/Work 직접 dispatch는 compatibility 경로로 구현되어 있습니다. Provider Controller와 credential 소유권을 별도 Agent Host로 완전히 이전하는 작업, 지속형 CLI/PTY 실행은 AC-02B 이후 정식 전환 범위입니다.
 
 실행 계약은 [AC-02A 실행 규격](docs/agent-cloud/ac02a-execution-spec.md)을 참고하세요.
 
@@ -125,7 +125,18 @@ LOCAL_LLM_MODEL=<validated-model-id>
 
 이 스크립트는 기존 Demo 개발 서버와 충돌하지 않도록 `http://127.0.0.1:3100`에서 시작합니다. 다른 포트가 필요하면 `-Port`를 지정합니다.
 
-모델은 브라우저에서 자격 증명을 입력해 등록하지 않습니다. 서버를 위 스크립트로 시작하면 사용자 환경에 저장된 Local LLM 설정을 읽고, 로그인된 Codex CLI와 Antigravity CLI를 탐지합니다. 메인 화면 작성창의 모델 버튼에는 준비된 모델과 준비되지 않은 Provider 상태가 모두 표시됩니다. 상태를 새로 확인하려면 `설정 → Providers & Models → 연결 점검`을 실행합니다. 단순히 `npm run dev`만 실행하면 해당 PowerShell 프로세스에 Provider 환경이 전달되지 않아 Demo 외 모델이 보이지 않을 수 있습니다.
+공급자는 Ari의 `설정 → 공급자 및 Agent → 모델 공급자`에서 사용자가 직접 등록합니다. API 공급자는 서버 PC의 Windows DPAPI `CurrentUser` 저장소에 인증정보를 set-only로 보관하고, CLI 공급자는 Ari 서버를 실행한 Windows 계정의 기존 CLI 로그인 상태를 사용합니다. 환경변수로 감지한 항목은 이전 버전 호환 seed일 뿐, 사용자 등록 공급자 목록으로 가장하지 않습니다.
+
+Codex CLI는 Ari 서버 터미널에서 다음 두 명령이 성공하면 별도 API 키나 모델 환경변수 없이 등록할 수 있습니다.
+
+```powershell
+codex --version
+codex login status
+```
+
+그 다음 `모델 공급자 추가 → Codex CLI → 설치·로그인 상태 확인`을 실행하고, 서버에서 조회한 모델과 추론 강도를 선택한 뒤 `공급자 등록`을 누릅니다. Windows에서는 Ari가 `codex.ps1`을 직접 실행하지 않고 검증된 `.exe` 또는 공식 npm `.cmd`의 package/bin entry를 `shell:false`로 실행합니다. 운영 시작은 Agent Host까지 함께 켜는 `npm run dev:agent-cloud`를 권장합니다.
+
+현재 릴리스는 브라우저와 Ari Web Gateway가 같은 PC의 loopback 주소를 사용하는 단일 사용자 구성이며, 다른 장비의 브라우저 접속은 지원하지 않습니다. 원격 접속에는 TLS, 사용자·기기 인증, 세션, CSRF와 rate limit 경계가 먼저 필요합니다. CLI 설치·로그인과 DPAPI 인증정보는 항상 브라우저 장비가 아니라 Ari 서버 PC의 Windows 계정을 기준으로 합니다.
 
 ### 2. 설치 및 실행
 
@@ -189,8 +200,9 @@ npm run test:e2e
 | `OPENAI_MODEL` | OpenAI API 모델 ID | 가격과 capability를 versioned catalog로 관리합니다. |
 | `GEMINI_API_KEY` | 선택적 Gemini Developer API 키 | Google AI Pro 구독과 별개입니다. |
 | `GEMINI_MODEL` | Gemini API 모델 ID | 공식 모델 목록과 현재 프로젝트 quota를 확인합니다. |
-| `CODEX_WORKER_ENABLED` | 선택적 Codex 전문 Worker 활성화 | health check와 작업 경계 검증 전에는 `false`를 유지합니다. |
-| `CODEX_WORKER_MODEL` | Codex Worker 모델 선택 | 일반 Chat provider로 사용하지 않습니다. |
+| `CODEX_WORKER_ENABLED` | 환경변수 호환 Codex Worker seed 활성화 | 신규 연결은 Settings에서 등록하며, seed를 사용자 등록 항목으로 표시하지 않습니다. |
+| `CODEX_EXECUTABLE` | 서버 운영자가 고정한 Codex 실행 파일 | 생략 시 서버 `PATH`의 공식 `codex.exe`/npm `codex.cmd`를 안전하게 탐색합니다. 브라우저 입력으로 받지 않습니다. |
+| `CODEX_WORKER_MODEL` | 환경변수 호환 Codex 기본 모델 | Settings 등록 시에는 실제 CLI catalog에서 모델과 추론 강도를 선택합니다. |
 | `CODEX_WORKSPACE_ROOT` | Codex가 접근할 workspace 루트 | 항상 허용된 루트 내부인지 정규화해 검사합니다. |
 | `ARI_DEMO_MODE` | 실제 공급자 없이 UI용 응답 사용 | 실제 업무 결과로 오인하지 않게 표시합니다. |
 

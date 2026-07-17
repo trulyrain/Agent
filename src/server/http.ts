@@ -29,7 +29,7 @@ export function apiError(error: unknown) {
   if (error instanceof NoEligibleProviderError) {
     return NextResponse.json(
       {
-        error: "사용 가능한 모델 경로가 없습니다. `.env.local` 공급자 설정을 확인하세요.",
+        error: "사용 가능한 등록 모델 경로가 없습니다. 설정에서 공급자 연결과 활성 모델을 확인하세요.",
         candidates: error.candidates.map((candidate) => ({
           provider: candidate.providerId,
           reason: candidate.reasons[0],
@@ -39,7 +39,7 @@ export function apiError(error: unknown) {
     );
   }
   if (error instanceof ProviderError) {
-    const status = error.code === "aborted" ? 504 : error.code === "not_ready" || error.code === "circuit_open" ? 503 : 502;
+    const status = error.code === "aborted" ? 504 : error.retryable || error.code === "not_ready" || error.code === "circuit_open" ? 503 : 502;
     return NextResponse.json(
       { error: redactText(error.message).slice(0, 800), provider: error.provider, code: error.code },
       { status },

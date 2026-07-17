@@ -30,8 +30,11 @@ export function reasoningEffortsForModel(
   providerId: string,
   model: string,
 ): readonly ReasoningEffort[] {
-  if (providerId !== "codex") return [];
-  return CODEX_REASONING_EFFORTS[model] ?? [];
+  if (providerId === "codex") return CODEX_REASONING_EFFORTS[model] ?? [];
+  if (providerId === "openai" && (/^o\d/i.test(model) || /^gpt-5(?:[.-]|$)/i.test(model))) {
+    return ["low", "medium", "high"];
+  }
+  return [];
 }
 
 export function reasoningEffortsForModels(

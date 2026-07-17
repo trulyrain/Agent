@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
-
+import type { CliConnectionKind } from "@/core/provider-manifests";
 import type { ModelProfile, RegistryCollections, RuntimeProfile } from "@/core/registry";
 import type { ProviderStatus } from "@/core/types";
+import { spawnServerOwnedCli } from "../cli/server-owned-cli";
 import { childProcessEnvironment, redactText } from "../security";
 import type { AriJsonStore } from "../store";
 import { readProviderEnvironment } from "../providers/env";
@@ -28,6 +28,7 @@ export interface VersionProbeResult {
 }
 
 export type VersionProbeRunner = (input: {
+  kind: CliConnectionKind;
   executable: string;
   args: readonly string[];
   timeoutMs: number;
@@ -103,11 +104,13 @@ async function probeRuntime(
   }
 
   const executable = executableForRuntime(runtime, options.environment);
-  if (!executable) {
+  const kind = serverCliKindForRuntime(runtime);
+  if (!executable || !kind) {
     return finish("unavailable", "No server-side executable is configured for this Runtime.");
   }
   try {
     const result = await options.runner({
+      kind,
       executable,
       args: ["--version"],
       timeoutMs: 10_000,
@@ -138,6 +141,14 @@ function executableForRuntime(
   if (runtime.commandRef === "server-command:claude-code") {
     return env.CLAUDE_CODE_EXECUTABLE?.trim() || "claude";
   }
+  return undefined;
+}
+
+function serverCliKindForRuntime(runtime: RuntimeProfile): CliConnectionKind | undefined {
+  if (runtime.commandRef === "server-command:codex") return "codex-cli";
+  if (runtime.commandRef === "server-command:antigravity") return "antigravity-cli";
+  if (runtime.commandRef === "server-command:gemini-cli") return "gemini-cli";
+  if (runtime.commandRef === "server-command:claude-code") return "claude-code-cli";
   return undefined;
 }
 
@@ -226,17 +237,16 @@ function modelOwner(providerId: string): { kind: "provider" | "runtime"; id: str
 }
 
 async function runVersionProbe(input: {
+  kind: CliConnectionKind;
   executable: string;
   args: readonly string[];
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
 }): Promise<VersionProbeResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(input.executable, [...input.args], {
-      windowsHide: true,
-      shell: false,
+    const child = spawnServerOwnedCli(input.kind, input.executable, input.args, {
       env: input.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      environment: input.env,
     });
     let stdout = "";
     let stderr = "";

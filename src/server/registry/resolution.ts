@@ -16,6 +16,9 @@ export interface ExecutionResolutionInput {
   resolvedProviderId: ProviderId;
   resolvedModel: string;
   resolvedReasoning?: ReasoningEffort;
+  /** Set only when the server actually selected the model from this Agent policy. */
+  agentDefinitionId?: string;
+  agentDefinitionRevision?: number;
   capturedAt?: string;
   toolGrant?: readonly string[];
 }
@@ -27,12 +30,16 @@ export function resolveExecutionSnapshot(
   >,
   input: ExecutionResolutionInput,
 ): ExecutionSnapshot {
-  const agent = registry.agentDefinitions
-    .filter(
-      (candidate) =>
-        candidate.enabled && candidate.isCurrent && candidate.roles.includes(input.role),
-    )
-    .sort((left, right) => right.revision - left.revision)[0];
+  const agent = input.agentDefinitionId
+    ? registry.agentDefinitions.find(
+        (candidate) =>
+          candidate.id === input.agentDefinitionId &&
+          candidate.revision === input.agentDefinitionRevision &&
+          candidate.enabled &&
+          candidate.isCurrent &&
+          candidate.roles.includes(input.role),
+      )
+    : undefined;
   const runtimeId = runtimeIdForProvider(input.resolvedProviderId);
   const runtime = registry.runtimeProfiles.find(
     (candidate) => candidate.id === runtimeId && candidate.enabled,
@@ -81,6 +88,7 @@ export function resolveExecutionSnapshot(
 }
 
 function runtimeIdForProvider(providerId: ProviderId): string {
+  if (providerId.startsWith("runtime:user:")) return providerId;
   if (providerId === "local") return "runtime:env:local-llm";
   if (providerId === "codex") return "runtime:env:codex";
   if (providerId === "antigravity") return "runtime:env:antigravity";
@@ -91,6 +99,12 @@ function modelOwnerForProvider(providerId: ProviderId): {
   kind: "provider" | "runtime";
   id: string;
 } {
+  if (providerId.startsWith("provider:user:")) {
+    return { kind: "provider", id: providerId };
+  }
+  if (providerId.startsWith("runtime:user:")) {
+    return { kind: "runtime", id: providerId };
+  }
   if (providerId === "codex") return { kind: "runtime", id: "runtime:env:codex" };
   if (providerId === "antigravity") {
     return { kind: "runtime", id: "runtime:env:antigravity" };

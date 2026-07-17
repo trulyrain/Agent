@@ -2,8 +2,12 @@ import type {
   ProviderReadiness,
   ProviderStatus,
   ReasoningEffort,
+  ResolvedModelSelection,
+  Role,
+  RunMode,
   RunEvent,
   RunTask,
+  SelectableModelCatalogEntry,
   Sensitivity,
   UsageEntry,
   UsageSource,
@@ -15,7 +19,9 @@ import {
   createStorePersistence,
 } from "./orchestrator";
 import { createProviderGateway, type ProviderGateway } from "./providers";
-import { reasoningEffortsForModel } from "./providers/reasoning";
+import { createRegistryHttpProviders } from "./providers/registry-factory";
+import { secretStore, type SecretStore } from "./secrets/store";
+import { isLikelyChatModel } from "./registry/model-qualification";
 import { DeterministicModelRouter } from "./router";
 import { redactText } from "./security";
 import { AriJsonStore, StoreConflictError, StoreNotFoundError, store } from "./store";
@@ -29,6 +35,7 @@ export interface ProviderUsageSummary {
   provider: string;
   requests: number;
   measuredRequests: number;
+  costMeasuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -38,6 +45,7 @@ export interface ModelUsageSummary {
   model: string;
   requests: number;
   measuredRequests: number;
+  costMeasuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -46,6 +54,7 @@ export interface AgentUsageSummary {
   agentRole: string;
   requests: number;
   measuredRequests: number;
+  costMeasuredRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -54,6 +63,8 @@ export interface UsageSummary {
   requests: number;
   measuredRequests: number;
   unavailableRequests: number;
+  costMeasuredRequests: number;
+  costUnavailableRequests: number;
   sources: UsageSource[];
   inputTokens: number;
   outputTokens: number;
@@ -64,6 +75,28 @@ export interface UsageSummary {
   byAgent: AgentUsageSummary[];
 }
 
+export interface ResolvedAgentModelSelection {
+  agentDefinitionId: string;
+  agentDefinitionRevision: number;
+  providerId: string;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+}
+
+interface DispatchSelectionContext {
+  mode?: RunMode;
+  sensitivity?: Sensitivity;
+}
+
+const WORK_DISPATCH_ROLES: readonly Role[] = [
+  "planner",
+  "researcher",
+  "coder",
+  "analyst",
+  "verifier",
+  "synthesizer",
+];
+
 export class AriRuntime {
   readonly store: AriJsonStore;
   readonly gateway: ProviderGateway;
@@ -71,10 +104,14 @@ export class AriRuntime {
   private readonly controllers = new Map<string, AbortController>();
   private readonly executions = new Map<string, Promise<unknown>>();
   private initialization?: Promise<void>;
+  private readonly registryProviderIds = new Set<string>();
+  private readonly secrets: SecretStore;
+  private registrySyncQueue: Promise<void> = Promise.resolve();
 
-  constructor(options: { store?: AriJsonStore; gateway?: ProviderGateway } = {}) {
+  constructor(options: { store?: AriJsonStore; gateway?: ProviderGateway; secrets?: SecretStore } = {}) {
     this.store = options.store ?? store;
     this.gateway = options.gateway ?? createProviderGateway();
+    this.secrets = options.secrets ?? secretStore;
     const router = new DeterministicModelRouter(this.gateway);
     this.orchestrator = createOrchestrator({
       gateway: this.gateway,
@@ -199,6 +236,7 @@ export class AriRuntime {
         detail: "Configured; explicit connection diagnostics have not run yet.",
         costClass: descriptor.costClass,
         roles: [...descriptor.roles],
+        reasoningEfforts: descriptor.reasoningEfforts,
       };
     });
   }
@@ -208,29 +246,258 @@ export class AriRuntime {
     return this.diagnoseProvidersInternal();
   }
 
+  async syncRegisteredProviders(): Promise<void> {
+    const queued = this.registrySyncQueue.then(() => this.syncRegisteredProvidersOnce());
+    this.registrySyncQueue = queued.catch(() => undefined);
+    return queued;
+  }
+
+  private async syncRegisteredProvidersOnce(): Promise<void> {
+    const registry = await this.store.registrySnapshot();
+    const providers = await createRegistryHttpProviders(registry, this.secrets);
+    const nextIds = new Set(providers.map((provider) => provider.descriptor.id));
+    for (const id of this.registryProviderIds) if (!nextIds.has(id)) this.gateway.remove(id);
+    for (const provider of providers) this.gateway.upsert(provider);
+    this.registryProviderIds.clear();
+    for (const id of nextIds) this.registryProviderIds.add(id);
+  }
+
+  async selectableModelCatalog(): Promise<SelectableModelCatalogEntry[]> {
+    await this.initialize();
+    await this.syncRegisteredProviders();
+    const registry = await this.store.registrySnapshot();
+    const descriptorList = this.gateway.descriptors();
+    const descriptors = new Map(descriptorList.map((item) => [item.id, item]));
+    const readiness = new Map(
+      (await this.gateway.readiness()).map((item) => [item.id, item]),
+    );
+    const catalog: SelectableModelCatalogEntry[] = [];
+
+    const append = (owner: {
+      id: string;
+      displayName: string;
+      managedBy: string;
+      enabled: boolean;
+      userDisabled?: boolean;
+      kind: string;
+    }, ownerType: "provider" | "runtime", ready: boolean) => {
+      if (owner.managedBy !== "user" || !owner.enabled || owner.userDisabled || !ready) return;
+      const descriptor = descriptors.get(owner.id);
+      const adapterReadiness = readiness.get(owner.id);
+      if (!descriptor?.roles.has("main") || !adapterReadiness?.ready) return;
+      const adapterModels = adapterReadiness.models?.length
+        ? new Set(adapterReadiness.models)
+        : undefined;
+      const models = registry.modelProfiles
+        .filter((model) =>
+          model.managedBy === "user" &&
+          model.enabled &&
+          !model.userDisabled &&
+          model.availability === "verified" &&
+          model.capabilities.includes("chat") &&
+          isLikelyChatModel(owner.kind, model.modelId) &&
+          (ownerType === "provider"
+            ? model.providerConnectionId === owner.id
+            : model.runtimeProfileId === owner.id) &&
+          (!adapterModels || adapterModels.has(model.modelId)))
+        .map((model) => {
+          const modes: RunMode[] = ["chat"];
+          if (
+            model.capabilities.includes("json") &&
+            descriptor.capabilities.has("json") &&
+            WORK_DISPATCH_ROLES.every((role) => descriptor.roles.has(role))
+          ) {
+            modes.push("work");
+          }
+          return {
+            id: model.modelId,
+            label: model.displayName,
+            reasoningEfforts: [...model.reasoningEfforts],
+            modes,
+          };
+        })
+        .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
+      if (!models.length) return;
+      catalog.push({
+        id: owner.id,
+        label: owner.displayName,
+        ownerType,
+        kind: owner.kind,
+        source: "registered",
+        maxSensitivity: descriptor.maxSensitivity,
+        models,
+      });
+    };
+
+    for (const provider of registry.providerConnections) {
+      append(provider, "provider", provider.health === "ready");
+    }
+    for (const runtime of registry.runtimeProfiles) {
+      append(runtime, "runtime", runtime.availability === "ready");
+    }
+    if (!catalog.length && ["1", "true", "yes", "on"].includes((process.env.ARI_DEMO_MODE ?? "").trim().toLowerCase())) {
+      const demo = descriptors.get("demo");
+      const demoReadiness = readiness.get("demo");
+      if (demo?.roles.has("main") && demoReadiness?.ready) {
+        catalog.push({
+          id: demo.id,
+          label: demo.label,
+          ownerType: "provider",
+          kind: "demo",
+          source: "demo",
+          maxSensitivity: demo.maxSensitivity,
+          models: [{
+            id: demo.model,
+            label: demo.model,
+            reasoningEfforts: [],
+            modes: [
+              "chat",
+              ...(demo.capabilities.has("json") && WORK_DISPATCH_ROLES.every((role) => demo.roles.has(role))
+                ? ["work" as const]
+                : []),
+            ],
+          }],
+        });
+      }
+    }
+    return catalog.sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id));
+  }
+
   async assertSelectableModel(
     providerId: string,
     model: string,
     reasoningEffort?: ReasoningEffort,
+    context: DispatchSelectionContext = {},
   ): Promise<void> {
-    const provider = (await this.providerStatuses()).find((item) => item.id === providerId);
-    if (!provider?.configured || !provider.available) {
-      throw new StoreConflictError("선택한 Provider는 현재 서버에서 사용할 수 없습니다.");
+    const owner = (await this.selectableModelCatalog()).find((item) => item.id === providerId);
+    if (!owner) throw new StoreConflictError("선택한 Provider는 등록되어 있지 않거나 현재 사용할 수 없습니다.");
+    const selectedModel = owner.models.find((item) => item.id === model);
+    if (!selectedModel) throw new StoreConflictError("선택한 모델은 활성화된 등록 모델 목록에 없습니다.");
+    if (context.mode && !selectedModel.modes.includes(context.mode)) {
+      throw new StoreConflictError(
+        context.mode === "work"
+          ? "선택한 모델은 Work 계획·검증에 필요한 역할과 JSON 출력을 지원하지 않습니다."
+          : "선택한 모델은 Chat 실행을 지원하지 않습니다.",
+      );
     }
-    if (!provider.roles?.includes("main")) {
-      throw new StoreConflictError("선택한 Provider는 Chat 모델로 사용할 수 없습니다.");
+    if (context.sensitivity && !allowsSensitivity(owner.maxSensitivity, context.sensitivity)) {
+      throw new StoreConflictError(
+        `선택한 공급자는 '${context.sensitivity}' 프로젝트 데이터를 처리하도록 허용되지 않았습니다. 프로젝트 민감도 또는 공급자 정책을 확인하세요.`,
+      );
     }
-    const models = provider.models?.length ? provider.models : provider.model ? [provider.model] : [];
-    if (!models.includes(model)) {
-      throw new StoreConflictError("선택한 모델은 서버가 확인한 Provider 모델 목록에 없습니다.");
+    if (reasoningEffort && reasoningEffort !== "auto") {
+      if (!selectedModel.reasoningEfforts.includes(reasoningEffort)) {
+        throw new StoreConflictError("선택한 추론 강도는 이 모델에서 사용할 수 없습니다.");
+      }
     }
-    if (
-      reasoningEffort &&
-      reasoningEffort !== "auto" &&
-      !reasoningEffortsForModel(providerId, model).includes(reasoningEffort)
-    ) {
-      throw new StoreConflictError("선택한 추론 강도는 이 모델에서 사용할 수 없습니다.");
+  }
+
+  async resolveAgentModelSelection(
+    role: Role,
+    context: DispatchSelectionContext = {},
+  ): Promise<ResolvedAgentModelSelection | undefined> {
+    const [registry, catalog] = await Promise.all([
+      this.store.registrySnapshot(),
+      this.selectableModelCatalog(),
+    ]);
+    const agent = registry.agentDefinitions
+      .filter((item) => item.enabled && !item.userDisabled && item.isCurrent && item.roles.includes(role))
+      .sort((left, right) =>
+        Number(right.managedBy === "user") - Number(left.managedBy === "user") ||
+        right.updatedAt.localeCompare(left.updatedAt) ||
+        right.revision - left.revision ||
+        left.id.localeCompare(right.id))[0];
+    if (!agent) return undefined;
+
+    const allowedModelIds = new Set(agent.modelSelector.allowedModelIds);
+    if (agent.modelSelector.mode === "manual" && !allowedModelIds.size) return undefined;
+    const allowedRuntimeIds = new Set(agent.runtimeSelector.allowedRuntimeIds);
+    const descriptors = new Map(this.gateway.descriptors().map((descriptor) => [descriptor.id, descriptor]));
+    const candidates = registry.modelProfiles
+      .filter((model) =>
+        model.enabled &&
+        !model.userDisabled &&
+        model.availability !== "unavailable" &&
+        (!allowedModelIds.size || allowedModelIds.has(model.id)) &&
+        (!agent.modelSelector.requiredCapabilities.length ||
+          agent.modelSelector.requiredCapabilities.every((capability) => model.capabilities.includes(capability))) &&
+        (!allowedRuntimeIds.size || Boolean(model.runtimeProfileId && allowedRuntimeIds.has(model.runtimeProfileId))))
+      .flatMap((profile) => {
+        const providerId = profile.providerConnectionId ?? profile.runtimeProfileId;
+        const owner = providerId ? catalog.find((item) => item.id === providerId) : undefined;
+        const model = owner?.models.find((item) => item.id === profile.modelId);
+        const descriptor = providerId ? descriptors.get(providerId) : undefined;
+        return providerId && owner && model && descriptor && catalogModelAllowed(owner, model, context)
+          ? [{ profile, providerId, model, descriptor }]
+          : [];
+      })
+      .sort((left, right) =>
+        (right.descriptor.qualityByRole[role] ?? 0) - (left.descriptor.qualityByRole[role] ?? 0) ||
+        left.descriptor.costClass - right.descriptor.costClass ||
+        left.model.label.localeCompare(right.model.label) ||
+        left.providerId.localeCompare(right.providerId) ||
+        left.profile.id.localeCompare(right.profile.id));
+    const selected = candidates[0];
+    if (!selected) return undefined;
+    const requestedReasoning = agent.defaultReasoning;
+    const reasoningEffort = requestedReasoning === "auto" || selected.model.reasoningEfforts.includes(requestedReasoning)
+      ? requestedReasoning
+      : "auto";
+    return {
+      agentDefinitionId: agent.id,
+      agentDefinitionRevision: agent.revision,
+      providerId: selected.providerId,
+      model: selected.model.id,
+      reasoningEffort,
+    };
+  }
+
+  async defaultModelSelection(
+    context: DispatchSelectionContext = {},
+  ): Promise<ResolvedModelSelection | undefined> {
+    const [settings, catalog] = await Promise.all([
+      this.store.getSettings(),
+      this.selectableModelCatalog(),
+    ]);
+    const stored = settings.modelSelection;
+    if (stored?.providerId && stored.model) {
+      const owner = catalog.find((item) => item.id === stored.providerId);
+      const model = owner?.models.find((item) => item.id === stored.model);
+      const reasoning = stored.reasoningEffort ?? "auto";
+      if (owner && model && catalogModelAllowed(owner, model, context) &&
+        (reasoning === "auto" || model.reasoningEfforts.includes(reasoning))) {
+        return {
+          providerId: stored.providerId,
+          model: stored.model,
+          reasoningEffort: reasoning,
+          source: "settings",
+        };
+      }
     }
+    const agent = await this.resolveAgentModelSelection("main", context);
+    if (agent) {
+      return {
+        providerId: agent.providerId,
+        model: agent.model,
+        reasoningEffort: agent.reasoningEffort,
+        source: "agent",
+        agentDefinitionId: agent.agentDefinitionId,
+        agentDefinitionRevision: agent.agentDefinitionRevision,
+      };
+    }
+    const eligible = catalog.flatMap((owner) =>
+      owner.models
+        .filter((model) => catalogModelAllowed(owner, model, context))
+        .map((model) => ({ owner, model })),
+    );
+    const { owner, model } = eligible[0] ?? {};
+    if (!owner || !model) return undefined;
+    return {
+      providerId: owner.id,
+      model: model.id,
+      reasoningEffort: "auto",
+      source: owner.source === "demo" ? "demo" : "catalog",
+    };
   }
 
   private async diagnoseProvidersInternal(): Promise<ProviderStatus[]> {
@@ -394,7 +661,26 @@ export class AriRuntime {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
     await this.store.purgeExpiredTemporaryThreads();
+    await this.syncRegisteredProviders();
   }
+}
+
+function catalogModelAllowed(
+  owner: SelectableModelCatalogEntry,
+  model: SelectableModelCatalogEntry["models"][number],
+  context: DispatchSelectionContext,
+): boolean {
+  return (!context.mode || model.modes.includes(context.mode)) &&
+    (!context.sensitivity || allowsSensitivity(owner.maxSensitivity, context.sensitivity));
+}
+
+function allowsSensitivity(maximum: Sensitivity, requested: Sensitivity): boolean {
+  const rank: Record<Sensitivity, number> = {
+    public: 0,
+    internal: 1,
+    confidential: 2,
+  };
+  return rank[requested] <= rank[maximum];
 }
 
 function delay(milliseconds: number) {
@@ -425,6 +711,8 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     requests: 0,
     measuredRequests: 0,
     unavailableRequests: 0,
+    costMeasuredRequests: 0,
+    costUnavailableRequests: 0,
     sources: [],
     inputTokens: 0,
     outputTokens: 0,
@@ -441,19 +729,28 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     sources.add(source);
     summary.requests += 1;
     const measured = source !== "unavailable";
+    const costMeasured = entry.costSource
+      ? entry.costSource !== "unavailable"
+      : entry.estimatedCostUsd > 0;
     if (measured) {
       summary.measuredRequests += 1;
       summary.inputTokens += entry.inputTokens;
       summary.outputTokens += entry.outputTokens;
       summary.totalTokens += entry.totalTokens;
-      summary.estimatedCostUsd += entry.estimatedCostUsd;
     } else {
       summary.unavailableRequests += 1;
+    }
+    if (costMeasured) {
+      summary.costMeasuredRequests += 1;
+      summary.estimatedCostUsd += entry.estimatedCostUsd;
+    } else {
+      summary.costUnavailableRequests += 1;
     }
     const provider = byProvider.get(entry.provider) ?? {
       provider: entry.provider,
       requests: 0,
       measuredRequests: 0,
+      costMeasuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
@@ -461,6 +758,9 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     if (measured) {
       provider.measuredRequests += 1;
       provider.totalTokens += entry.totalTokens;
+    }
+    if (costMeasured) {
+      provider.costMeasuredRequests += 1;
       provider.estimatedCostUsd += entry.estimatedCostUsd;
     }
     byProvider.set(entry.provider, provider);
@@ -470,6 +770,7 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
       model: entry.model,
       requests: 0,
       measuredRequests: 0,
+      costMeasuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
@@ -477,6 +778,9 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     if (measured) {
       model.measuredRequests += 1;
       model.totalTokens += entry.totalTokens;
+    }
+    if (costMeasured) {
+      model.costMeasuredRequests += 1;
       model.estimatedCostUsd += entry.estimatedCostUsd;
     }
     byModel.set(modelKey, model);
@@ -485,6 +789,7 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
       agentRole,
       requests: 0,
       measuredRequests: 0,
+      costMeasuredRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
@@ -492,6 +797,9 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     if (measured) {
       agent.measuredRequests += 1;
       agent.totalTokens += entry.totalTokens;
+    }
+    if (costMeasured) {
+      agent.costMeasuredRequests += 1;
       agent.estimatedCostUsd += entry.estimatedCostUsd;
     }
     byAgent.set(agentRole, agent);

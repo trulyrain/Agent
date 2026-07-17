@@ -6,7 +6,7 @@ import type {
 } from "@/core/registry";
 
 export interface PublicProviderConnection {
-  schemaVersion: 1;
+  schemaVersion: 2;
   id: string;
   revision: number;
   displayName: string;
@@ -20,6 +20,7 @@ export interface PublicProviderConnection {
   networkPolicy: ProviderConnection["networkPolicy"];
   discovery: ProviderConnection["discovery"];
   health: ProviderConnection["health"];
+  maxSensitivity: ProviderConnection["maxSensitivity"];
   credentialKind?: NonNullable<ProviderConnection["secretRef"]>["kind"];
   originConfigured: boolean;
   origin?: string;
@@ -37,7 +38,7 @@ export function toPublicProviderConnection(
   provider: ProviderConnection,
 ): PublicProviderConnection {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: provider.id,
     revision: provider.revision,
     displayName: provider.displayName,
@@ -51,6 +52,7 @@ export function toPublicProviderConnection(
     networkPolicy: provider.networkPolicy,
     discovery: provider.discovery,
     health: provider.health,
+    maxSensitivity: provider.maxSensitivity,
     ...(provider.secretRef ? { credentialKind: provider.secretRef.kind } : {}),
     originConfigured: Boolean(provider.baseUrl),
     ...(provider.baseUrl ? { origin: safeOrigin(provider.baseUrl) } : {}),

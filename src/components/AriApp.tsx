@@ -45,6 +45,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { ResolvedModelSelection, SelectableModelCatalogEntry } from "@/core/types";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { SettingsApp } from "./SettingsApp";
 import { ProjectWorkspaceSettings, WorkspaceFilesPanel } from "./WorkspaceFilesPanel";
@@ -166,6 +167,7 @@ interface ProviderUsageView {
   provider: string;
   requests: number;
   measuredRequests?: number;
+  costMeasuredRequests?: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -187,11 +189,16 @@ interface BootstrapState {
   messages: MessageView[];
   runs: RunView[];
   providers: ProviderView[];
+  /** Server-filtered models that can actually handle Main/Chat dispatch (plus explicit Demo mode only). */
+  modelCatalog: SelectableModelCatalogEntry[];
+  defaultModelSelection?: ResolvedModelSelection;
   settings?: SettingsView;
   usage?: {
     requests?: number;
     measuredRequests?: number;
     unavailableRequests?: number;
+    costMeasuredRequests?: number;
+    costUnavailableRequests?: number;
     sources?: Array<"provider_reported" | "cli_reported" | "estimated" | "unavailable">;
     inputTokens?: number;
     outputTokens?: number;
@@ -207,6 +214,7 @@ const emptyState: BootstrapState = {
   messages: [],
   runs: [],
   providers: [],
+  modelCatalog: [],
 };
 
 const terminalRunStatuses = new Set<RunStatus>([
@@ -364,6 +372,7 @@ export function AriApp() {
   const [projectName, setProjectName] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProjectId, setSearchProjectId] = useState("all");
   const [searchStatus, setSearchStatus] = useState<"active" | "archived" | "all">("active");
@@ -463,22 +472,54 @@ export function AriApp() {
   const visibleProjects = sidebarView === "archive"
     ? state.projects.filter((project) => project.status === "archived" || archivedThreadProjectIds.has(project.id)).sort(byPinnedAndUpdated)
     : activeProjects;
-  const selectableProviders = state.providers.filter((provider) => providerReady(provider) && provider.model);
+  // Diagnostics include environment compatibility adapters and unavailable providers.
+  // The composer deliberately consumes only the server-filtered execution catalog,
+  // then applies the active Project sensitivity and immutable thread mode.
+  const activeSensitivity = activeProject?.sensitivity ?? "internal";
+  const selectableProviders = state.modelCatalog
+    .map((provider) => ({
+      ...provider,
+      models: provider.models.filter((model) =>
+        catalogModelSupports(model, mode) &&
+        catalogAllowsSensitivity(provider.maxSensitivity, activeSensitivity)),
+    }))
+    .filter((provider) => provider.models.length > 0);
+  const catalogBlockedByContext = state.modelCatalog.length > 0 && selectableProviders.length === 0;
+  const serverDefaultSelection = state.defaultModelSelection;
+  const serverDefaultProvider = selectableProviders.find(
+    (provider) => provider.id === serverDefaultSelection?.providerId,
+  );
+  const serverDefaultModel = serverDefaultProvider?.models.find(
+    (model) => model.id === serverDefaultSelection?.model,
+  );
+  const fallbackProvider = selectableProviders[0];
+  const fallbackModel = fallbackProvider?.models[0];
+  const resolvedModelSelection: ResolvedModelSelection | undefined = serverDefaultProvider && serverDefaultModel
+    ? serverDefaultSelection
+    : fallbackProvider && fallbackModel
+      ? {
+          providerId: fallbackProvider.id,
+          model: fallbackModel.id,
+          reasoningEffort: "auto",
+          source: fallbackProvider.source === "demo" ? "demo" : "catalog",
+        }
+      : undefined;
   const selectedProvider = selectableProviders.find(
-    (provider) => provider.id === state.settings?.modelSelection?.providerId,
-  ) ?? selectableProviders[0];
-  const selectedProviderModels = selectedProvider
-    ? Array.from(new Set([...(selectedProvider.models ?? []), selectedProvider.model].filter(Boolean)))
-    : [];
-  const selectedModel = state.settings?.modelSelection?.model && selectedProviderModels.includes(state.settings.modelSelection.model)
-    ? state.settings.modelSelection.model
-    : selectedProvider?.model;
-  const selectedReasoningOptions = selectedProvider && selectedModel
-    ? selectedProvider.reasoningEfforts?.[selectedModel] ?? []
-    : [];
-  const selectedReasoningEffort = selectedReasoningOptions.includes(state.settings?.modelSelection?.reasoningEffort ?? "auto")
-    ? state.settings?.modelSelection?.reasoningEffort ?? "auto"
+    (provider) => provider.id === resolvedModelSelection?.providerId,
+  );
+  const selectedModel = selectedProvider?.models.find(
+    (model) => model.id === resolvedModelSelection?.model,
+  );
+  const selectedReasoningOptions = selectedModel?.reasoningEfforts ?? [];
+  const persistedReasoningEffort = resolvedModelSelection?.reasoningEffort ?? "auto";
+  const selectedReasoningEffort = persistedReasoningEffort === "auto"
+    || selectedReasoningOptions.includes(persistedReasoningEffort)
+    ? persistedReasoningEffort
     : "auto";
+  const hasModelSelection = Boolean(selectedProvider && selectedModel);
+  const visibleModelProviderId = modelProviderId && state.modelCatalog.some((provider) => provider.id === modelProviderId)
+    ? modelProviderId
+    : selectedProvider?.id ?? state.modelCatalog[0]?.id;
   const hasPendingChat = messages.some((message) => message.status === "pending" || message.status === "streaming");
 
   useEffect(() => {
@@ -543,6 +584,7 @@ export function AriApp() {
     [state.providers],
   );
   const hasMeasuredUsage = (state.usage?.measuredRequests ?? 0) > 0;
+  const hasMeasuredCost = (state.usage?.costMeasuredRequests ?? 0) > 0;
 
   const createThread = useCallback(async (targetMode = mode, temporary = false) => {
     if (!activeProjectId) throw new Error("먼저 프로젝트를 만들어 주세요.");
@@ -583,6 +625,13 @@ export function AriApp() {
     const content = composer.trim();
     if (!content || sending) return;
     const systemInfoRequested = mode === "chat" && requestsSystemInfo(content);
+    if (!systemInfoRequested && (!selectedProvider || !selectedModel)) {
+      setError("사용 가능한 모델을 선택하세요. 등록된 모델이 없다면 설정에서 모델 공급자를 먼저 연결하세요.");
+      setPermissionsOpen(false);
+      setModelsOpen(true);
+      setModelProviderId(selectableProviders[0]?.id);
+      return;
+    }
     const permission = state.settings?.localTools?.systemInfo ?? "ask";
     if (systemInfoRequested && permission === "deny") {
       setError("PC 정보 조회는 채팅 권한 설정에서 차단되어 있습니다.");
@@ -592,25 +641,34 @@ export function AriApp() {
       setPendingSystemApproval(true);
       return;
     }
+    const optimisticCreatedAt = new Date();
     setSending(true);
-    setSendingStartedAt(new Date().toISOString());
-    setClock(Date.now());
+    setSendingStartedAt(optimisticCreatedAt.toISOString());
+    setClock(optimisticCreatedAt.getTime());
     setError(undefined);
     setComposer("");
 
     try {
       const thread = activeThread && activeThread.mode === mode ? activeThread : await createThread(mode);
       const optimistic: MessageView = {
-        id: `optimistic-${Date.now()}`,
+        id: `optimistic-${optimisticCreatedAt.getTime()}`,
         threadId: thread.id,
         role: "user",
         content,
-        createdAt: new Date().toISOString(),
+        createdAt: optimisticCreatedAt.toISOString(),
       };
       setState((current) => ({ ...current, messages: [...current.messages, optimistic] }));
       await requestJson(`/api/threads/${thread.id}/messages`, {
         method: "POST",
-        body: JSON.stringify({ content, sensitivity: "normal", ...(toolApproval ? { toolApproval } : {}) }),
+        body: JSON.stringify({
+          content,
+          ...(toolApproval ? { toolApproval } : {}),
+          ...(!systemInfoRequested && selectedProvider && selectedModel ? {
+            preferredProvider: selectedProvider.id,
+            preferredModel: selectedModel.id,
+            reasoningEffort: selectedReasoningEffort,
+          } : {}),
+        }),
       });
       setActiveThreadId(thread.id);
       await loadState(true);
@@ -635,11 +693,13 @@ export function AriApp() {
     }
   }
 
-  async function setModelSelection(providerId?: string, model?: string, reasoningEffort?: ReasoningEffort) {
+  async function setModelSelection(providerId: string, modelId: string, reasoningEffort?: ReasoningEffort) {
     try {
       const provider = selectableProviders.find((item) => item.id === providerId);
-      const supported = provider && model ? provider.reasoningEfforts?.[model] ?? [] : [];
-      const previous = state.settings?.modelSelection?.reasoningEffort;
+      const model = provider?.models.find((item) => item.id === modelId);
+      if (!provider || !model) throw new Error("선택한 모델은 현재 사용 가능한 Registry catalog에 없습니다.");
+      const supported = model.reasoningEfforts;
+      const previous = resolvedModelSelection?.reasoningEffort;
       const nextReasoning = reasoningEffort ?? (
         previous && previous !== "auto" && supported.includes(previous)
           ? previous
@@ -647,10 +707,32 @@ export function AriApp() {
       );
       const result = await requestJson<{ settings: SettingsView }>("/api/settings", {
         method: "PATCH",
-        body: JSON.stringify({ modelSelection: { providerId, model, reasoningEffort: nextReasoning } }),
+        body: JSON.stringify({ modelSelection: { providerId, model: modelId, reasoningEffort: nextReasoning } }),
       });
-      setState((current) => ({ ...current, settings: result.settings }));
+      setState((current) => ({
+        ...current,
+        settings: result.settings,
+        defaultModelSelection: {
+          providerId,
+          model: modelId,
+          reasoningEffort: nextReasoning,
+          source: "settings",
+        },
+      }));
       setModelsOpen(false);
+    } catch (settingsError) {
+      setError(cleanError(settingsError));
+    }
+  }
+
+  async function restoreAgentDefaultModel() {
+    try {
+      await requestJson<{ settings: SettingsView }>("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ modelSelection: {} }),
+      });
+      setModelsOpen(false);
+      await loadState(true);
     } catch (settingsError) {
       setError(cleanError(settingsError));
     }
@@ -938,6 +1020,15 @@ export function AriApp() {
     setSidebarOpen(true);
   }
 
+  function closeSettings() {
+    if (settingsDirty && !window.confirm("저장하지 않은 설정 변경사항을 버리고 설정을 닫을까요?")) return;
+    setSettingsDirty(false);
+    setSettingsOpen(false);
+    // Registry mutations are committed independently from the general settings form.
+    // Refresh again on close so the composer never keeps an obsolete model catalog.
+    void loadState(true);
+  }
+
   function toggleInspector() {
     setInspectorView("run");
     setInspectorOpen((open) => {
@@ -1162,7 +1253,7 @@ export function AriApp() {
                     </div>
                     {message.status === "pending" || message.status === "streaming" ? (
                       <div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다 <time>{elapsedLabel(metadataText(message, "startedAt") ?? message.createdAt, clock)}</time></div>
-                    ) : <div className={`message-content ${message.status === "failed" ? "failed" : ""}`}>{message.content || message.error}</div>}
+                    ) : <div className={`message-content ${message.status === "failed" ? "failed" : ""}`}>{message.status === "failed" ? message.error || message.content : message.content || message.error}</div>}
                   </div>
                 </article>
               ))}
@@ -1220,47 +1311,90 @@ export function AriApp() {
                   <button
                     type="button"
                     className="composer-pill model-pill"
-                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); setModelProviderId(selectedProvider?.id ?? state.providers[0]?.id); }}
+                    onClick={() => { setModelsOpen((open) => !open); setPermissionsOpen(false); setModelProviderId(selectedProvider?.id ?? state.modelCatalog[0]?.id); }}
                     aria-expanded={modelsOpen}
                     aria-haspopup="menu"
-                  ><Bot size={15} /><span>{selectedModel ?? "자동 선택"}{selectedReasoningOptions.length > 0 ? ` · ${reasoningEffortLabels[selectedReasoningEffort]}` : ""}</span><ChevronDown size={14} /></button>
+                    title={selectedProvider && selectedModel ? `${resolvedModelSelection?.source === "agent" ? "Main Agent 기본 모델 · " : resolvedModelSelection?.source === "demo" ? "데모 · 실제 모델 호출 없음 · " : ""}${selectedProvider.label} / ${selectedModel.id}` : "등록된 모델을 선택하세요"}
+                  ><Bot size={15} /><span>{selectedModel ? `${resolvedModelSelection?.source === "agent" ? "Agent 기본 · " : resolvedModelSelection?.source === "demo" ? "데모 · " : ""}${selectedModel.label}` : "모델 선택 필요"}{selectedReasoningOptions.length > 0 ? ` · ${reasoningEffortLabels[selectedReasoningEffort]}` : ""}</span><ChevronDown size={14} /></button>
                   {modelsOpen && (
                     <div className="composer-popover model-popover" role="menu" aria-label="모델 설정">
-                      <div className="popover-title"><span>모델 제공자</span><small>{selectedProvider?.label ?? "자동 선택"}</small></div>
-                      <div className="model-options">
-                        {state.providers.map((provider) => {
-                          const ready = providerReady(provider) && Boolean(provider.model);
-                          return <button key={provider.id} type="button" className={`provider-choice ${provider.id === modelProviderId ? "selected" : ""} ${ready ? "" : "unavailable"}`} aria-disabled={!ready} onMouseEnter={() => setModelProviderId(provider.id)} onFocus={() => setModelProviderId(provider.id)} onClick={() => setModelProviderId(provider.id)}><span><strong>{provider.label}</strong><small>{ready ? "사용 가능" : providerStatusLabel(provider.status)}</small></span><ChevronRight size={16} /></button>;
+                      <div className="popover-title"><span>등록된 모델 공급자</span><small>{selectedProvider ? `${selectedProvider.label}${resolvedModelSelection?.source === "agent" ? " · Agent 기본" : ""}` : `${state.modelCatalog.length}개 등록`}</small></div>
+                      {state.modelCatalog.length > 0 ? <div className="model-options">
+                        {state.modelCatalog.map((provider) => {
+                          const compatible = selectableProviders.find((item) => item.id === provider.id)?.models.length ?? 0;
+                          const status = provider.source === "demo"
+                            ? "데모 응답 · 실제 모델 호출 없음"
+                            : compatible === provider.models.length
+                              ? `${provider.models.length}개 등록 모델 · 선택 가능`
+                              : compatible > 0
+                                ? `${compatible}/${provider.models.length}개 현재 선택 가능`
+                                : `등록됨 · 현재 정책에서 선택 불가`;
+                          return <button key={provider.id} type="button" className={`provider-choice ${provider.id === visibleModelProviderId ? "selected" : ""}`} onMouseEnter={() => setModelProviderId(provider.id)} onFocus={() => setModelProviderId(provider.id)} onClick={() => setModelProviderId(provider.id)}><span><strong>{provider.label}</strong><small>{status}</small></span><ChevronRight size={16} /></button>;
                         })}
-                        {state.providers.length === 0 && <p className="empty-list">서버에서 Provider 정보를 불러오지 못했습니다.</p>}
-                      </div>
-                      {modelProviderId && (() => {
-                        const provider = state.providers.find((item) => item.id === modelProviderId);
+                      </div> : <div className="model-unavailable" role="status">
+                        <p>등록되어 있고 연결 점검을 통과한 모델이 없습니다. 설정에서 모델 공급자를 연결하고 사용할 모델을 활성화하세요.</p>
+                        <button type="button" onClick={() => {
+                          setModelsOpen(false);
+                          setSettingsOpen(true);
+                        }}>모델 공급자 설정 열기</button>
+                      </div>}
+                      {catalogBlockedByContext && <div className="model-unavailable" role="status">
+                        <p>{`등록된 모델이 현재 ${mode === "work" ? "Work 실행 조건" : "Chat 실행 조건"} 또는 프로젝트 민감도(${activeSensitivity}) 정책을 충족하지 않습니다.`}</p>
+                        <button type="button" onClick={() => {
+                          setModelsOpen(false);
+                          if (activeProject) openProjectSettings(activeProject);
+                        }}>프로젝트 정책 확인</button>
+                      </div>}
+                      {visibleModelProviderId && (() => {
+                        const provider = state.modelCatalog.find((item) => item.id === visibleModelProviderId);
                         if (!provider) return null;
-                        const models = Array.from(new Set([...(provider.models ?? []), provider.model].filter(Boolean)));
-                        const ready = providerReady(provider) && Boolean(provider.model);
-                        const supportsChat = provider.roles?.includes("main") ?? true;
-                        return <div className="model-submenu"><div><strong>{provider.label}</strong><small>{ready ? supportsChat ? "사용 가능한 모델" : "전문 Agent 전용" : "서버 설정 필요"}</small></div>{ready ? models.map((model) => <button key={model} type="button" disabled={!supportsChat} className={provider.id === selectedProvider?.id && model === selectedModel ? "selected" : ""} onClick={() => void setModelSelection(provider.id, model)}><span>{model}</span>{provider.id === selectedProvider?.id && model === selectedModel && <Check size={16} />}</button>) : <div className="model-unavailable"><p>{provider.detail || "이 Provider가 서버에서 활성화되지 않았습니다."}</p><button type="button" onClick={() => { setModelsOpen(false); setSettingsOpen(true); }}>설정과 연결 상태 보기</button></div>}</div>;
+                        const compatibleCount = selectableProviders.find((item) => item.id === provider.id)?.models.length ?? 0;
+                        return <div className="model-submenu">
+                          <div>
+                            <strong>{provider.label}</strong>
+                            <small>{provider.source === "demo" ? "실제 모델을 호출하지 않습니다" : `${provider.models.length}개 등록 · ${compatibleCount}개 현재 선택 가능`}</small>
+                          </div>
+                          {provider.models.map((model) => {
+                            const unavailableReason = catalogModelUnavailableReason(provider, model, mode, activeSensitivity);
+                            const selected = provider.id === selectedProvider?.id && model.id === selectedModel?.id;
+                            return <button
+                              key={model.id}
+                              type="button"
+                              disabled={Boolean(unavailableReason)}
+                              className={selected ? "selected" : ""}
+                              title={unavailableReason ?? model.id}
+                              onClick={() => void setModelSelection(provider.id, model.id)}
+                            >
+                              <span className="model-item-copy">
+                                <strong>{model.label}</strong>
+                                <small>{unavailableReason ?? (provider.source === "demo"
+                                  ? "데모 응답 · 실제 모델 호출 없음"
+                                  : "선택 가능 · 실제 응답은 호출 시 확인")}</small>
+                              </span>
+                              {selected && <Check size={16} />}
+                            </button>;
+                          })}
+                        </div>;
                       })()}
                       <div className="reasoning-options" aria-label="추론 강도">
-                        <div className="popover-static-row"><span>추론 강도</span><small>{selectedReasoningOptions.length ? reasoningEffortLabels[selectedReasoningEffort] : "이 모델은 별도 설정 없음"}</small></div>
+                        <div className="popover-static-row"><span>추론 강도</span><small>{selectedModel ? selectedReasoningOptions.length ? reasoningEffortLabels[selectedReasoningEffort] : "이 모델은 별도 설정 없음" : "모델을 먼저 선택하세요"}</small></div>
                         {selectedReasoningOptions.length > 0 && <div className="reasoning-choice-list" role="group" aria-label="추론 강도 선택">
-                          {(["auto", ...selectedReasoningOptions] as ReasoningEffort[]).map((effort) => <button key={effort} type="button" className={selectedReasoningEffort === effort ? "selected" : ""} onClick={() => selectedProvider && selectedModel && void setModelSelection(selectedProvider.id, selectedModel, effort)}>{reasoningEffortLabels[effort]}{selectedReasoningEffort === effort && <Check size={14} />}</button>)}
+                          {(["auto", ...selectedReasoningOptions] as ReasoningEffort[]).map((effort) => <button key={effort} type="button" className={selectedReasoningEffort === effort ? "selected" : ""} onClick={() => selectedProvider && selectedModel && void setModelSelection(selectedProvider.id, selectedModel.id, effort)}>{reasoningEffortLabels[effort]}{selectedReasoningEffort === effort && <Check size={14} />}</button>)}
                         </div>}
                       </div>
                       <div className="popover-static-row"><span>속도</span><small>Provider 기본값 사용</small></div>
-                      {selectableProviders[0] ? <button type="button" className="popover-reset" onClick={() => void setModelSelection(selectableProviders[0].id, selectableProviders[0].model)}>기본값으로 재설정</button> : <button type="button" className="popover-reset" onClick={() => { setModelsOpen(false); setSettingsOpen(true); }}>모델 설정 안내 열기</button>}
+                      {selectableProviders[0]?.models[0] ? <button type="button" className="popover-reset" onClick={() => void restoreAgentDefaultModel()}>Main Agent/자동 기본값 사용</button> : <button type="button" className="popover-reset" onClick={() => { setModelsOpen(false); setSettingsOpen(true); }}>모델 공급자 설정 열기</button>}
                     </div>
                   )}
                 </div>
                 {mode === "work" && <span className="work-hint"><Waypoints size={14} /> 계획 승인 후 실행</span>}
               </div>
-              <button className="send-button" type="submit" disabled={loading || !activeProjectId || !composer.trim() || sending} aria-label={sending ? "응답 생성 중" : "메시지 보내기"}>
+              <button className="send-button" type="submit" disabled={loading || !activeProjectId || !composer.trim() || sending || (!hasModelSelection && !(mode === "chat" && requestsSystemInfo(composer.trim())))} aria-label={sending ? "응답 생성 중" : hasModelSelection ? "메시지 보내기" : "모델을 선택한 뒤 메시지 보내기"}>
                 {sending ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}
               </button>
             </div>
           </form>
-          <p className="composer-note">Ari는 실수할 수 있습니다. 외부 쓰기 도구는 현재 비활성화되어 있습니다.</p>
+          <p className="composer-note">{selectableProviders.length === 0 ? (catalogBlockedByContext ? `현재 ${mode === "work" ? "Work" : "Chat"}와 프로젝트 민감도(${activeSensitivity})에 허용된 등록 모델이 없습니다.` : "설정에서 사용 가능한 모델 공급자를 등록해야 대화를 시작할 수 있습니다.") : !hasModelSelection ? "등록된 공급자와 모델을 선택하세요." : resolvedModelSelection?.source === "demo" ? "데모 응답입니다. 실제 모델은 호출되지 않습니다." : resolvedModelSelection?.source === "agent" ? "Main Agent 설정의 기본 모델이 적용되었습니다. Ari는 실수할 수 있습니다." : "Ari는 실수할 수 있습니다. 외부 쓰기 도구는 현재 비활성화되어 있습니다."}</p>
         </div>
       </section>
 
@@ -1324,7 +1458,7 @@ export function AriApp() {
             <div><dt>입력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.inputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
             <div><dt>출력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.outputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
             <div><dt>전체 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.totalTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
-            <div><dt>API 비용</dt><dd>{hasMeasuredUsage ? `$${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}` : "측정 불가"}</dd></div>
+            <div><dt>API 비용</dt><dd>{hasMeasuredCost ? `$${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}` : "측정 불가"}</dd></div>
             <div><dt>측정 출처</dt><dd>{state.usage?.sources?.filter((source) => source !== "unavailable").join(", ") || "unavailable"}</dd></div>
           </dl>
           {(state.usage?.byProvider?.length ?? 0) > 0 && (
@@ -1334,7 +1468,7 @@ export function AriApp() {
                 <div className="usage-provider-row" key={entry.provider}>
                   <div><strong>{entry.provider}</strong><small>{entry.requests.toLocaleString()}회</small></div>
                   <span>{(entry.measuredRequests ?? 0) > 0 ? `${entry.totalTokens.toLocaleString()} tokens` : "측정 불가"}</span>
-                  <b>{(entry.measuredRequests ?? 0) > 0 ? `$${entry.estimatedCostUsd.toFixed(3)}` : "unavailable"}</b>
+                  <b>{(entry.costMeasuredRequests ?? 0) > 0 ? `$${entry.estimatedCostUsd.toFixed(3)}` : "측정 불가"}</b>
                 </div>
               ))}
             </div>
@@ -1496,13 +1630,52 @@ export function AriApp() {
         </AccessibleDialog>
       )}
       {settingsOpen && (
-        <AccessibleDialog title="Ari 설정" onClose={() => setSettingsOpen(false)} className="settings-dialog">
-          <button className="settings-dialog-close" type="button" onClick={() => setSettingsOpen(false)} aria-label="설정 닫기"><X size={19} /></button>
-          <SettingsApp embedded onSaved={() => void loadState(true)} />
+        <AccessibleDialog title="Ari 설정" onClose={closeSettings} className="settings-dialog">
+          <button className="settings-dialog-close" type="button" onClick={closeSettings} aria-label="설정 닫기"><X size={19} /></button>
+          <SettingsApp embedded onSaved={() => void loadState(true)} onDirtyChange={setSettingsDirty} />
         </AccessibleDialog>
       )}
     </main>
   );
+}
+
+function catalogModelSupports(
+  model: SelectableModelCatalogEntry["models"][number],
+  mode: "chat" | "work",
+) {
+  // The fallback keeps the UI safe during a rolling restart with an older
+  // bootstrap payload; old catalog entries were Chat-only by contract.
+  return (model.modes ?? ["chat"]).includes(mode);
+}
+
+function catalogAllowsSensitivity(
+  maximum: SelectableModelCatalogEntry["maxSensitivity"] | undefined,
+  requested: "public" | "internal" | "confidential",
+) {
+  const rank = { public: 0, internal: 1, confidential: 2 } as const;
+  return rank[requested] <= rank[maximum ?? "confidential"];
+}
+
+function catalogModelUnavailableReason(
+  provider: SelectableModelCatalogEntry,
+  model: SelectableModelCatalogEntry["models"][number],
+  mode: "chat" | "work",
+  sensitivity: "public" | "internal" | "confidential",
+) {
+  if (!catalogModelSupports(model, mode)) {
+    return mode === "work"
+      ? "Work에 필요한 기획·리서치·분석·검증·종합 역할을 모두 지원하지 않습니다."
+      : "현재 Chat 모드를 지원하지 않는 모델입니다.";
+  }
+  if (!catalogAllowsSensitivity(provider.maxSensitivity, sensitivity)) {
+    const labels = {
+      public: "공개(public)",
+      internal: "내부(internal)",
+      confidential: "기밀(confidential)",
+    } as const;
+    return `프로젝트는 ${labels[sensitivity]} 데이터지만 이 공급자는 ${labels[provider.maxSensitivity]} 데이터까지만 허용됩니다.`;
+  }
+  return undefined;
 }
 
 function permissionLabel(permission: "ask" | "auto" | "full" | "deny") {

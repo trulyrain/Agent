@@ -29,6 +29,13 @@ function Join-ProviderUrl([string] $Base, [string] $Path) {
   return "$($Base.TrimEnd('/'))/$($Path.TrimStart('/'))"
 }
 
+function Get-CodexApplication {
+  $candidate = Get-Command codex -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -match '\.(?:cmd|exe)$' } |
+    Select-Object -First 1
+  return $candidate.Source
+}
+
 $WorkspaceRoot = (New-Item -ItemType Directory -Path $WorkspaceRoot -Force).FullName
 $env:ARI_WORKSPACE_ROOT = $WorkspaceRoot
 
@@ -85,13 +92,14 @@ try {
   $env:LOCAL_LLM_MODEL = $Model
 
   if ($EnableCodex) {
-    if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
+    $codexExecutable = Get-CodexApplication
+    if ([string]::IsNullOrWhiteSpace($codexExecutable)) {
       throw "Codex CLI를 찾을 수 없습니다. -EnableCodex `$false로 실행하거나 Codex CLI를 설치하세요."
     }
     $previousPreference = $ErrorActionPreference
     try {
       $ErrorActionPreference = 'Continue'
-      $status = & codex login status 2>&1 | Out-String
+      $status = & $codexExecutable login status 2>&1 | Out-String
       $codexExitCode = $LASTEXITCODE
     } finally {
       $ErrorActionPreference = $previousPreference
@@ -100,7 +108,7 @@ try {
       throw "Codex CLI 로그인 상태를 확인하지 못했습니다. 'codex login' 후 다시 실행하세요."
     }
     $env:CODEX_WORKER_ENABLED = 'true'
-    $env:CODEX_EXECUTABLE = (Get-Command codex).Source
+    $env:CODEX_EXECUTABLE = $codexExecutable
     $env:CODEX_WORKSPACE_ROOT = $WorkspaceRoot
     # Current account-visible Codex model IDs; update this list after selecting models in `codex /model`.
     $env:CODEX_WORKER_MODELS = 'gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5,gpt-5.4,gpt-5.4-mini'

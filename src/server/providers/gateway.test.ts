@@ -58,6 +58,61 @@ class StreamingStubProvider extends StubProvider {
 }
 
 describe("ProviderGateway circuit breaker", () => {
+  it("isolates a thrown readiness check from healthy providers", async () => {
+    const broken = new StubProvider("broken-readiness", async () => response("broken-readiness"));
+    broken.readiness = async () => {
+      throw new Error("adapter readiness failed");
+    };
+    const healthy = new StubProvider("healthy-readiness", async () => response("healthy-readiness"));
+    const gateway = new ProviderGateway([broken, healthy]);
+
+    await expect(gateway.readiness()).resolves.toEqual([
+      {
+        id: "broken-readiness",
+        configured: false,
+        ready: false,
+        reason: "Provider readiness check failed.",
+      },
+      { id: "healthy-readiness", configured: true, ready: true },
+    ]);
+    await expect(gateway.complete("healthy-readiness", request)).resolves.toMatchObject({
+      provider: "healthy-readiness",
+    });
+  });
+
+  it("times out a hung readiness check without hiding healthy providers", async () => {
+    const hung = new StubProvider("hung-readiness", async () => response("hung-readiness"));
+    hung.readiness = async () => new Promise<ProviderReadiness>(() => undefined);
+    const healthy = new StubProvider("healthy-after-timeout", async () => response("healthy-after-timeout"));
+    const gateway = new ProviderGateway([hung, healthy], { readinessTimeoutMs: 10 });
+
+    await expect(gateway.readiness()).resolves.toEqual([
+      {
+        id: "hung-readiness",
+        configured: false,
+        ready: false,
+        reason: "Provider readiness check timed out.",
+      },
+      { id: "healthy-after-timeout", configured: true, ready: true },
+    ]);
+  });
+
+  it("rejects a model outside the adapter readiness catalog before invocation", async () => {
+    const provider = new StubProvider("catalog-guard", async () => response("catalog-guard"));
+    provider.readiness = async () => ({
+      id: provider.descriptor.id,
+      configured: true,
+      ready: true,
+      models: ["stub-model"],
+    });
+    const gateway = new ProviderGateway([provider]);
+
+    await expect(
+      gateway.complete("catalog-guard", { ...request, model: "unregistered-model" }),
+    ).rejects.toMatchObject({ code: "invalid_model" });
+    expect(provider.calls).toBe(0);
+  });
+
   it("opens one provider after three consecutive retryable provider failures", async () => {
     const failing = new StubProvider("failing", async () => {
       throw retryableFailure("failing");

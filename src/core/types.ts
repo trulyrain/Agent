@@ -34,6 +34,32 @@ export type ReasoningEffort =
   | "xhigh"
   | "max"
   | "ultra";
+
+export interface SelectableModelCatalogEntry {
+  id: string;
+  label: string;
+  ownerType: "provider" | "runtime";
+  kind: string;
+  source: "registered" | "demo";
+  /** Highest project sensitivity this adapter is allowed to receive. */
+  maxSensitivity: Sensitivity;
+  models: Array<{
+    id: string;
+    label: string;
+    reasoningEfforts: ReasoningEffort[];
+    /** Modes that pass both adapter-role and model-capability preflight. */
+    modes: RunMode[];
+  }>;
+}
+
+export interface ResolvedModelSelection {
+  providerId: string;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+  source: "settings" | "agent" | "catalog" | "demo";
+  agentDefinitionId?: string;
+  agentDefinitionRevision?: number;
+}
 export type ChatMessageRole = "system" | "user" | "assistant" | "tool";
 
 export interface ChatMessage {
@@ -51,6 +77,7 @@ export interface ModelUsage {
 }
 
 export type UsageSource = "provider_reported" | "cli_reported" | "estimated" | "unavailable";
+export type CostSource = "provider_reported" | "configured_estimate" | "unavailable";
 
 export interface ModelResponse {
   id: string;
@@ -60,6 +87,7 @@ export interface ModelResponse {
   finishReason: string;
   usage: ModelUsage;
   usageSource?: UsageSource;
+  costSource?: CostSource;
   raw?: unknown;
 }
 
@@ -232,6 +260,7 @@ export interface UsageEntry extends ModelUsage {
   agentRole?: Role;
   latencyMs?: number;
   source?: UsageSource;
+  costSource?: CostSource;
   createdAt: IsoDateTime;
 }
 

@@ -41,12 +41,14 @@ interface OpenAIModelsResponse {
 export class OpenAIResponsesProvider implements ModelProvider {
   readonly descriptor: ProviderDescriptor;
   private readonly config: ProviderEnvironment["openai"];
+  private readonly configuredModels: string[];
 
-  constructor(config: ProviderEnvironment["openai"]) {
+  constructor(config: ProviderEnvironment["openai"], identity: { id?: string; label?: string; models?: string[]; reasoningEfforts?: ProviderDescriptor["reasoningEfforts"] } = {}) {
     this.config = config;
+    this.configuredModels = identity.models?.length ? identity.models : [config.model];
     this.descriptor = {
-      id: "openai",
-      label: "OpenAI Responses",
+      id: identity.id ?? "openai",
+      label: identity.label ?? "OpenAI Responses",
       model: config.model,
       remote: true,
       costClass: 3,
@@ -64,6 +66,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
         verifier: 97,
         synthesizer: 97,
       },
+      reasoningEfforts: identity.reasoningEfforts,
     };
   }
 
@@ -90,7 +93,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: true,
-        models: [this.config.model],
+        models: this.configuredModels,
       };
     }
     try {
@@ -107,7 +110,7 @@ export class OpenAIResponsesProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: models.length === 0 || models.includes(this.config.model),
-        models: models.length ? models : [this.config.model],
+        models: models.length ? models : this.configuredModels,
       };
     } catch (error) {
       return {
@@ -161,6 +164,9 @@ export class OpenAIResponsesProvider implements ModelProvider {
           ...(request.temperature !== undefined
             ? { temperature: request.temperature }
             : {}),
+          ...(request.reasoningEffort && request.reasoningEffort !== "auto"
+            ? { reasoning: { effort: request.reasoningEffort } }
+            : {}),
           ...(textFormat ? { text: textFormat } : {}),
         }),
       },
@@ -192,6 +198,11 @@ export class OpenAIResponsesProvider implements ModelProvider {
         }),
       }),
       usageSource: body.usage ? "provider_reported" : "estimated",
+      costSource:
+        this.config.inputCostUsdPerMillion !== undefined &&
+        this.config.outputCostUsdPerMillion !== undefined
+          ? "configured_estimate"
+          : "unavailable",
       raw: body,
     });
   }

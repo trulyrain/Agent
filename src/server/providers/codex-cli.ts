@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
 import path from "node:path";
 
+import { spawnServerOwnedCli } from "../cli/server-owned-cli";
 import { childProcessEnvironment, redactText } from "../security";
 import { reasoningEffortsForModels } from "./reasoning";
 import type { ProviderEnvironment } from "./types";
+import type { ReasoningEffort } from "@/core/types";
 import {
   type CompleteRequest,
   type ModelProvider,
@@ -32,12 +33,15 @@ export class CodexCliProvider implements ModelProvider {
   private readonly config: ProviderEnvironment["codex"];
   private readonly workspaceRoot: string;
 
-  constructor(config: ProviderEnvironment["codex"]) {
+  constructor(
+    config: ProviderEnvironment["codex"],
+    identity: { id?: string; label?: string; reasoningEfforts?: Record<string, ReasoningEffort[]> } = {},
+  ) {
     this.config = config;
     this.workspaceRoot = path.resolve(config.workspaceRoot);
     this.descriptor = {
-      id: "codex",
-      label: "Codex CLI specialist",
+      id: identity.id ?? "codex",
+      label: identity.label ?? "Codex CLI specialist",
       model: config.model || config.models[0] || "codex-default",
       remote: true,
       costClass: 1,
@@ -49,7 +53,7 @@ export class CodexCliProvider implements ModelProvider {
         coder: 100,
         verifier: 94,
       },
-      reasoningEfforts: reasoningEffortsForModels("codex", config.models),
+      reasoningEfforts: identity.reasoningEfforts ?? reasoningEffortsForModels("codex", config.models),
     };
   }
 
@@ -126,7 +130,7 @@ export class CodexCliProvider implements ModelProvider {
         message: "CODEX_WORKER_MODEL contains unsupported characters.",
       });
     }
-    if (reasoningEffort && !reasoningEffortsForModels("codex", [model ?? this.descriptor.model])?.[model ?? this.descriptor.model]?.includes(reasoningEffort)) {
+    if (reasoningEffort && !this.descriptor.reasoningEfforts?.[model ?? this.descriptor.model]?.includes(reasoningEffort)) {
       throw new ProviderError({
         provider: this.descriptor.id,
         code: "unsupported_reasoning_effort",
@@ -281,32 +285,13 @@ function runProcess(options: {
   args: string[];
   cwd: string;
   timeoutMs: number;
-  input?: string;
   signal?: AbortSignal;
 }): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
-    const windowsWrapper = process.platform === "win32";
-    const command = windowsWrapper ? "powershell.exe" : options.executable;
-    const args = windowsWrapper
-      ? [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$a=ConvertFrom-Json $env:ARI_CODEX_ARGS; & $env:ARI_CODEX_EXE @a; exit $LASTEXITCODE",
-        ]
-      : options.args;
-    const child = spawn(command, args, {
+    const child = spawnServerOwnedCli("codex-cli", options.executable, options.args, {
       cwd: options.cwd,
-      env: windowsWrapper
-        ? childProcessEnvironment(process.env, {
-            ARI_CODEX_EXE: options.executable,
-            ARI_CODEX_ARGS: JSON.stringify(options.args),
-          })
-        : childProcessEnvironment(),
-      shell: false,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
+      env: childProcessEnvironment(),
+      environment: process.env,
     });
     let stdout = "";
     let stderr = "";
@@ -340,8 +325,6 @@ function runProcess(options: {
     child.on("close", (code) =>
       finish(() => resolve({ code: code ?? -1, stdout, stderr })),
     );
-    if (options.input !== undefined) child.stdin.end(options.input);
-    else child.stdin.end();
   });
 }
 

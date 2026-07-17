@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -140,6 +140,344 @@ describe("RegistryService", () => {
         (item) => item.id === environmentProvider.id,
       ),
     ).toMatchObject({ enabled: false, userDisabled: true });
+  });
+
+  it("defaults new user connections to internal and audits explicit policy updates across restart", async () => {
+    const { directory, store, service } = await fixture();
+    const provider = await service.createProvider({
+      displayName: "Policy provider",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      enabled: false,
+      networkPolicy: "local-only",
+      discovery: "configured",
+    });
+    const runtime = await service.createRuntime({
+      displayName: "Policy Runtime",
+      kind: "generic-cli",
+      enabled: false,
+      commandRef: "server-command:custom:policy",
+      supportedRoles: ["custom"],
+      capabilities: ["chat"],
+      workspaceMode: "none",
+      inputProtocol: "argv",
+      outputProtocol: "text",
+    });
+
+    expect(provider).toMatchObject({ schemaVersion: 2, maxSensitivity: "internal" });
+    expect(runtime).toMatchObject({ schemaVersion: 2, maxSensitivity: "internal" });
+    await service.updateProvider(provider.id, { maxSensitivity: "confidential" });
+    await service.updateRuntime(runtime.id, { maxSensitivity: "public" });
+
+    const beforeRestart = await store.registrySnapshot();
+    expect(beforeRestart.providerConnections.find((item) => item.id === provider.id))
+      .toMatchObject({ revision: 2, maxSensitivity: "confidential" });
+    expect(beforeRestart.runtimeProfiles.find((item) => item.id === runtime.id))
+      .toMatchObject({ revision: 2, maxSensitivity: "public" });
+    expect(beforeRestart.registryEvents.filter((event) =>
+      (event.entityId === provider.id || event.entityId === runtime.id) &&
+      event.changedFields.includes("maxSensitivity")))
+      .toHaveLength(2);
+
+    const restarted = new AriJsonStore({
+      dataDir: directory,
+      defaultProjectName: "Registry test",
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await restarted.initialize();
+    const afterRestart = await restarted.registrySnapshot();
+    expect(afterRestart.providerConnections.find((item) => item.id === provider.id))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "confidential" });
+    expect(afterRestart.runtimeProfiles.find((item) => item.id === runtime.id))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "public" });
+  });
+
+  it("persists an explicit sensitivity policy through the connection model sync contract", async () => {
+    const { store, service } = await fixture();
+    const providerId = "provider:user:sync-policy";
+    const runtimeId = "runtime:user:sync-policy";
+    await service.syncConnectionModels({
+      ownerType: "provider",
+      ownerId: providerId,
+      discoveredModels: [{
+        modelId: "sync-provider-model",
+        displayName: "Sync Provider Model",
+        reasoningEfforts: [],
+        capabilities: ["chat"],
+        reasoningSource: "provider",
+      }],
+      selectedModelIds: ["sync-provider-model"],
+      manualModelIds: [],
+      enabled: true,
+      providerCommit: {
+        createIfMissing: true,
+        displayName: "Sync policy provider",
+        kind: "openai-compatible",
+        baseUrl: "http://127.0.0.1:8080/v1",
+        networkPolicy: "local-only",
+        credentialConfigured: false,
+        maxSensitivity: "confidential",
+      },
+    });
+    await service.syncConnectionModels({
+      ownerType: "runtime",
+      ownerId: runtimeId,
+      discoveredModels: [{
+        modelId: "sync-runtime-model",
+        displayName: "Sync Runtime Model",
+        reasoningEfforts: ["medium"],
+        capabilities: ["chat", "json"],
+        reasoningSource: "provider",
+      }],
+      selectedModelIds: ["sync-runtime-model"],
+      manualModelIds: [],
+      enabled: true,
+      runtimeCommit: {
+        createIfMissing: true,
+        displayName: "Sync policy Runtime",
+        kind: "codex-cli",
+        maxSensitivity: "internal",
+      },
+    });
+
+    const snapshot = await store.registrySnapshot();
+    expect(snapshot.providerConnections.find((item) => item.id === providerId))
+      .toMatchObject({ schemaVersion: 2, maxSensitivity: "confidential" });
+    expect(snapshot.runtimeProfiles.find((item) => item.id === runtimeId))
+      .toMatchObject({ schemaVersion: 2, maxSensitivity: "internal" });
+    expect(snapshot.registryEvents.filter((event) =>
+      (event.entityId === providerId || event.entityId === runtimeId) &&
+      event.changedFields.includes("maxSensitivity")))
+      .toHaveLength(2);
+  });
+
+  it("migrates legacy user and environment sensitivity once and keeps the result after restart", async () => {
+    const { directory, store, service } = await fixture();
+    const provider = await service.createProvider({
+      displayName: "Legacy policy provider",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      enabled: false,
+      networkPolicy: "local-only",
+      discovery: "configured",
+      maxSensitivity: "confidential",
+    });
+    const runtime = await service.createRuntime({
+      displayName: "Legacy policy Runtime",
+      kind: "generic-cli",
+      enabled: false,
+      commandRef: "server-command:custom:legacy-policy",
+      supportedRoles: ["custom"],
+      capabilities: ["chat"],
+      workspaceMode: "none",
+      inputProtocol: "argv",
+      outputProtocol: "text",
+      maxSensitivity: "confidential",
+    });
+    const environmentProviderId = "provider:env:local";
+    const environmentRuntimeId = "runtime:env:codex";
+    const migratedIds = [provider.id, runtime.id, environmentProviderId, environmentRuntimeId];
+    await store.mutateRegistry((registry) => {
+      const records = [
+        registry.providerConnections.find((item) => item.id === provider.id)!,
+        registry.runtimeProfiles.find((item) => item.id === runtime.id)!,
+        registry.providerConnections.find((item) => item.id === environmentProviderId)!,
+        registry.runtimeProfiles.find((item) => item.id === environmentRuntimeId)!,
+      ];
+      for (const record of records) {
+        const legacy = record as unknown as {
+          schemaVersion: 1 | 2;
+          maxSensitivity?: "public" | "internal" | "confidential";
+        };
+        legacy.schemaVersion = 1;
+        delete legacy.maxSensitivity;
+      }
+    });
+
+    const restarted = new AriJsonStore({
+      dataDir: directory,
+      defaultProjectName: "Registry test",
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await restarted.initialize();
+    expect(restarted.lastMigrationBackupPath).toContain("registry-connection-v1-backup");
+    const backup = JSON.parse(
+      await readFile(restarted.lastMigrationBackupPath!, "utf8"),
+    ) as {
+      providerConnections: Array<{ id: string; schemaVersion: number; maxSensitivity?: string }>;
+      runtimeProfiles: Array<{ id: string; schemaVersion: number; maxSensitivity?: string }>;
+    };
+    expect(backup.providerConnections.find((item) => item.id === provider.id))
+      .toMatchObject({ schemaVersion: 1 });
+    expect(backup.providerConnections.find((item) => item.id === provider.id))
+      .not.toHaveProperty("maxSensitivity");
+    expect(backup.runtimeProfiles.find((item) => item.id === runtime.id))
+      .toMatchObject({ schemaVersion: 1 });
+    expect(backup.runtimeProfiles.find((item) => item.id === runtime.id))
+      .not.toHaveProperty("maxSensitivity");
+    const migrated = await restarted.registrySnapshot();
+    expect(migrated.providerConnections.find((item) => item.id === provider.id))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "internal" });
+    expect(migrated.runtimeProfiles.find((item) => item.id === runtime.id))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "internal" });
+    expect(migrated.providerConnections.find((item) => item.id === environmentProviderId))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "confidential" });
+    expect(migrated.runtimeProfiles.find((item) => item.id === environmentRuntimeId))
+      .toMatchObject({ schemaVersion: 2, revision: 2, maxSensitivity: "public" });
+    const migrationEvents = migrated.registryEvents.filter((event) =>
+      event.action === "versioned" && migratedIds.includes(event.entityId));
+    expect(migrationEvents).toHaveLength(4);
+    expect(migrationEvents.every((event) =>
+      event.changedFields.includes("schemaVersion") &&
+      event.changedFields.includes("maxSensitivity")))
+      .toBe(true);
+
+    const restartedAgain = new AriJsonStore({
+      dataDir: directory,
+      defaultProjectName: "Registry test",
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await restartedAgain.initialize();
+    expect(restartedAgain.lastMigrationBackupPath).toBeUndefined();
+    const roundTrip = await restartedAgain.registrySnapshot();
+    expect(roundTrip.providerConnections.find((item) => item.id === provider.id)?.revision).toBe(2);
+    expect(roundTrip.runtimeProfiles.find((item) => item.id === runtime.id)?.revision).toBe(2);
+    expect(roundTrip.registryEvents.filter((event) =>
+      event.action === "versioned" && migratedIds.includes(event.entityId)))
+      .toHaveLength(4);
+  });
+
+  it("rejects a manual Agent reasoning effort that its selected model does not support", async () => {
+    const { store, service } = await fixture();
+    const provider = await service.createProvider({
+      displayName: "Reasoning provider",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      enabled: true,
+      networkPolicy: "local-only",
+      discovery: "configured",
+    });
+    const model = await service.createModel({
+      ownerType: "provider",
+      ownerId: provider.id,
+      modelId: "reasoning-test-model",
+      displayName: "Reasoning test model",
+      enabled: true,
+      capabilities: ["chat"],
+      reasoningEfforts: ["low"],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
+    });
+
+    await expect(service.createAgent({
+      displayName: "Invalid reasoning Agent",
+      roles: ["custom"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "none",
+      defaultReasoning: "high",
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    })).rejects.toBeInstanceOf(StoreConflictError);
+  });
+
+  it("uses server-owned Runtime capabilities and rejects unsupported manual Agent roles", async () => {
+    const { store, service } = await fixture();
+    const runtime = await service.createRuntime({
+      displayName: "Codex test Runtime",
+      kind: "codex-cli",
+      enabled: true,
+      supportedRoles: ["custom"],
+      capabilities: ["workspace-write", "shell", "git"],
+      workspaceMode: "none",
+      inputProtocol: "stdin",
+      outputProtocol: "jsonl",
+    });
+    expect(runtime).toMatchObject({
+      supportedRoles: ["main", "coder", "verifier"],
+      capabilities: ["chat", "json", "tools", "workspace-read"],
+      workspaceMode: "scoped-folder",
+      inputProtocol: "argv",
+      outputProtocol: "text",
+    });
+    await store.mutateRegistry((registry) => {
+      registry.runtimeProfiles.find((item) => item.id === runtime.id)!.availability = "ready";
+    });
+    const model = await service.createModel({
+      ownerType: "runtime",
+      ownerId: runtime.id,
+      modelId: "codex-test-model",
+      enabled: true,
+      capabilities: ["chat", "tools"],
+      reasoningEfforts: ["low"],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
+    });
+    await expect(service.createAgent({
+      displayName: "Unsupported planner",
+      roles: ["planner"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [runtime.id],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "none",
+      defaultReasoning: "low",
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    })).rejects.toThrow("does not support every configured Agent role");
+  });
+
+  it("rejects a stale non-Chat model from manual Agent selection", async () => {
+    const { store, service } = await fixture();
+    const provider = await service.createProvider({
+      displayName: "Stale embedding provider",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      enabled: true,
+      networkPolicy: "local-only",
+      discovery: "endpoint",
+    });
+    const model = await service.createModel({
+      ownerType: "provider",
+      ownerId: provider.id,
+      modelId: "b200/bge-m3",
+      enabled: true,
+      capabilities: ["chat"],
+      reasoningEfforts: [],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.providerConnections.find((item) => item.id === provider.id)!.health = "ready";
+      registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
+    });
+
+    await expect(service.createAgent({
+      displayName: "Invalid embedding Agent",
+      roles: ["custom"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "none",
+      defaultReasoning: "auto",
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    })).rejects.toThrow("not a Chat response model");
   });
 
   it("rejects unsafe origins and raw credential-shaped API input", async () => {

@@ -12,10 +12,14 @@ import type {
 } from "@/core/registry";
 import {
   agentRoleSchema,
+  maxSensitivitySchema,
   modelCapabilitySchema,
   reasoningEffortSchema,
   runtimeCapabilitySchema,
 } from "@/core/registry";
+import { providerAdapterManifest, runtimeDispatchSupported } from "@/core/provider-manifests";
+import type { DiscoveredConnectionModel } from "./connection-discovery";
+import { isLikelyChatModel } from "./model-qualification";
 import { StoreConflictError, StoreNotFoundError, type AriJsonStore } from "../store";
 
 export const registryCollectionSchema = z.enum(["providers", "models", "runtimes", "agents"]);
@@ -32,6 +36,7 @@ export const providerCreateSchema = z
     enabled: z.boolean().default(false),
     networkPolicy: z.enum(["local-only", "fixed-origin", "allowlisted"]).default("fixed-origin"),
     discovery: z.enum(["endpoint", "configured", "unavailable"]).default("configured"),
+    maxSensitivity: maxSensitivitySchema.optional(),
   })
   .strict();
 
@@ -42,6 +47,7 @@ export const providerPatchSchema = z
     enabled: z.boolean().optional(),
     networkPolicy: z.enum(["local-only", "fixed-origin", "allowlisted"]).optional(),
     discovery: z.enum(["endpoint", "configured", "unavailable"]).optional(),
+    maxSensitivity: maxSensitivitySchema.optional(),
   })
   .strict()
   .refine(hasFields, "At least one provider field is required.");
@@ -71,13 +77,15 @@ export const modelPatchSchema = z
 export const runtimeCreateSchema = z
   .object({
     displayName: displayNameSchema,
+    kind: z.enum(["codex-cli", "gemini-cli", "claude-code-cli", "antigravity-cli", "generic-cli"]).optional(),
     enabled: z.boolean().default(false),
     commandRef: z.string().trim().regex(/^server-command:[a-z0-9:-]+$/).optional(),
-    supportedRoles: z.array(agentRoleSchema).min(1).max(30),
+    supportedRoles: z.array(agentRoleSchema).min(1).max(30).default(["custom"]),
     capabilities: z.array(runtimeCapabilitySchema).max(30).default(["chat"]),
     workspaceMode: z.enum(["none", "scoped-folder"]).default("none"),
     inputProtocol: z.enum(["argv", "stdin", "jsonl"]).default("argv"),
     outputProtocol: z.enum(["text", "json", "jsonl"]).default("text"),
+    maxSensitivity: maxSensitivitySchema.optional(),
   })
   .strict();
 
@@ -88,6 +96,7 @@ export const runtimePatchSchema = z
     supportedRoles: z.array(agentRoleSchema).min(1).max(30).optional(),
     capabilities: z.array(runtimeCapabilitySchema).max(30).optional(),
     workspaceMode: z.enum(["none", "scoped-folder"]).optional(),
+    maxSensitivity: maxSensitivitySchema.optional(),
   })
   .strict()
   .refine(hasFields, "At least one runtime field is required.");
@@ -99,6 +108,7 @@ export const agentCreateSchema = z
     enabled: z.boolean().default(true),
     allowedRuntimeIds: z.array(idSchema).max(100).default([]),
     allowedModelIds: z.array(idSchema).max(200).default([]),
+    selectionMode: z.enum(["auto", "manual"]).optional(),
     requiredCapabilities: z.array(modelCapabilitySchema).max(20).default(["chat"]),
     fallbackPolicy: z.enum(["none", "same-provider", "policy-routed"]).default("policy-routed"),
     defaultReasoning: reasoningEffortSchema.default("auto"),
@@ -124,6 +134,32 @@ export type RuntimePatchInput = z.infer<typeof runtimePatchSchema>;
 export type AgentCreateInput = z.infer<typeof agentCreateSchema>;
 export type AgentPatchInput = z.infer<typeof agentPatchSchema>;
 
+export interface ConnectionModelSyncInput {
+  ownerType: "provider" | "runtime";
+  ownerId: string;
+  discoveredModels: readonly DiscoveredConnectionModel[];
+  selectedModelIds: readonly string[];
+  manualModelIds: readonly string[];
+  enabled?: boolean;
+  version?: string;
+  providerCommit?: {
+    createIfMissing: boolean;
+    displayName: string;
+    kind: ProviderConnection["kind"];
+    baseUrl: string;
+    networkPolicy: ProviderConnection["networkPolicy"];
+    credentialConfigured: boolean;
+    secretReference?: string;
+    maxSensitivity?: ProviderConnection["maxSensitivity"];
+  };
+  runtimeCommit?: {
+    createIfMissing: boolean;
+    displayName: string;
+    kind: RuntimeProfile["kind"];
+    maxSensitivity?: RuntimeProfile["maxSensitivity"];
+  };
+}
+
 export class RegistryService {
   constructor(private readonly store: AriJsonStore) {}
 
@@ -136,7 +172,7 @@ export class RegistryService {
     const baseUrl = validateProviderUrl(input.kind, input.baseUrl);
     return this.store.mutateRegistry((registry) => {
       const provider: ProviderConnection = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         id: `provider:user:${randomUUID()}`,
         revision: 1,
         displayName: input.displayName,
@@ -148,6 +184,7 @@ export class RegistryService {
         networkPolicy: input.networkPolicy,
         discovery: input.discovery,
         health: "unknown",
+        maxSensitivity: input.maxSensitivity ?? "internal",
         createdAt: now,
         updatedAt: now,
       };
@@ -167,10 +204,41 @@ export class RegistryService {
       if (patch.baseUrl !== undefined) provider.baseUrl = validateProviderUrl(provider.kind, patch.baseUrl);
       if (patch.networkPolicy !== undefined) provider.networkPolicy = patch.networkPolicy;
       if (patch.discovery !== undefined) provider.discovery = patch.discovery;
+      if (patch.maxSensitivity !== undefined) provider.maxSensitivity = patch.maxSensitivity;
       applyEnabled(provider, patch.enabled);
+      if (patch.baseUrl !== undefined || patch.discovery !== undefined || patch.enabled === true) provider.health = "unknown";
       provider.revision += 1;
       provider.updatedAt = now;
       appendAudit(registry, "provider", id, actionForEnabled(patch.enabled), previousRevision, provider.revision, Object.keys(patch), now);
+      return provider;
+    });
+  }
+
+  async setProviderCredential(id: string, reference: string, configured: boolean) {
+    return this.store.mutateRegistry((registry) => {
+      const provider = required(registry.providerConnections, id, "Provider connection");
+      if (provider.managedBy !== "user") {
+        throw new StoreConflictError("Environment-managed credentials cannot be changed in Settings.");
+      }
+      const now = new Date().toISOString();
+      const previousRevision = provider.revision;
+      provider.secretConfigured = configured;
+      if (configured) provider.secretRef = { kind: "windows-dpapi", reference };
+      else delete provider.secretRef;
+      provider.health = "unknown";
+      provider.enabled = configured ? provider.enabled : false;
+      provider.revision += 1;
+      provider.updatedAt = now;
+      appendAudit(
+        registry,
+        "provider",
+        id,
+        "updated",
+        previousRevision,
+        provider.revision,
+        ["secretConfigured"],
+        now,
+      );
       return provider;
     });
   }
@@ -232,24 +300,203 @@ export class RegistryService {
     });
   }
 
+  async syncConnectionModels(input: ConnectionModelSyncInput) {
+    const selected = unique([...input.selectedModelIds, ...input.manualModelIds]);
+    const discovered = new Map(input.discoveredModels.map((model) => [model.modelId, model]));
+    const invalid = input.selectedModelIds.filter((modelId) => !discovered.has(modelId));
+    if (invalid.length) throw new StoreConflictError("Selected models must come from the server discovery result.");
+    const sensitivityRequested = input.ownerType === "provider"
+      ? input.providerCommit?.maxSensitivity !== undefined
+      : input.runtimeCommit?.maxSensitivity !== undefined;
+
+    return this.store.mutateRegistry((registry) => {
+      const now = new Date().toISOString();
+      let created = false;
+      let owner: ProviderConnection | RuntimeProfile;
+      if (input.ownerType === "provider") {
+        let provider = registry.providerConnections.find((item) => item.id === input.ownerId);
+        const commit = input.providerCommit;
+        if (!provider && commit?.createIfMissing) {
+          provider = {
+            schemaVersion: 2,
+            id: input.ownerId,
+            revision: 1,
+            displayName: commit.displayName,
+            enabled: false,
+            managedBy: "user",
+            kind: commit.kind,
+            baseUrl: validateProviderUrl(commit.kind, commit.baseUrl),
+            secretConfigured: commit.credentialConfigured,
+            ...(commit.secretReference ? { secretRef: { kind: "windows-dpapi" as const, reference: commit.secretReference } } : {}),
+            networkPolicy: commit.networkPolicy,
+            discovery: "endpoint",
+            health: "unknown",
+            maxSensitivity: commit.maxSensitivity ?? "internal",
+            createdAt: now,
+            updatedAt: now,
+          };
+          registry.providerConnections.push(provider);
+          created = true;
+        }
+        provider = provider ?? required(registry.providerConnections, input.ownerId, "Provider connection");
+        if (commit) {
+          if (provider.kind !== commit.kind) throw new StoreConflictError("A Provider connection kind cannot be changed in place.");
+          provider.displayName = commit.displayName;
+          provider.baseUrl = validateProviderUrl(commit.kind, commit.baseUrl);
+          provider.networkPolicy = commit.networkPolicy;
+          provider.discovery = "endpoint";
+          if (commit.maxSensitivity !== undefined) provider.maxSensitivity = commit.maxSensitivity;
+          provider.secretConfigured = commit.credentialConfigured;
+          if (commit.secretReference) provider.secretRef = { kind: "windows-dpapi", reference: commit.secretReference };
+          else delete provider.secretRef;
+        }
+        owner = provider;
+      } else {
+        let runtime = registry.runtimeProfiles.find((item) => item.id === input.ownerId);
+        const commit = input.runtimeCommit;
+        if (!runtime && commit?.createIfMissing) {
+          const manifest = providerAdapterManifest(commit.kind);
+          const preset = manifest?.runtimePreset;
+          if (!preset || !manifest?.commandRef) throw new StoreConflictError("The Runtime adapter manifest is unavailable.");
+          runtime = {
+            schemaVersion: 2,
+            id: input.ownerId,
+            revision: 1,
+            displayName: commit.displayName,
+            enabled: false,
+            managedBy: "user",
+            kind: commit.kind,
+            commandRef: manifest.commandRef,
+            availability: "unavailable",
+            supportedRoles: unique(preset.supportedRoles),
+            capabilities: unique(preset.capabilities),
+            workspaceMode: preset.workspaceMode,
+            inputProtocol: preset.inputProtocol,
+            outputProtocol: preset.outputProtocol,
+            maxSensitivity: commit.maxSensitivity ?? "internal",
+            createdAt: now,
+            updatedAt: now,
+          };
+          registry.runtimeProfiles.push(runtime);
+          created = true;
+        }
+        runtime = runtime ?? required(registry.runtimeProfiles, input.ownerId, "Runtime profile");
+        if (commit) {
+          if (runtime.kind !== commit.kind) throw new StoreConflictError("A Runtime kind cannot be changed in place.");
+          runtime.displayName = commit.displayName;
+          if (commit.maxSensitivity !== undefined) runtime.maxSensitivity = commit.maxSensitivity;
+        }
+        owner = runtime;
+      }
+      if (owner.managedBy !== "user" || owner.userDisabled) {
+        throw new StoreConflictError("Only an active user-managed connection can synchronize models.");
+      }
+
+      const owned = registry.modelProfiles.filter((model) => input.ownerType === "provider"
+        ? model.providerConnectionId === input.ownerId
+        : model.runtimeProfileId === input.ownerId);
+      const affectedModelIds = owned
+        .filter((model) => !selected.includes(model.modelId) || input.enabled === false)
+        .map((model) => model.id);
+      const dependentAgents = currentEnabledAgentsUsingModels(registry, affectedModelIds);
+      if (dependentAgents.length) {
+        throw new StoreConflictError(`이 변경은 활성 Agent(${dependentAgents.slice(0, 3).map((agent) => agent.displayName).join(", ")})가 사용하는 모델을 비활성화합니다. 먼저 Agent 모델 정책을 변경하거나 Agent를 끄세요.`);
+      }
+      for (const modelId of selected) {
+        const metadata = discovered.get(modelId);
+        const existing = owned.find((model) => model.modelId === modelId);
+        if (existing) {
+          const previousRevision = existing.revision;
+          existing.displayName = metadata?.displayName ?? modelId;
+          existing.capabilities = unique(metadata?.capabilities ?? ["chat"]);
+          existing.reasoningEfforts = unique(metadata?.reasoningEfforts ?? []);
+          existing.availability = metadata ? "verified" : "configured";
+          existing.enabled = true;
+          existing.userDisabled = false;
+          existing.revision += 1;
+          existing.updatedAt = now;
+          appendAudit(registry, "model", existing.id, "enabled", previousRevision, existing.revision, ["discovery-sync"], now);
+          continue;
+        }
+        const model: ModelProfile = {
+          schemaVersion: 1,
+          id: `model:user:${randomUUID()}`,
+          revision: 1,
+          displayName: metadata?.displayName ?? modelId,
+          enabled: true,
+          managedBy: "user",
+          ...(input.ownerType === "provider"
+            ? { providerConnectionId: input.ownerId }
+            : { runtimeProfileId: input.ownerId }),
+          modelId,
+          capabilities: unique(metadata?.capabilities ?? ["chat"]),
+          reasoningEfforts: unique(metadata?.reasoningEfforts ?? []),
+          contextWindowSource: "unknown",
+          availability: metadata ? "verified" : "configured",
+          usageSource: "unavailable",
+          createdAt: now,
+          updatedAt: now,
+        };
+        registry.modelProfiles.push(model);
+        appendAudit(registry, "model", model.id, "created", undefined, 1, ["discovery-sync"], now);
+      }
+      for (const existing of owned.filter((model) => !selected.includes(model.modelId))) {
+        if (!existing.enabled && existing.availability === "unavailable") continue;
+        const previousRevision = existing.revision;
+        existing.enabled = false;
+        existing.userDisabled = true;
+        existing.availability = "unavailable";
+        existing.revision += 1;
+        existing.updatedAt = now;
+        appendAudit(registry, "model", existing.id, "disabled", previousRevision, existing.revision, ["discovery-sync"], now);
+      }
+
+      const previousRevision = created ? undefined : owner.revision;
+      owner.enabled = (input.enabled ?? true) && selected.length > 0;
+      owner.userDisabled = false;
+      if (input.ownerType === "provider") owner.health = "ready";
+      else {
+        owner.availability = "ready";
+        if (input.version) owner.version = input.version;
+      }
+      if (!created) owner.revision += 1;
+      owner.updatedAt = now;
+      appendAudit(
+        registry,
+        input.ownerType,
+        owner.id,
+        created ? "created" : "updated",
+        previousRevision,
+        owner.revision,
+        created || sensitivityRequested
+          ? ["model-sync", "maxSensitivity"]
+          : ["model-sync"],
+        now,
+      );
+    });
+  }
+
   async createRuntime(input: RuntimeCreateInput) {
     const now = new Date().toISOString();
     return this.store.mutateRegistry((registry) => {
+      const kind = input.kind ?? "generic-cli";
+      const preset = providerAdapterManifest(kind)?.runtimePreset;
       const runtime: RuntimeProfile = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         id: `runtime:user:${randomUUID()}`,
         revision: 1,
         displayName: input.displayName,
         enabled: input.enabled,
         managedBy: "user",
-        kind: "generic-cli",
-        commandRef: input.commandRef,
+        kind,
+        commandRef: preset ? providerAdapterManifest(kind)?.commandRef : input.commandRef,
         availability: "unavailable",
-        supportedRoles: unique(input.supportedRoles),
-        capabilities: unique(input.capabilities),
-        workspaceMode: input.workspaceMode,
-        inputProtocol: input.inputProtocol,
-        outputProtocol: input.outputProtocol,
+        supportedRoles: unique(preset?.supportedRoles ?? input.supportedRoles),
+        capabilities: unique(preset?.capabilities ?? input.capabilities),
+        workspaceMode: preset?.workspaceMode ?? input.workspaceMode,
+        inputProtocol: preset?.inputProtocol ?? input.inputProtocol,
+        outputProtocol: preset?.outputProtocol ?? input.outputProtocol,
+        maxSensitivity: input.maxSensitivity ?? "internal",
         createdAt: now,
         updatedAt: now,
       };
@@ -263,12 +510,19 @@ export class RegistryService {
     return this.store.mutateRegistry((registry) => {
       const runtime = required(registry.runtimeProfiles, id, "Runtime profile");
       assertMutableFields(runtime, patch, ["enabled"]);
+      if (
+        providerAdapterManifest(runtime.kind) &&
+        Object.keys(patch).some((key) => key !== "displayName" && key !== "enabled" && key !== "maxSensitivity")
+      ) {
+        throw new StoreConflictError("Built-in Runtime capabilities are owned by the server adapter manifest.");
+      }
       const now = new Date().toISOString();
       const previousRevision = runtime.revision;
       if (patch.displayName !== undefined) runtime.displayName = patch.displayName;
       if (patch.supportedRoles !== undefined) runtime.supportedRoles = unique(patch.supportedRoles);
       if (patch.capabilities !== undefined) runtime.capabilities = unique(patch.capabilities);
       if (patch.workspaceMode !== undefined) runtime.workspaceMode = patch.workspaceMode;
+      if (patch.maxSensitivity !== undefined) runtime.maxSensitivity = patch.maxSensitivity;
       applyEnabled(runtime, patch.enabled);
       runtime.revision += 1;
       runtime.updatedAt = now;
@@ -280,6 +534,15 @@ export class RegistryService {
   async createAgent(input: AgentCreateInput) {
     const now = new Date().toISOString();
     return this.store.mutateRegistry((registry) => {
+      validateAgentSelection(
+        registry,
+        input.selectionMode ?? "auto",
+        input.roles,
+        input.allowedRuntimeIds,
+        input.allowedModelIds,
+        input.requiredCapabilities,
+        input.defaultReasoning,
+      );
       validateAgentReferences(registry, input.allowedRuntimeIds, input.allowedModelIds);
       const familyId = `agent:user:${randomUUID()}`;
       const agent = userAgentDefinition(familyId, 1, input, now);
@@ -304,6 +567,15 @@ export class RegistryService {
         return current;
       }
       const nextInput = agentInputFrom(current, patch);
+      validateAgentSelection(
+        registry,
+        nextInput.selectionMode ?? "auto",
+        nextInput.roles,
+        nextInput.allowedRuntimeIds,
+        nextInput.allowedModelIds,
+        nextInput.requiredCapabilities,
+        nextInput.defaultReasoning,
+      );
       validateAgentReferences(registry, nextInput.allowedRuntimeIds, nextInput.allowedModelIds);
       const now = new Date().toISOString();
       const nextRevision = current.revision + 1;
@@ -324,6 +596,17 @@ export class RegistryService {
       if (record.managedBy !== "user") {
         throw new StoreConflictError("Environment and system registry records cannot be deleted.");
       }
+      const affectedModelIds = collection === "providers"
+        ? registry.modelProfiles.filter((model) => model.providerConnectionId === id).map((model) => model.id)
+        : collection === "runtimes"
+          ? registry.modelProfiles.filter((model) => model.runtimeProfileId === id).map((model) => model.id)
+          : collection === "models"
+            ? [id]
+            : [];
+      const dependentAgents = currentEnabledAgentsUsingModels(registry, affectedModelIds).filter((agent) => agent.id !== id);
+      if (dependentAgents.length) {
+        throw new StoreConflictError(`이 연결은 활성 Agent(${dependentAgents.slice(0, 3).map((agent) => agent.displayName).join(", ")})에서 사용 중입니다. 먼저 Agent 모델 정책을 변경하거나 Agent를 끄세요.`);
+      }
       const now = new Date().toISOString();
       const previousRevision = record.revision;
       record.enabled = false;
@@ -337,6 +620,15 @@ export class RegistryService {
       return record;
     });
   }
+}
+
+function currentEnabledAgentsUsingModels(registry: RegistryCollections, modelIds: readonly string[]) {
+  if (!modelIds.length) return [];
+  const ids = new Set(modelIds);
+  return registry.agentDefinitions.filter((agent) => agent.isCurrent
+    && agent.enabled
+    && !agent.userDisabled
+    && agent.modelSelector.allowedModelIds.some((modelId) => ids.has(modelId)));
 }
 
 type MutableRegistryRecord = {
@@ -393,6 +685,65 @@ function validateAgentReferences(
   for (const id of modelIds) required(registry.modelProfiles, id, "Model profile");
 }
 
+function validateAgentSelection(
+  registry: RegistryCollections,
+  mode: NonNullable<AgentCreateInput["selectionMode"]>,
+  roles: readonly AgentCreateInput["roles"][number][],
+  runtimeIds: readonly string[],
+  modelIds: readonly string[],
+  requiredCapabilities: readonly AgentCreateInput["requiredCapabilities"][number][],
+  defaultReasoning: AgentCreateInput["defaultReasoning"],
+) {
+  if (mode === "manual" && modelIds.length !== 1) {
+    throw new StoreConflictError("Manual Agent selection requires exactly one model.");
+  }
+  if (mode !== "manual") return;
+  const model = required(registry.modelProfiles, modelIds[0]!, "Model profile");
+  if (!model.enabled || model.userDisabled) throw new StoreConflictError("The selected Agent model is not enabled.");
+  if (model.availability !== "verified") {
+    throw new StoreConflictError("The selected Agent model has not passed catalog verification.");
+  }
+  const modelOwnerKind = model.providerConnectionId
+    ? required(registry.providerConnections, model.providerConnectionId, "Provider connection").kind
+    : model.runtimeProfileId
+      ? required(registry.runtimeProfiles, model.runtimeProfileId, "Runtime profile").kind
+      : "unknown";
+  if (!isLikelyChatModel(modelOwnerKind, model.modelId)) {
+    throw new StoreConflictError("The selected Agent model is not a Chat response model.");
+  }
+  const missingModelCapabilities = requiredCapabilities.filter((capability) => !model.capabilities.includes(capability));
+  if (missingModelCapabilities.length) {
+    throw new StoreConflictError("The selected Agent model does not provide all required capabilities.");
+  }
+  if (model.runtimeProfileId && (runtimeIds.length !== 1 || runtimeIds[0] !== model.runtimeProfileId)) {
+    throw new StoreConflictError("The selected Agent model does not belong to the selected Runtime.");
+  }
+  if (model.runtimeProfileId) {
+    const runtime = required(registry.runtimeProfiles, model.runtimeProfileId, "Runtime profile");
+    if (!runtime.enabled || runtime.userDisabled || runtime.availability !== "ready") {
+      throw new StoreConflictError("The selected Agent Runtime is not ready.");
+    }
+    if (!runtimeDispatchSupported(runtime.kind)) {
+      throw new StoreConflictError("The selected Agent Runtime is registered for diagnostics only and cannot dispatch yet.");
+    }
+    if (roles.some((role) => !runtime.supportedRoles.includes(role))) {
+      throw new StoreConflictError("The selected Agent Runtime does not support every configured Agent role.");
+    }
+  }
+  if (model.providerConnectionId && runtimeIds.length) {
+    throw new StoreConflictError("A direct Provider model cannot be combined with a CLI Runtime.");
+  }
+  if (model.providerConnectionId) {
+    const provider = required(registry.providerConnections, model.providerConnectionId, "Provider connection");
+    if (!provider.enabled || provider.userDisabled || provider.health !== "ready") {
+      throw new StoreConflictError("The selected Agent Provider is not ready.");
+    }
+  }
+  if (defaultReasoning !== "auto" && !model.reasoningEfforts.includes(defaultReasoning)) {
+    throw new StoreConflictError("The selected reasoning effort is not supported by the Agent model.");
+  }
+}
+
 function userAgentDefinition(
   familyId: string,
   revision: number,
@@ -401,7 +752,7 @@ function userAgentDefinition(
 ): AgentDefinition {
   const id = `${familyId}:v${revision}`;
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id,
     familyId,
     isCurrent: true,
@@ -419,6 +770,7 @@ function userAgentDefinition(
       allowedKinds: [],
     },
     modelSelector: {
+      mode: input.selectionMode ?? "auto",
       allowedModelIds: unique(input.allowedModelIds),
       requiredCapabilities: unique(input.requiredCapabilities),
       fallbackPolicy: input.fallbackPolicy,
@@ -442,6 +794,7 @@ function agentInputFrom(current: AgentDefinition, patch: AgentPatchInput): Agent
     enabled: patch.enabled ?? current.enabled,
     allowedRuntimeIds: patch.allowedRuntimeIds ?? current.runtimeSelector.allowedRuntimeIds,
     allowedModelIds: patch.allowedModelIds ?? current.modelSelector.allowedModelIds,
+    selectionMode: patch.selectionMode ?? current.modelSelector.mode ?? (current.modelSelector.allowedModelIds.length === 1 ? "manual" : "auto"),
     requiredCapabilities:
       patch.requiredCapabilities ?? current.modelSelector.requiredCapabilities,
     fallbackPolicy: patch.fallbackPolicy ?? current.modelSelector.fallbackPolicy,
@@ -489,7 +842,7 @@ function appendAudit(
   });
 }
 
-function validateProviderUrl(kind: ProviderConnection["kind"], value: string): string {
+export function validateProviderUrl(kind: ProviderConnection["kind"], value: string): string {
   let parsed: URL;
   try {
     parsed = new URL(value);

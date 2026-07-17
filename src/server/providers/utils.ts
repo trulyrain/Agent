@@ -1,4 +1,11 @@
-import type { ChatMessage, ModelResponse, ModelUsage, ProviderId, UsageSource } from "./types";
+import type {
+  ChatMessage,
+  CostSource,
+  ModelResponse,
+  ModelUsage,
+  ProviderId,
+  UsageSource,
+} from "./types";
 import { redactText } from "../security";
 import { ProviderError } from "./types";
 
@@ -67,6 +74,7 @@ export function makeResponse(options: {
   finishReason?: string;
   usage?: ModelUsage;
   usageSource?: UsageSource;
+  costSource?: CostSource;
   raw?: unknown;
 }): ModelResponse {
   return {
@@ -77,6 +85,7 @@ export function makeResponse(options: {
     finishReason: options.finishReason || "stop",
     usage: options.usage || emptyUsage(),
     usageSource: options.usageSource ?? "unavailable",
+    costSource: options.costSource ?? "unavailable",
     raw: options.raw,
   };
 }

@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  CostSource,
   ModelResponse,
   ModelUsage,
   ProviderReadiness,
@@ -154,6 +155,7 @@ export class ProviderError extends Error {
 
 export type {
   ChatMessage,
+  CostSource,
   ModelResponse,
   ModelUsage,
   ProviderReadiness,

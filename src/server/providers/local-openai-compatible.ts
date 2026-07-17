@@ -1,4 +1,4 @@
-import type { ProviderEnvironment } from "./types";
+import type { Sensitivity } from "@/core/types";
 import { validateProviderBaseUrl } from "../security";
 import {
   ALL_ROLES,
@@ -6,6 +6,7 @@ import {
   type ModelProvider,
   type ProviderDescriptor,
   ProviderError,
+  type ProviderEnvironment,
   type ProviderReadiness,
 } from "./types";
 import {
@@ -39,16 +40,19 @@ interface ModelsResponse {
 export class LocalOpenAICompatibleProvider implements ModelProvider {
   readonly descriptor: ProviderDescriptor;
   private readonly config: ProviderEnvironment["local"];
+  private readonly configuredModels: string[];
 
-  constructor(config: ProviderEnvironment["local"]) {
+  constructor(config: ProviderEnvironment["local"], identity: { id?: string; label?: string; models?: string[]; reasoningEfforts?: ProviderDescriptor["reasoningEfforts"]; maxSensitivity?: Sensitivity } = {}) {
     this.config = config;
+    this.configuredModels = identity.models?.length ? identity.models : [config.model];
+    const remote = validateProviderBaseUrl(config.baseUrl, "local").remote;
     this.descriptor = {
-      id: "local",
-      label: "Local LLM",
+      id: identity.id ?? "local",
+      label: identity.label ?? "Local LLM",
       model: config.model,
-      remote: validateProviderBaseUrl(config.baseUrl, "local").remote,
+      remote,
       costClass: 0,
-      maxSensitivity: "confidential",
+      maxSensitivity: identity.maxSensitivity ?? "confidential",
       capabilities: new Set(["text", "json", "streaming"]),
       roles: new Set(ALL_ROLES),
       qualityByRole: {
@@ -60,6 +64,7 @@ export class LocalOpenAICompatibleProvider implements ModelProvider {
         verifier: 57,
         synthesizer: 66,
       },
+      reasoningEfforts: identity.reasoningEfforts,
     };
   }
 
@@ -94,7 +99,7 @@ export class LocalOpenAICompatibleProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: true,
-        models: [this.config.model],
+        models: this.configuredModels,
       };
     }
 
@@ -114,7 +119,7 @@ export class LocalOpenAICompatibleProvider implements ModelProvider {
         configured: true,
         ready: available,
         reason: available ? undefined : `Configured local model '${this.config.model}' was not listed.`,
-        models: models.length ? models : [this.config.model],
+        models: models.length ? models : this.configuredModels,
       };
     } catch (error) {
       return {

@@ -4,11 +4,11 @@
 
 ## 현재 임무
 
-- Terra Phase 1과 `agent-cloud-ac01` tag를 기준선으로 보존하고, 현재 구현 범위는 `docs/agent-cloud/provider-agent-orchestration-plan.md`의 **AC-02A Agent Host와 durable store**다.
-- 작업 순서와 완료 조건은 `docs/agent-cloud/work-breakdown.md`와 `docs/agent-cloud/acceptance-matrix.md`를 따른다.
-- 순서는 `Host/RPC contract -> SQLite WAL/schema/migration -> sole-writer lease/outbox/idempotency -> Gateway/recovery`다. 앞 단계 acceptance를 충족하지 못하면 다음 단계를 시작하지 않는다.
-- AC-01의 Registry/workspace/file browser 계약을 유지하면서 서버 실행 수명과 새 durable state를 별도 Agent Host로 옮기는 strangler 전환을 허용한다.
-- AC-02B secret store/Provider Controller, AC-02C wizard, AC-02D immutable Chat/Work dispatch, AC-03 PTY/CLI, 파일 write/delete/upload, Git worktree 생성, 원격 Forge write는 시작하지 않는다.
+- Terra Phase 1, `agent-cloud-ac01`, `agent-cloud-ac02a` tag를 기준선으로 보존하고, 현재 구현 범위는 `docs/agent-cloud/provider-agent-settings-spec.md`의 **Provider/Runtime 등록·편집과 Agent 모델 정책 설정**이다.
+- 작업 순서는 `타입 계약 -> 안전한 인증/진단 -> Provider wizard/편집 -> Agent editor -> 실제 선택 경로 검증`이다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
+- AC-01의 Registry/workspace/file browser와 AC-02A Agent Host/durable state 계약을 유지한다. 환경변수 seed는 읽기 전용 호환 항목으로 분리하고, 사용자가 직접 등록한 연결과 혼동시키지 않는다.
+- 외부 API 연결은 raw credential을 Registry/JSON/응답에 넣지 않고 OS 계정에 묶인 encrypted secret store가 준비된 경우에만 입력·교체를 허용한다. CLI 연결은 서버에서 설치·로그인 상태를 진단하고 자격증명을 복제하지 않는다.
+- AC-02D immutable Chat/Work dispatch, AC-03 PTY/대화형 CLI 로그인, 파일 write/delete/upload, Git worktree 생성, 원격 Forge write는 자동으로 시작하지 않는다.
 - 실제 키 폐기·발급, CLI 로그인, 외부 Provider/Forge의 상태 변경은 사용자가 수행하거나 명시적으로 승인해야 하는 외부 선행 조건이다. 이를 완료했다고 추정하지 않는다.
 
 ## 먼저 읽을 문서
@@ -31,7 +31,7 @@
 - 시작과 종료 때 `git status --short --branch`를 확인한다. 기존 사용자 변경을 보존하고 관계없는 파일을 고치지 않는다.
 - `git reset --hard`, `git clean`, 기존 변경을 버리는 checkout, 무관한 대량 포맷은 금지한다.
 - 실제 `data/ari.json`이나 사용자의 `storage/workspaces`로 migration/E2E를 시험하지 않는다. 테스트별 임시 디렉터리와 Demo 모드를 사용한다.
-- 새 runtime 의존성, 네트워크 접근, browser binary, native/install script가 필요하면 목적과 위험을 먼저 보고한다. AC-02A의 version-pinned SQLite native dependency와 그 type package만 허용한다.
+- 새 runtime 의존성, 네트워크 접근, browser binary, native/install script가 필요하면 목적과 위험을 먼저 보고한다. 이번 범위는 기존 의존성으로 구현하며 추가 패키지를 도입하지 않는다.
 - 작은 원자적 묶음으로 구현하고 각 묶음 뒤 typecheck와 관련 테스트를 수행한다.
 
 ## 아키텍처 불변조건
@@ -54,7 +54,7 @@
 
 - 비밀값을 코드, 문서, fixture, snapshot, 로그, 오류, 브라우저 응답 또는 Git에 넣지 않는다.
 - `.env.local`의 내용을 읽어 출력하거나 수정하지 않는다. 테스트는 가짜 값과 격리된 환경만 사용한다.
-- Settings는 credential의 구성 여부와 `secretRef` 종류만 보여준다. OS secret store가 구현되기 전에는 raw credential을 브라우저에서 입력·조회·저장하는 UI를 만들지 않는다.
+- Settings는 저장된 credential 원문을 절대 반환하거나 다시 표시하지 않는다. raw credential 입력은 loopback same-origin의 set/replace 요청으로만 받고, OS 계정에 묶인 암호화 저장소에 저장한 뒤 메모리에서 즉시 폐기한다.
 - `local-only`, cloud fallback 차단, 공급자 origin 고정, redirect 거부, TLS, 중앙 redaction과 Codex 자식 프로세스 환경 allowlist를 약화하지 않는다.
 - 비밀로 보이는 값이 발견되면 값을 출력하지 말고 파일 경로와 대응 필요성만 보고한 뒤 해당 범위의 작업을 멈춘다.
 - loopback-only 실행을 유지한다. 인증/TLS/tenant 격리 없이 LAN이나 인터넷 공개를 추가하지 않는다.
@@ -68,7 +68,7 @@
 
 ## 완료 및 보고 규칙
 
-- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/acceptance-matrix.md`의 `AC02-01`부터 `AC02-05`까지다.
-- 실패하거나 실행하지 못한 검증이 있으면 AC-02A 완료로 표시하지 않는다.
-- 완료 보고는 변경 파일, Host/RPC version, SQLite schema/migration/rollback, lease/outbox/idempotency failure injection, Gateway 재시작, 보안과 미검증 위험을 포함한다.
+- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/provider-agent-settings-spec.md`의 acceptance다.
+- 실패하거나 실행하지 못한 검증이 있으면 Provider/Agent Settings 완료로 표시하지 않는다.
+- 완료 보고는 변경 파일, 타입별 등록/편집, credential 경계, 모델 동기화, Agent 선택 정책, 실제 dispatch 범위, 접근성, 보안과 미검증 위험을 포함한다.
 - Agent별·Model별 사용량은 제품 또는 실행 환경이 실제로 측정한 값만 보고한다. telemetry가 없으면 `측정 불가`라고 쓰고 추정하지 않는다.

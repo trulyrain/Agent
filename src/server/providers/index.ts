@@ -1,5 +1,6 @@
 import { CodexCliProvider } from "./codex-cli";
 import { AntigravityCliProvider } from "./antigravity-cli";
+import { AnthropicNativeProvider } from "./anthropic-native";
 import { DemoProvider } from "./demo";
 import { readProviderEnvironment } from "./env";
 import { ProviderGateway } from "./gateway";
@@ -15,6 +16,7 @@ export * from "./openai-responses";
 export * from "./gemini-native";
 export * from "./codex-cli";
 export * from "./antigravity-cli";
+export * from "./anthropic-native";
 export * from "./demo";
 export { parseJsonText } from "./utils";
 

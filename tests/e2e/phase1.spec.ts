@@ -200,18 +200,22 @@ test("Settings persist visual preferences and import requires preview approval",
   const exported = await exportedResponse.json();
 
   await page.goto("/settings");
+  const settingsNavigation = page.getByRole("navigation", { name: "설정 섹션" });
+  await settingsNavigation.getByRole("button", { name: /일반/ }).click();
   await page.getByLabel("테마").selectOption("dark");
-  await page.getByLabel("IANA timezone").fill("Asia/Seoul");
+  await page.getByLabel("시간대").fill("Asia/Seoul");
   await page.getByLabel("글자 크기").selectOption("larger");
-  await page.getByRole("button", { name: "저장" }).click();
-  await expect(page.getByRole("status")).toContainText("다시 시작해도 유지");
+  await page.getByRole("button", { name: "변경사항 저장" }).click();
+  await expect(page.getByRole("status")).toContainText("다음 실행에도 동일하게 적용");
   await page.reload();
+  await page.getByRole("navigation", { name: "설정 섹션" }).getByRole("button", { name: /일반/ }).click();
   await expect(page.getByLabel("테마")).toHaveValue("dark");
-  await expect(page.getByLabel("IANA timezone")).toHaveValue("Asia/Seoul");
+  await expect(page.getByLabel("시간대")).toHaveValue("Asia/Seoul");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.locator("html")).toHaveAttribute("data-font-scale", "larger");
 
-  await page.getByLabel("Ari JSON 가져오기").setInputFiles({
+  await page.getByRole("navigation", { name: "설정 섹션" }).getByRole("button", { name: /데이터/ }).click();
+  await page.getByLabel("JSON 선택").setInputFiles({
     name: "ari-export.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(exported)),

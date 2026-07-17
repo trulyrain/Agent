@@ -548,14 +548,16 @@ describe("AriRuntime reliability", () => {
       requests: 3,
       measuredRequests: 3,
       unavailableRequests: 0,
+      costMeasuredRequests: 2,
+      costUnavailableRequests: 1,
       inputTokens: 170,
       outputTokens: 45,
       totalTokens: 215,
     });
     expect(summary.estimatedCostUsd).toBeCloseTo(0.03);
     expect(summary.byProvider).toEqual([
-      { provider: "local", requests: 1, measuredRequests: 1, totalTokens: 60, estimatedCostUsd: 0 },
-      { provider: "openai", requests: 2, measuredRequests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
+      { provider: "local", requests: 1, measuredRequests: 1, costMeasuredRequests: 0, totalTokens: 60, estimatedCostUsd: 0 },
+      { provider: "openai", requests: 2, measuredRequests: 2, costMeasuredRequests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
     ]);
   });
 
@@ -566,6 +568,8 @@ describe("AriRuntime reliability", () => {
       requests: 1,
       measuredRequests: 0,
       unavailableRequests: 1,
+      costMeasuredRequests: 0,
+      costUnavailableRequests: 1,
       totalTokens: 0,
       sources: ["unavailable"],
     });
@@ -620,6 +624,7 @@ function usageEntry(
     totalTokens: inputTokens + outputTokens,
     estimatedCostUsd,
     source: "estimated",
+    costSource: estimatedCostUsd > 0 ? "configured_estimate" : "unavailable",
     createdAt: new Date().toISOString(),
   };
 }

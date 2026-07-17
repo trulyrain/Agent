@@ -39,12 +39,14 @@ interface GeminiModelsResponse {
 export class GeminiNativeProvider implements ModelProvider {
   readonly descriptor: ProviderDescriptor;
   private readonly config: ProviderEnvironment["gemini"];
+  private readonly configuredModels: string[];
 
-  constructor(config: ProviderEnvironment["gemini"]) {
+  constructor(config: ProviderEnvironment["gemini"], identity: { id?: string; label?: string; models?: string[]; reasoningEfforts?: ProviderDescriptor["reasoningEfforts"] } = {}) {
     this.config = config;
+    this.configuredModels = identity.models?.length ? identity.models : [config.model];
     this.descriptor = {
-      id: "gemini",
-      label: "Gemini Native",
+      id: identity.id ?? "gemini",
+      label: identity.label ?? "Gemini Native",
       model: config.model,
       remote: true,
       costClass: 2,
@@ -62,6 +64,7 @@ export class GeminiNativeProvider implements ModelProvider {
         verifier: 88,
         synthesizer: 92,
       },
+      reasoningEfforts: identity.reasoningEfforts,
     };
   }
 
@@ -88,7 +91,7 @@ export class GeminiNativeProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: true,
-        models: [this.config.model],
+        models: this.configuredModels,
       };
     }
     try {
@@ -105,7 +108,7 @@ export class GeminiNativeProvider implements ModelProvider {
         id: this.descriptor.id,
         configured: true,
         ready: models.length === 0 || models.includes(this.config.model),
-        models: models.length ? models : [this.config.model],
+        models: models.length ? models : this.configuredModels,
       };
     } catch (error) {
       return {
@@ -202,6 +205,11 @@ export class GeminiNativeProvider implements ModelProvider {
         }),
       }),
       usageSource: body.usageMetadata ? "provider_reported" : "estimated",
+      costSource:
+        this.config.inputCostUsdPerMillion !== undefined &&
+        this.config.outputCostUsdPerMillion !== undefined
+          ? "configured_estimate"
+          : "unavailable",
       raw: body,
     });
   }

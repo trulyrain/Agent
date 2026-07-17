@@ -1,11 +1,14 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type {
   AgentDefinition,
   ModelProfile,
   ProviderConnection,
+  ProviderConnectionRecord,
+  RegistryAuditEvent,
   RegistryCollections,
   RuntimeProfile,
+  RuntimeProfileRecord,
 } from "@/core/registry";
 import { readProviderEnvironment } from "../providers/env";
 import { reasoningEffortsForModel } from "../providers/reasoning";
@@ -32,6 +35,7 @@ export function createRegistrySeed(
       secretEnvironmentKey: config.local.apiKey ? "LOCAL_LLM_API_KEY" : undefined,
       discovery: config.local.modelsPath ? "endpoint" : "configured",
       networkPolicy: "fixed-origin",
+      maxSensitivity: "confidential",
       now,
     }),
     providerConnection({
@@ -42,6 +46,7 @@ export function createRegistrySeed(
       enabled: config.demo.enabled,
       discovery: "configured",
       networkPolicy: "local-only",
+      maxSensitivity: "confidential",
       now,
     }),
     providerConnection({
@@ -53,6 +58,7 @@ export function createRegistrySeed(
       secretEnvironmentKey: config.openai.apiKey ? "OPENAI_API_KEY" : undefined,
       discovery: "configured",
       networkPolicy: "fixed-origin",
+      maxSensitivity: config.openai.maxSensitivity,
       now,
     }),
     providerConnection({
@@ -64,6 +70,7 @@ export function createRegistrySeed(
       secretEnvironmentKey: config.gemini.apiKey ? "GEMINI_API_KEY" : undefined,
       discovery: "configured",
       networkPolicy: "fixed-origin",
+      maxSensitivity: config.gemini.maxSensitivity,
       now,
     }),
   ];
@@ -81,6 +88,7 @@ export function createRegistrySeed(
       inputProtocol: "jsonl",
       outputProtocol: "json",
       availability: "ready",
+      maxSensitivity: "confidential",
       now,
     }),
     runtimeProfile({
@@ -95,6 +103,7 @@ export function createRegistrySeed(
       inputProtocol: "jsonl",
       outputProtocol: "json",
       availability: "unknown",
+      maxSensitivity: "confidential",
       now,
     }),
     runtimeProfile({
@@ -110,6 +119,7 @@ export function createRegistrySeed(
       inputProtocol: "stdin",
       outputProtocol: "jsonl",
       availability: "unknown",
+      maxSensitivity: config.codex.maxSensitivity,
       now,
     }),
     runtimeProfile({
@@ -125,6 +135,7 @@ export function createRegistrySeed(
       inputProtocol: "argv",
       outputProtocol: "text",
       availability: "unknown",
+      maxSensitivity: "public",
       now,
     }),
     runtimeProfile({
@@ -140,6 +151,7 @@ export function createRegistrySeed(
       inputProtocol: "argv",
       outputProtocol: "text",
       availability: "unknown",
+      maxSensitivity: "public",
       now,
     }),
     runtimeProfile({
@@ -155,6 +167,7 @@ export function createRegistrySeed(
       inputProtocol: "argv",
       outputProtocol: "text",
       availability: "unknown",
+      maxSensitivity: "public",
       now,
     }),
   ];
@@ -237,7 +250,7 @@ export function reconcileRegistryCollections(
   seed: RegistrySeed,
   now = new Date().toISOString(),
 ): boolean {
-  let changed = false;
+  let changed = migrateSensitivityPolicies(collections, seed, now);
   changed = reconcileCollection(collections.providerConnections, seed.providerConnections, now) || changed;
   changed = reconcileCollection(collections.runtimeProfiles, seed.runtimeProfiles, now) || changed;
   changed = reconcileCollection(collections.agentDefinitions, seed.agentDefinitions, now) || changed;
@@ -260,6 +273,82 @@ export function reconcileRegistryCollections(
     }
   }
   return changed;
+}
+
+function migrateSensitivityPolicies(
+  collections: RegistryCollections,
+  seed: RegistrySeed,
+  now: string,
+): boolean {
+  let changed = false;
+  for (const provider of collections.providerConnections as ProviderConnectionRecord[]) {
+    if (provider.schemaVersion !== 1) continue;
+    const previousRevision = provider.revision;
+    const seeded = seed.providerConnections.find((item) => item.id === provider.id);
+    const maxSensitivity = provider.managedBy === "user"
+      ? "internal"
+      : seeded?.maxSensitivity ?? "public";
+    Object.assign(provider, {
+      schemaVersion: 2 as const,
+      maxSensitivity,
+      revision: previousRevision + 1,
+      updatedAt: now,
+    });
+    appendMigrationAudit(
+      collections,
+      "provider",
+      provider.id,
+      previousRevision,
+      previousRevision + 1,
+      now,
+    );
+    changed = true;
+  }
+  for (const runtime of collections.runtimeProfiles as RuntimeProfileRecord[]) {
+    if (runtime.schemaVersion !== 1) continue;
+    const previousRevision = runtime.revision;
+    const seeded = seed.runtimeProfiles.find((item) => item.id === runtime.id);
+    const maxSensitivity = runtime.managedBy === "user"
+      ? "internal"
+      : seeded?.maxSensitivity ?? "public";
+    Object.assign(runtime, {
+      schemaVersion: 2 as const,
+      maxSensitivity,
+      revision: previousRevision + 1,
+      updatedAt: now,
+    });
+    appendMigrationAudit(
+      collections,
+      "runtime",
+      runtime.id,
+      previousRevision,
+      previousRevision + 1,
+      now,
+    );
+    changed = true;
+  }
+  return changed;
+}
+
+function appendMigrationAudit(
+  collections: RegistryCollections,
+  entityType: Extract<RegistryAuditEvent["entityType"], "provider" | "runtime">,
+  entityId: string,
+  fromRevision: number,
+  toRevision: number,
+  createdAt: string,
+): void {
+  collections.registryEvents.push({
+    schemaVersion: 1,
+    id: `registry-event:${randomUUID()}`,
+    entityType,
+    entityId,
+    action: "versioned",
+    fromRevision,
+    toRevision,
+    changedFields: ["schemaVersion", "maxSensitivity"],
+    createdAt,
+  });
 }
 
 type RegistryRecord = {
@@ -294,7 +383,17 @@ function reconcileCollection<T extends RegistryRecord>(target: T[], seeded: T[],
 
 function comparableRegistryValue(value: RegistryRecord): string {
   const { createdAt: _createdAt, updatedAt: _updatedAt, revision: _revision, ...rest } = value;
-  return JSON.stringify(rest);
+  return JSON.stringify(canonicalRegistryValue(rest));
+}
+
+function canonicalRegistryValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalRegistryValue);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => [key, canonicalRegistryValue(item)]),
+  );
 }
 
 function providerConnection(input: {
@@ -307,10 +406,11 @@ function providerConnection(input: {
   managedBy?: ProviderConnection["managedBy"];
   discovery: ProviderConnection["discovery"];
   networkPolicy: ProviderConnection["networkPolicy"];
+  maxSensitivity: ProviderConnection["maxSensitivity"];
   now: string;
 }): ProviderConnection {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: input.id,
     revision: 1,
     displayName: input.displayName,
@@ -323,6 +423,7 @@ function providerConnection(input: {
     secretConfigured: Boolean(input.secretEnvironmentKey),
     kind: input.kind,
     networkPolicy: input.networkPolicy,
+    maxSensitivity: input.maxSensitivity,
     discovery: input.discovery,
     health: "unknown",
     createdAt: input.now,
@@ -343,11 +444,12 @@ function runtimeProfile(input: {
   workspaceMode: RuntimeProfile["workspaceMode"];
   inputProtocol: RuntimeProfile["inputProtocol"];
   outputProtocol: RuntimeProfile["outputProtocol"];
+  maxSensitivity: RuntimeProfile["maxSensitivity"];
   now: string;
 }): RuntimeProfile {
   const { now, ...profile } = input;
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     revision: 1,
     createdAt: now,
     updatedAt: now,
@@ -448,7 +550,7 @@ function agentDefinition(
   now: string,
 ): AgentDefinition {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id,
     revision: 1,
     displayName,
@@ -464,6 +566,7 @@ function agentDefinition(
       allowedKinds: ["direct-llm", "local-llm", "codex-cli", "antigravity-cli"],
     },
     modelSelector: {
+      mode: "auto",
       allowedModelIds: [],
       requiredCapabilities: ["chat"],
       fallbackPolicy: "policy-routed",
