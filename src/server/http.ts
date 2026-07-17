@@ -6,6 +6,7 @@ import { ProviderError } from "./providers";
 import { redactText } from "./security";
 import { StoreConflictError, StoreNotFoundError, StoreValidationError } from "./store";
 import { WorkspaceHttpError } from "./workspaces/backend";
+import { AgentHostClientError } from "./agent-host/client";
 
 export function apiError(error: unknown) {
   if (error instanceof ZodError) {
@@ -25,6 +26,15 @@ export function apiError(error: unknown) {
   }
   if (error instanceof WorkspaceHttpError) {
     return NextResponse.json({ error: error.message }, { status: error.status });
+  }
+  if (error instanceof AgentHostClientError) {
+    return NextResponse.json(
+      {
+        error: redactText(error.message).slice(0, 800),
+        code: error.code,
+      },
+      { status: error.status ?? 503 },
+    );
   }
   if (error instanceof NoEligibleProviderError) {
     return NextResponse.json(

@@ -1,13 +1,28 @@
 import { z } from "zod";
 
-import { AgentHostDatabase } from "./database";
+import {
+  AgentHostDatabase,
+  type RuntimeSessionRecord,
+} from "./database";
 import { AgentHostError } from "./errors";
 import {
   AGENT_HOST_PROTOCOL_VERSION,
   AGENT_HOST_VERSION,
+  runtimeSessionCancelParamsSchema,
+  runtimeSessionCancelResultSchema,
+  runtimeSessionGetParamsSchema,
+  runtimeSessionGetResultSchema,
+  runtimeSessionOutputParamsSchema,
+  runtimeSessionOutputResultSchema,
+  runtimeSessionRecordSchema,
+  runtimeSessionStartParamsSchema,
+  runtimeSessionStartResultSchema,
   type AgentHostSafeHealth,
   type RpcRequest,
+  type RuntimeSessionRecordDto,
 } from "./protocol";
+import { RuntimeSessionRuntime } from "./runtime/session-runtime";
+import type { RuntimeProcessSupervisor } from "./runtime/supervisor";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -34,18 +49,23 @@ export interface AgentHostServiceOptions {
   processId?: number;
   schedulerLeaseName?: string;
   schedulerLeaseTtlMs?: number;
+  runtimeDirectory?: string;
+  runtimeSupervisor?: RuntimeProcessSupervisor;
   now?: () => number;
 }
 
 export class AgentHostService {
   readonly hostId: string;
   readonly startedAt: string;
+  readonly runtime: RuntimeSessionRuntime;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
   private readonly now: () => number;
   private heartbeat?: NodeJS.Timeout;
   private leaseEpoch?: number;
+  private tickPromise?: Promise<void>;
+  private stopping = false;
 
   constructor(
     readonly database: AgentHostDatabase,
@@ -57,9 +77,19 @@ export class AgentHostService {
     this.leaseTtlMs = options.schedulerLeaseTtlMs ?? 15_000;
     this.now = options.now ?? Date.now;
     this.startedAt = new Date(this.now()).toISOString();
+    this.runtime = new RuntimeSessionRuntime({
+      database,
+      hostId: this.hostId,
+      schedulerLeaseName: this.leaseName,
+      runtimeDirectory: options.runtimeDirectory,
+      supervisor: options.runtimeSupervisor,
+      now: this.now,
+      leaseEpoch: () => this.leaseEpoch,
+    });
   }
 
   start(): void {
+    this.stopping = false;
     this.database.registerHost(this.hostId, this.processId, this.startedAt);
     const lease = this.database.acquireLease(
       this.leaseName,
@@ -68,13 +98,22 @@ export class AgentHostService {
       this.now(),
     );
     this.leaseEpoch = lease.acquired ? lease.epoch : undefined;
-    this.heartbeat = setInterval(() => this.tick(), Math.max(1_000, Math.floor(this.leaseTtlMs / 3)));
+    if (this.leaseEpoch !== undefined) {
+      this.runtime.reconcile(this.leaseEpoch);
+    }
+    this.heartbeat = setInterval(
+      () => this.scheduleTick(),
+      Math.max(1_000, Math.floor(this.leaseTtlMs / 3)),
+    );
     this.heartbeat.unref();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    this.stopping = true;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
+    await this.tickPromise;
+    await this.runtime.shutdown();
     if (this.leaseEpoch !== undefined) {
       this.database.releaseLease(this.leaseName, this.hostId, this.leaseEpoch);
     }
@@ -101,7 +140,7 @@ export class AgentHostService {
     };
   }
 
-  handle(request: RpcRequest): unknown {
+  async handle(request: RpcRequest): Promise<unknown> {
     switch (request.method) {
       case "host.status":
         return this.health();
@@ -113,7 +152,17 @@ export class AgentHostService {
           input.ttlMs,
           this.now(),
         );
-        if (input.leaseName === this.leaseName && result.acquired) this.leaseEpoch = result.epoch;
+        if (
+          input.leaseName === this.leaseName &&
+          result.acquired &&
+          result.epoch !== this.leaseEpoch
+        ) {
+          await this.runtime.suspend();
+          this.leaseEpoch = result.epoch;
+          if (this.leaseEpoch !== undefined) {
+            this.runtime.reconcile(this.leaseEpoch);
+          }
+        }
         return publicLease(result, this.hostId);
       }
       case "lease.renew": {
@@ -125,12 +174,23 @@ export class AgentHostService {
           input.ttlMs,
           this.now(),
         );
+        if (
+          input.leaseName === this.leaseName &&
+          !result.acquired &&
+          this.leaseEpoch === input.epoch
+        ) {
+          this.leaseEpoch = undefined;
+          await this.runtime.suspend();
+        }
         return publicLease(result, this.hostId);
       }
       case "lease.release": {
         const input = leaseEpochSchema.parse(request.params);
         const released = this.database.releaseLease(input.leaseName, this.hostId, input.epoch);
-        if (released && input.leaseName === this.leaseName) this.leaseEpoch = undefined;
+        if (released && input.leaseName === this.leaseName) {
+          this.leaseEpoch = undefined;
+          await this.runtime.suspend();
+        }
         return { released };
       }
       case "state.transition": {
@@ -163,10 +223,57 @@ export class AgentHostService {
         const input = migrationRollbackSchema.parse(request.params);
         return { rolledBack: this.database.rollbackMigration(input.runId) };
       }
+      case "runtime.session.start": {
+        const input = runtimeSessionStartParamsSchema.parse(request.params);
+        const result = await this.runtime.start(
+          input,
+          requiredIdempotencyKey(request),
+        );
+        return runtimeSessionStartResultSchema.parse({
+          session: publicRuntimeSession(result.session),
+          replayed: result.replayed,
+        });
+      }
+      case "runtime.session.get": {
+        const input = runtimeSessionGetParamsSchema.parse(request.params);
+        return runtimeSessionGetResultSchema.parse({
+          session: publicRuntimeSession(this.runtime.get(input.sessionId)),
+        });
+      }
+      case "runtime.session.output": {
+        const input = runtimeSessionOutputParamsSchema.parse(request.params);
+        return runtimeSessionOutputResultSchema.parse(
+          await this.runtime.output(input),
+        );
+      }
+      case "runtime.session.cancel": {
+        const input = runtimeSessionCancelParamsSchema.parse(request.params);
+        const result = await this.runtime.cancel(
+          input.sessionId,
+          input.generation,
+        );
+        return runtimeSessionCancelResultSchema.parse({
+          session: publicRuntimeSession(result.session),
+          cancellationRequested: result.cancellationRequested,
+        });
+      }
     }
   }
 
-  private tick(): void {
+  private scheduleTick(): void {
+    if (this.stopping || this.tickPromise) return;
+    this.tickPromise = this.tick().then(
+      () => {
+        this.tickPromise = undefined;
+      },
+      () => {
+        this.tickPromise = undefined;
+      },
+    );
+  }
+
+  private async tick(): Promise<void> {
+    if (this.stopping) return;
     const now = this.now();
     this.database.heartbeatHost(this.hostId, new Date(now).toISOString());
     this.database.recoverExpiredJobs(now);
@@ -177,7 +284,21 @@ export class AgentHostService {
         this.leaseTtlMs,
         now,
       );
-      if (acquired.acquired) this.leaseEpoch = acquired.epoch;
+      if (acquired.acquired && acquired.epoch !== undefined) {
+        await this.runtime.suspend();
+        if (this.stopping) {
+          this.database.releaseLease(
+            this.leaseName,
+            this.hostId,
+            acquired.epoch,
+          );
+          return;
+        }
+        this.leaseEpoch = acquired.epoch;
+        if (this.leaseEpoch !== undefined) {
+          this.runtime.reconcile(this.leaseEpoch);
+        }
+      }
       return;
     }
     const renewed = this.database.renewLease(
@@ -187,8 +308,20 @@ export class AgentHostService {
       this.leaseTtlMs,
       now,
     );
-    if (!renewed.acquired) this.leaseEpoch = undefined;
+    if (!renewed.acquired) {
+      this.leaseEpoch = undefined;
+      await this.runtime.suspend();
+    }
   }
+}
+
+function publicRuntimeSession(
+  session: RuntimeSessionRecord,
+): RuntimeSessionRecordDto {
+  const candidate: Record<string, unknown> = { ...session };
+  delete candidate.ownerId;
+  delete candidate.schedulerEpoch;
+  return runtimeSessionRecordSchema.parse(candidate);
 }
 
 function requiredIdempotencyKey(request: RpcRequest): string {

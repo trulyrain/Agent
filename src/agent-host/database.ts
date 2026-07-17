@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
 import Database from "better-sqlite3";
@@ -105,11 +105,87 @@ CREATE TABLE migration_records (
 );
 `;
 
+const MIGRATION_TWO_SQL = `
+ALTER TABLE queue_jobs
+  ADD COLUMN recovery_policy TEXT NOT NULL DEFAULT 'retry'
+  CHECK(recovery_policy IN ('retry', 'interrupt'));
+
+CREATE TABLE runtime_sessions (
+  session_id TEXT PRIMARY KEY,
+  runtime_kind TEXT NOT NULL CHECK(runtime_kind = 'codex-cli'),
+  runtime_profile_id TEXT NOT NULL,
+  runtime_profile_revision INTEGER NOT NULL CHECK(runtime_profile_revision > 0),
+  model_profile_id TEXT NOT NULL,
+  model_profile_revision INTEGER NOT NULL CHECK(model_profile_revision > 0),
+  project_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  run_id TEXT,
+  task_id TEXT,
+  attempt_id TEXT,
+  agent_session_id TEXT,
+  workspace_binding_id TEXT NOT NULL,
+  permission_policy_id TEXT NOT NULL,
+  permission_policy_hash TEXT NOT NULL,
+  effective_sandbox TEXT NOT NULL CHECK(effective_sandbox = 'read-only'),
+  requested_model TEXT NOT NULL,
+  resolved_model TEXT NOT NULL,
+  requested_reasoning TEXT NOT NULL CHECK(
+    requested_reasoning IN ('auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+  ),
+  resolved_reasoning TEXT NOT NULL CHECK(
+    resolved_reasoning IN ('auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+  ),
+  prompt_hash TEXT NOT NULL,
+  prompt_byte_count INTEGER NOT NULL CHECK(prompt_byte_count >= 0),
+  owner_id TEXT NOT NULL,
+  scheduler_epoch INTEGER NOT NULL CHECK(scheduler_epoch > 0),
+  generation INTEGER NOT NULL CHECK(generation > 0),
+  state TEXT NOT NULL CHECK(
+    state IN (
+      'queued', 'starting', 'running', 'cancelling',
+      'completed', 'failed', 'cancelled', 'interrupted'
+    )
+  ),
+  version INTEGER NOT NULL CHECK(version > 0),
+  process_id INTEGER CHECK(process_id IS NULL OR process_id > 0),
+  exit_code INTEGER,
+  failure_code TEXT,
+  failure_detail TEXT,
+  last_output_sequence INTEGER NOT NULL DEFAULT 0 CHECK(last_output_sequence >= 0),
+  output_checkpoint_sequence INTEGER NOT NULL DEFAULT 0 CHECK(output_checkpoint_sequence >= 0),
+  output_checkpoint_hash TEXT,
+  final_response_json TEXT,
+  reported_usage_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  cancel_requested_at TEXT,
+  cancelled_at TEXT,
+  interrupted_at TEXT,
+  completed_at TEXT,
+  CHECK(output_checkpoint_sequence <= last_output_sequence)
+);
+
+CREATE INDEX runtime_sessions_state_idx
+  ON runtime_sessions(state, updated_at, session_id);
+
+CREATE INDEX runtime_sessions_owner_idx
+  ON runtime_sessions(owner_id, scheduler_epoch, state);
+
+CREATE INDEX runtime_sessions_thread_idx
+  ON runtime_sessions(thread_id, created_at, session_id);
+`;
+
 const MIGRATIONS = [
   {
     version: 1,
     sql: MIGRATION_ONE_SQL,
     checksum: sha256(MIGRATION_ONE_SQL),
+  },
+  {
+    version: 2,
+    sql: MIGRATION_TWO_SQL,
+    checksum: sha256(MIGRATION_TWO_SQL),
   },
 ] as const;
 
@@ -172,6 +248,7 @@ export interface QueueJobRecord {
   jobType: string;
   payload: unknown;
   state: "queued" | "running" | "completed" | "failed" | "cancelled";
+  recoveryPolicy: "retry" | "interrupt";
   availableAt: string;
   leaseOwnerId?: string;
   leaseEpoch?: number;
@@ -179,6 +256,158 @@ export interface QueueJobRecord {
   attemptCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export type RuntimeSessionState =
+  | "queued"
+  | "starting"
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type RuntimeReasoningEffort =
+  | "auto"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
+
+export interface RuntimeSessionRecord {
+  sessionId: string;
+  runtimeKind: "codex-cli";
+  runtimeProfileId: string;
+  runtimeProfileRevision: number;
+  modelProfileId: string;
+  modelProfileRevision: number;
+  projectId: string;
+  threadId: string;
+  runId?: string;
+  taskId?: string;
+  attemptId?: string;
+  agentSessionId?: string;
+  workspaceBindingId: string;
+  permissionPolicyId: string;
+  permissionPolicyHash: string;
+  effectiveSandbox: "read-only";
+  requestedModel: string;
+  resolvedModel: string;
+  requestedReasoning: RuntimeReasoningEffort;
+  resolvedReasoning: RuntimeReasoningEffort;
+  promptHash: string;
+  promptByteCount: number;
+  ownerId: string;
+  schedulerEpoch: number;
+  generation: number;
+  state: RuntimeSessionState;
+  version: number;
+  processId?: number;
+  exitCode?: number;
+  failureCode?: string;
+  sanitizedFailureDetail?: string;
+  lastOutputSequence: number;
+  outputCheckpoint: {
+    sequence: number;
+    hash?: string;
+  };
+  sanitizedFinalResponse?: RuntimeFinalResponse;
+  sanitizedReportedUsage?: RuntimeReportedUsage;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  cancelRequestedAt?: string;
+  cancelledAt?: string;
+  interruptedAt?: string;
+  completedAt?: string;
+}
+
+export interface RuntimeFinalResponse {
+  text: string;
+  finishReason: "stop" | "length" | "error" | "cancelled";
+}
+
+export interface RuntimeReportedUsage {
+  source: "cli_reported" | "unavailable";
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+}
+
+export interface RuntimeSessionStartInput {
+  sessionId: string;
+  runtimeKind: "codex-cli";
+  runtimeProfileId: string;
+  runtimeProfileRevision: number;
+  modelProfileId: string;
+  modelProfileRevision: number;
+  projectId: string;
+  threadId: string;
+  runId?: string;
+  taskId?: string;
+  attemptId?: string;
+  agentSessionId?: string;
+  workspaceBindingId: string;
+  permissionPolicyId: string;
+  permissionPolicyHash: string;
+  effectiveSandbox: "read-only";
+  requestedModel: string;
+  resolvedModel: string;
+  requestedReasoning: RuntimeReasoningEffort;
+  resolvedReasoning: RuntimeReasoningEffort;
+  promptHash: string;
+  promptByteCount: number;
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  generation?: number;
+  idempotencyKey: string;
+  nowMs?: number;
+}
+
+export interface RuntimeSessionStartResult {
+  session: RuntimeSessionRecord;
+  jobId: string;
+  eventId: string;
+  outboxSequence: number;
+  replayed: boolean;
+}
+
+export interface RuntimeSessionTransitionInput {
+  sessionId: string;
+  expectedState: RuntimeSessionState;
+  nextState: RuntimeSessionState;
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  generation: number;
+  idempotencyKey: string;
+  processId?: number;
+  exitCode?: number;
+  failureCode?: string;
+  sanitizedFailureDetail?: string;
+  lastOutputSequence?: number;
+  outputCheckpoint?: {
+    sequence: number;
+    hash?: string;
+  };
+  sanitizedFinalResponse?: RuntimeFinalResponse;
+  sanitizedReportedUsage?: RuntimeReportedUsage;
+  terminalJobState?: "completed" | "failed" | "cancelled";
+  nowMs?: number;
+}
+
+export interface RuntimeSessionTransitionResult {
+  session: RuntimeSessionRecord;
+  eventId: string;
+  outboxSequence: number;
+  replayed: boolean;
 }
 
 interface LeaseRow {
@@ -217,6 +446,7 @@ interface QueueJobRow {
   job_type: string;
   payload_json: string;
   state: QueueJobRecord["state"];
+  recovery_policy: QueueJobRecord["recoveryPolicy"];
   available_at_ms: number;
   lease_owner_id: string | null;
   lease_epoch: number | null;
@@ -224,6 +454,52 @@ interface QueueJobRow {
   attempt_count: number;
   created_at: string;
   updated_at: string;
+}
+
+interface RuntimeSessionRow {
+  session_id: string;
+  runtime_kind: "codex-cli";
+  runtime_profile_id: string;
+  runtime_profile_revision: number;
+  model_profile_id: string;
+  model_profile_revision: number;
+  project_id: string;
+  thread_id: string;
+  run_id: string | null;
+  task_id: string | null;
+  attempt_id: string | null;
+  agent_session_id: string | null;
+  workspace_binding_id: string;
+  permission_policy_id: string;
+  permission_policy_hash: string;
+  effective_sandbox: "read-only";
+  requested_model: string;
+  resolved_model: string;
+  requested_reasoning: RuntimeReasoningEffort;
+  resolved_reasoning: RuntimeReasoningEffort;
+  prompt_hash: string;
+  prompt_byte_count: number;
+  owner_id: string;
+  scheduler_epoch: number;
+  generation: number;
+  state: RuntimeSessionState;
+  version: number;
+  process_id: number | null;
+  exit_code: number | null;
+  failure_code: string | null;
+  failure_detail: string | null;
+  last_output_sequence: number;
+  output_checkpoint_sequence: number;
+  output_checkpoint_hash: string | null;
+  final_response_json: string | null;
+  reported_usage_json: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  cancel_requested_at: string | null;
+  cancelled_at: string | null;
+  interrupted_at: string | null;
+  completed_at: string | null;
 }
 
 export class AgentHostDatabase {
@@ -240,7 +516,7 @@ export class AgentHostDatabase {
       this.database.pragma("synchronous = FULL");
       this.database.pragma("journal_mode = WAL");
       this.database.pragma("wal_autocheckpoint = 1000");
-      this.schemaVersion = this.applyMigrations();
+      this.schemaVersion = this.applyMigrations(resolved);
       this.assertIntegrity();
     } catch (error) {
       this.database.close();
@@ -348,8 +624,13 @@ export class AgentHostDatabase {
   releaseLease(leaseName: string, ownerId: string, epoch: number): boolean {
     return (
       this.database
-        .prepare("DELETE FROM scheduler_leases WHERE lease_name = ? AND owner_id = ? AND epoch = ?")
-        .run(leaseName, ownerId, epoch).changes === 1
+        .prepare(
+          `UPDATE scheduler_leases
+           SET expires_at_ms = 0, updated_at = ?
+           WHERE lease_name = ? AND owner_id = ? AND epoch = ?`,
+        )
+        .run(new Date().toISOString(), leaseName, ownerId, epoch)
+        .changes === 1
     );
   }
 
@@ -366,22 +647,29 @@ export class AgentHostDatabase {
     jobId: string;
     jobType: string;
     payload: unknown;
+    recoveryPolicy?: QueueJobRecord["recoveryPolicy"];
     availableAtMs?: number;
   }): QueueJobRecord {
     const nowMs = Date.now();
     const availableAtMs = input.availableAtMs ?? nowMs;
+    const recoveryPolicy = input.recoveryPolicy ?? "retry";
     const payload = canonicalJson(input.payload);
     return this.database.transaction(() => {
       const current = this.database
         .prepare(
-          `SELECT job_id, job_type, payload_json, state, available_at_ms,
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms,
                   lease_owner_id, lease_epoch, lease_expires_at_ms, attempt_count,
                   created_at, updated_at
            FROM queue_jobs WHERE job_id = ?`,
         )
         .get(input.jobId) as QueueJobRow | undefined;
       if (current) {
-        if (current.job_type !== input.jobType || current.payload_json !== payload) {
+        if (
+          current.job_type !== input.jobType ||
+          current.payload_json !== payload ||
+          current.recovery_policy !== recoveryPolicy
+        ) {
           throw new AgentHostConflictError("The queue job ID was already used with a different payload.");
         }
         return queueJob(current);
@@ -390,14 +678,24 @@ export class AgentHostDatabase {
       this.database
         .prepare(
           `INSERT INTO queue_jobs(
-             job_id, job_type, payload_json, state, available_at_ms, created_at, updated_at
-           ) VALUES (?, ?, ?, 'queued', ?, ?, ?)`,
+             job_id, job_type, payload_json, state, recovery_policy,
+             available_at_ms, created_at, updated_at
+           ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)`,
         )
-        .run(input.jobId, input.jobType, payload, availableAtMs, now, now);
+        .run(
+          input.jobId,
+          input.jobType,
+          payload,
+          recoveryPolicy,
+          availableAtMs,
+          now,
+          now,
+        );
       return queueJob(
         this.database
           .prepare(
-            `SELECT job_id, job_type, payload_json, state, available_at_ms,
+            `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                    available_at_ms,
                     lease_owner_id, lease_epoch, lease_expires_at_ms, attempt_count,
                     created_at, updated_at
              FROM queue_jobs WHERE job_id = ?`,
@@ -428,7 +726,8 @@ export class AgentHostDatabase {
       );
       const rows = this.database
         .prepare(
-          `SELECT job_id, job_type, payload_json, state, available_at_ms,
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms,
                   lease_owner_id, lease_epoch, lease_expires_at_ms, attempt_count,
                   created_at, updated_at
            FROM queue_jobs
@@ -466,6 +765,56 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  claimJob(input: {
+    jobId: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    jobLeaseMs?: number;
+    nowMs?: number;
+  }): QueueJobRecord | undefined {
+    const nowMs = input.nowMs ?? Date.now();
+    const leaseMs = input.jobLeaseMs ?? 30_000;
+    assertPositiveDuration(leaseMs);
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      const expiresAtMs = nowMs + leaseMs;
+      const now = new Date(nowMs).toISOString();
+      const result = this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = 'running', lease_owner_id = ?, lease_epoch = ?,
+               lease_expires_at_ms = ?, attempt_count = attempt_count + 1,
+               updated_at = ?
+           WHERE job_id = ? AND state = 'queued' AND available_at_ms <= ?`,
+        )
+        .run(
+          input.ownerId,
+          input.epoch,
+          expiresAtMs,
+          now,
+          input.jobId,
+          nowMs,
+        );
+      if (result.changes !== 1) return undefined;
+      const row = this.database
+        .prepare(
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms,
+                  lease_owner_id, lease_epoch, lease_expires_at_ms, attempt_count,
+                  created_at, updated_at
+           FROM queue_jobs WHERE job_id = ?`,
+        )
+        .get(input.jobId) as QueueJobRow;
+      return queueJob(row);
+    }).immediate();
+  }
+
   completeJob(input: {
     jobId: string;
     schedulerLeaseName: string;
@@ -499,14 +848,24 @@ export class AgentHostDatabase {
       const result = this.database
         .prepare(
           `UPDATE queue_jobs
-           SET state = ?, available_at_ms = ?, lease_owner_id = NULL,
+           SET state = CASE
+                 WHEN ? = 1 AND recovery_policy = 'retry' THEN 'queued'
+                 ELSE 'failed'
+               END,
+               available_at_ms = CASE
+                 WHEN ? = 1 AND recovery_policy = 'retry' THEN ?
+                 ELSE ?
+               END,
+               lease_owner_id = NULL,
                lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
            WHERE job_id = ? AND state = 'running'
              AND lease_owner_id = ? AND lease_epoch = ? AND lease_expires_at_ms > ?`,
         )
         .run(
-          retry ? "queued" : "failed",
+          retry ? 1 : 0,
+          retry ? 1 : 0,
           retry ? nowMs + input.retryDelayMs! : nowMs,
+          nowMs,
           new Date(nowMs).toISOString(),
           input.jobId,
           input.ownerId,
@@ -521,7 +880,11 @@ export class AgentHostDatabase {
     return this.database
       .prepare(
         `UPDATE queue_jobs
-         SET state = 'queued', available_at_ms = ?, lease_owner_id = NULL,
+         SET state = CASE recovery_policy
+               WHEN 'retry' THEN 'queued'
+               ELSE 'failed'
+             END,
+             available_at_ms = ?, lease_owner_id = NULL,
              lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
          WHERE state = 'running' AND lease_expires_at_ms <= ?`,
       )
@@ -531,7 +894,8 @@ export class AgentHostDatabase {
   getJob(jobId: string): QueueJobRecord | undefined {
     const row = this.database
       .prepare(
-        `SELECT job_id, job_type, payload_json, state, available_at_ms,
+        `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                available_at_ms,
                 lease_owner_id, lease_epoch, lease_expires_at_ms, attempt_count,
                 created_at, updated_at
          FROM queue_jobs WHERE job_id = ?`,
@@ -540,15 +904,464 @@ export class AgentHostDatabase {
     return row ? queueJob(row) : undefined;
   }
 
+  createRuntimeSession(
+    input: RuntimeSessionStartInput,
+  ): RuntimeSessionStartResult {
+    assertRuntimeSessionStartInput(input);
+    const generation = input.generation ?? 1;
+    const commandPayload = {
+      sessionId: input.sessionId,
+      runtimeKind: input.runtimeKind,
+      runtimeProfileId: input.runtimeProfileId,
+      runtimeProfileRevision: input.runtimeProfileRevision,
+      modelProfileId: input.modelProfileId,
+      modelProfileRevision: input.modelProfileRevision,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+      ...(input.agentSessionId ? { agentSessionId: input.agentSessionId } : {}),
+      workspaceBindingId: input.workspaceBindingId,
+      permissionPolicyId: input.permissionPolicyId,
+      permissionPolicyHash: input.permissionPolicyHash,
+      effectiveSandbox: input.effectiveSandbox,
+      requestedModel: input.requestedModel,
+      resolvedModel: input.resolvedModel,
+      requestedReasoning: input.requestedReasoning,
+      resolvedReasoning: input.resolvedReasoning,
+      promptHash: input.promptHash,
+      promptByteCount: input.promptByteCount,
+      generation,
+    };
+    const jobId = runtimeSessionJobId(input.sessionId);
+    const queuePayload = {
+      sessionId: input.sessionId,
+      runtimeKind: input.runtimeKind,
+      runtimeProfileId: input.runtimeProfileId,
+      runtimeProfileRevision: input.runtimeProfileRevision,
+      modelProfileId: input.modelProfileId,
+      modelProfileRevision: input.modelProfileRevision,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+      ...(input.agentSessionId ? { agentSessionId: input.agentSessionId } : {}),
+      workspaceBindingId: input.workspaceBindingId,
+      permissionPolicyId: input.permissionPolicyId,
+      permissionPolicyHash: input.permissionPolicyHash,
+      effectiveSandbox: input.effectiveSandbox,
+      requestedModel: input.requestedModel,
+      resolvedModel: input.resolvedModel,
+      requestedReasoning: input.requestedReasoning,
+      resolvedReasoning: input.resolvedReasoning,
+      promptHash: input.promptHash,
+      promptByteCount: input.promptByteCount,
+      ownerId: input.ownerId,
+      schedulerEpoch: input.schedulerEpoch,
+      generation,
+    };
+    const hash = payloadHash(commandPayload);
+    return this.database.transaction(() => {
+      const replay = this.replayRuntimeCommand<RuntimeSessionStartResult>(
+        input.idempotencyKey,
+        hash,
+      );
+      if (replay) return { ...replay, replayed: true };
+
+      const nowMs = input.nowMs ?? Date.now();
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const existingSession = this.runtimeSessionRow(input.sessionId);
+      if (existingSession) {
+        throw new AgentHostConflictError(
+          "The runtime session ID is already in use.",
+        );
+      }
+
+      const now = new Date(nowMs).toISOString();
+      this.insertRuntimeCommand(
+        "runtime.session.start",
+        input.idempotencyKey,
+        hash,
+        now,
+      );
+      this.database
+        .prepare(
+          `INSERT INTO runtime_sessions(
+             session_id, runtime_kind, runtime_profile_id, runtime_profile_revision,
+             model_profile_id, model_profile_revision,
+              project_id, thread_id, run_id, task_id, attempt_id, agent_session_id,
+              workspace_binding_id, permission_policy_id, permission_policy_hash,
+              effective_sandbox,
+              requested_model, resolved_model, requested_reasoning, resolved_reasoning,
+             prompt_hash, prompt_byte_count,
+             owner_id, scheduler_epoch, generation, state, version, created_at, updated_at
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?,
+             ?, ?, ?, 'queued', 1, ?, ?
+           )`,
+        )
+        .run(
+          input.sessionId,
+          input.runtimeKind,
+          input.runtimeProfileId,
+          input.runtimeProfileRevision,
+          input.modelProfileId,
+          input.modelProfileRevision,
+          input.projectId,
+          input.threadId,
+          input.runId ?? null,
+          input.taskId ?? null,
+          input.attemptId ?? null,
+          input.agentSessionId ?? null,
+          input.workspaceBindingId,
+          input.permissionPolicyId,
+          input.permissionPolicyHash,
+          input.effectiveSandbox,
+          input.requestedModel,
+          input.resolvedModel,
+          input.requestedReasoning,
+          input.resolvedReasoning,
+          input.promptHash,
+          input.promptByteCount,
+          input.ownerId,
+          input.schedulerEpoch,
+          generation,
+          now,
+          now,
+        );
+      this.database
+        .prepare(
+          `INSERT INTO queue_jobs(
+             job_id, job_type, payload_json, state, recovery_policy,
+             available_at_ms, created_at, updated_at
+           ) VALUES (?, 'runtime.session.start', ?, 'queued', 'interrupt', ?, ?, ?)`,
+        )
+        .run(jobId, canonicalJson(queuePayload), nowMs, now, now);
+      const event = this.appendRuntimeSessionEvent(
+        input.sessionId,
+        1,
+        "runtime.session.queued",
+        {
+          sessionId: input.sessionId,
+          jobId,
+          state: "queued",
+          generation,
+        },
+        now,
+      );
+      const result: RuntimeSessionStartResult = {
+        session: runtimeSession(this.runtimeSessionRow(input.sessionId)!),
+        jobId,
+        eventId: event.eventId,
+        outboxSequence: event.sequence,
+        replayed: false,
+      };
+      this.completeRuntimeCommand(input.idempotencyKey, result, now);
+      return result;
+    }).immediate();
+  }
+
+  getRuntimeSession(sessionId: string): RuntimeSessionRecord | undefined {
+    assertRuntimeIdentifier(sessionId, "Runtime session ID");
+    const row = this.runtimeSessionRow(sessionId);
+    return row ? runtimeSession(row) : undefined;
+  }
+
+  transitionRuntimeSession(
+    input: RuntimeSessionTransitionInput,
+  ): RuntimeSessionTransitionResult {
+    assertRuntimeSessionTransitionInput(input);
+    const commandPayload = {
+      sessionId: input.sessionId,
+      expectedState: input.expectedState,
+      nextState: input.nextState,
+      schedulerLeaseName: input.schedulerLeaseName,
+      ownerId: input.ownerId,
+      schedulerEpoch: input.schedulerEpoch,
+      generation: input.generation,
+      ...(input.processId !== undefined ? { processId: input.processId } : {}),
+      ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+      ...(input.failureCode ? { failureCode: input.failureCode } : {}),
+      ...(input.sanitizedFailureDetail
+        ? { sanitizedFailureDetail: input.sanitizedFailureDetail }
+        : {}),
+      ...(input.lastOutputSequence !== undefined
+        ? { lastOutputSequence: input.lastOutputSequence }
+        : {}),
+      ...(input.outputCheckpoint
+        ? { outputCheckpoint: input.outputCheckpoint }
+        : {}),
+      ...(input.sanitizedFinalResponse
+        ? { sanitizedFinalResponse: input.sanitizedFinalResponse }
+        : {}),
+      ...(input.sanitizedReportedUsage
+        ? { sanitizedReportedUsage: input.sanitizedReportedUsage }
+        : {}),
+      ...(input.terminalJobState
+        ? { terminalJobState: input.terminalJobState }
+        : {}),
+    };
+    const hash = payloadHash(commandPayload);
+    return this.database.transaction(() => {
+      const replay = this.replayRuntimeCommand<RuntimeSessionTransitionResult>(
+        input.idempotencyKey,
+        hash,
+      );
+      if (replay) return { ...replay, replayed: true };
+
+      const nowMs = input.nowMs ?? Date.now();
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const current = this.runtimeSessionRow(input.sessionId);
+      if (!current) {
+        throw new AgentHostConflictError("The runtime session does not exist.");
+      }
+      if (
+        current.owner_id !== input.ownerId ||
+        current.scheduler_epoch !== input.schedulerEpoch ||
+        current.generation !== input.generation
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session fence is stale.",
+        );
+      }
+      if (current.state !== input.expectedState) {
+        throw new AgentHostConflictError(
+          "The runtime session state changed before transition.",
+        );
+      }
+      assertRuntimeTransition(current, input);
+
+      const now = new Date(nowMs).toISOString();
+      this.insertRuntimeCommand(
+        "runtime.session.transition",
+        input.idempotencyKey,
+        hash,
+        now,
+      );
+      const processId =
+        input.nextState === "running"
+          ? input.processId!
+          : current.process_id;
+      const terminal = isTerminalRuntimeState(input.nextState);
+      const lastOutputSequence =
+        input.lastOutputSequence ?? current.last_output_sequence;
+      const checkpointSequence =
+        input.outputCheckpoint?.sequence ??
+        current.output_checkpoint_sequence;
+      const checkpointHash =
+        input.outputCheckpoint?.hash ??
+        current.output_checkpoint_hash;
+      const result = this.database
+        .prepare(
+          `UPDATE runtime_sessions
+           SET state = ?, version = version + 1,
+               process_id = ?, exit_code = ?, failure_code = ?, failure_detail = ?,
+               last_output_sequence = ?, output_checkpoint_sequence = ?,
+               output_checkpoint_hash = ?, final_response_json = ?,
+               reported_usage_json = ?,
+               updated_at = ?,
+               started_at = CASE WHEN ? = 'running' THEN COALESCE(started_at, ?) ELSE started_at END,
+               cancel_requested_at = CASE WHEN ? = 'cancelling'
+                 THEN COALESCE(cancel_requested_at, ?) ELSE cancel_requested_at END,
+               cancelled_at = CASE WHEN ? = 'cancelled'
+                 THEN COALESCE(cancelled_at, ?) ELSE cancelled_at END,
+               interrupted_at = CASE WHEN ? = 'interrupted'
+                 THEN COALESCE(interrupted_at, ?) ELSE interrupted_at END,
+               completed_at = CASE WHEN ? = 1 THEN COALESCE(completed_at, ?) ELSE completed_at END
+           WHERE session_id = ? AND state = ? AND owner_id = ?
+             AND scheduler_epoch = ? AND generation = ?`,
+        )
+        .run(
+          input.nextState,
+          processId,
+          terminal ? input.exitCode ?? null : null,
+          terminal ? input.failureCode ?? null : null,
+          terminal ? input.sanitizedFailureDetail ?? null : null,
+          lastOutputSequence,
+          checkpointSequence,
+          checkpointHash,
+          terminal && input.sanitizedFinalResponse
+            ? canonicalJson(input.sanitizedFinalResponse)
+            : current.final_response_json,
+          terminal && input.sanitizedReportedUsage
+            ? canonicalJson(input.sanitizedReportedUsage)
+            : current.reported_usage_json,
+          now,
+          input.nextState,
+          now,
+          input.nextState,
+          now,
+          input.nextState,
+          now,
+          input.nextState,
+          now,
+          terminal ? 1 : 0,
+          now,
+          input.sessionId,
+          input.expectedState,
+          input.ownerId,
+          input.schedulerEpoch,
+          input.generation,
+        );
+      if (result.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The runtime session changed before transition.",
+        );
+      }
+      if (
+        input.terminalJobState &&
+        !this.finishClaimedJob({
+          jobId: runtimeSessionJobId(input.sessionId),
+          ownerId: input.ownerId,
+          epoch: input.schedulerEpoch,
+          nextState: input.terminalJobState,
+          nowMs,
+        })
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session job changed before terminal transition.",
+        );
+      }
+      const updated = runtimeSession(this.runtimeSessionRow(input.sessionId)!);
+      const event = this.appendRuntimeSessionEvent(
+        input.sessionId,
+        updated.version,
+        `runtime.session.${input.nextState}`,
+        {
+          sessionId: input.sessionId,
+          state: input.nextState,
+          generation: input.generation,
+          ...(terminal && input.exitCode !== undefined
+            ? { exitCode: input.exitCode }
+            : {}),
+          ...(terminal && input.failureCode
+            ? { failureCode: input.failureCode }
+            : {}),
+        },
+        now,
+      );
+      const transition: RuntimeSessionTransitionResult = {
+        session: updated,
+        eventId: event.eventId,
+        outboxSequence: event.sequence,
+        replayed: false,
+      };
+      this.completeRuntimeCommand(input.idempotencyKey, transition, now);
+      return transition;
+    }).immediate();
+  }
+
+  interruptStaleRuntimeSessions(input: {
+    schedulerLeaseName: string;
+    ownerId: string;
+    schedulerEpoch: number;
+    nowMs?: number;
+  }): RuntimeSessionRecord[] {
+    assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const rows = this.database
+        .prepare(
+          `SELECT ${RUNTIME_SESSION_COLUMNS}
+           FROM runtime_sessions
+           WHERE state IN ('queued', 'starting', 'running', 'cancelling')
+             AND (owner_id <> ? OR scheduler_epoch <> ?)
+           ORDER BY created_at ASC, session_id ASC`,
+        )
+        .all(input.ownerId, input.schedulerEpoch) as RuntimeSessionRow[];
+      if (!rows.length) return [];
+
+      const now = new Date(nowMs).toISOString();
+      const update = this.database.prepare(
+        `UPDATE runtime_sessions
+         SET state = 'interrupted', version = version + 1,
+             failure_code = 'host_restarted',
+             failure_detail = 'The owning Agent Host restarted.',
+             updated_at = ?, interrupted_at = COALESCE(interrupted_at, ?),
+             completed_at = COALESCE(completed_at, ?)
+         WHERE session_id = ? AND state = ? AND owner_id = ?
+           AND scheduler_epoch = ? AND generation = ?`,
+      );
+      const failRuntimeJob = this.database.prepare(
+        `UPDATE queue_jobs
+         SET state = 'failed', lease_owner_id = NULL, lease_epoch = NULL,
+             lease_expires_at_ms = NULL, updated_at = ?
+         WHERE job_id = ? AND recovery_policy = 'interrupt'
+           AND state IN ('queued', 'running')`,
+      );
+      const interrupted: RuntimeSessionRecord[] = [];
+      for (const row of rows) {
+        if (
+          update.run(
+            now,
+            now,
+            now,
+            row.session_id,
+            row.state,
+            row.owner_id,
+            row.scheduler_epoch,
+            row.generation,
+          ).changes !== 1
+        ) {
+          throw new AgentHostConflictError(
+            "A runtime session changed during startup reconciliation.",
+          );
+        }
+        failRuntimeJob.run(now, runtimeSessionJobId(row.session_id));
+        const updated = runtimeSession(this.runtimeSessionRow(row.session_id)!);
+        this.appendRuntimeSessionEvent(
+          row.session_id,
+          updated.version,
+          "runtime.session.interrupted",
+          {
+            sessionId: row.session_id,
+            state: "interrupted",
+            generation: row.generation,
+            failureCode: "host_restarted",
+          },
+          now,
+        );
+        interrupted.push(updated);
+      }
+      return interrupted;
+    }).immediate();
+  }
+
   transitionState(input: StateTransitionInput): StateTransitionResult {
+    assertRuntimeIdempotencyKey(input.idempotencyKey);
     const method = "state.transition";
     const hash = payloadHash(input.commandPayload);
+    const commandKey = durableCommandKey(input.idempotencyKey);
     return this.database.transaction(() => {
       const existing = this.database
         .prepare(
           "SELECT payload_hash, state, result_json FROM durable_commands WHERE idempotency_key = ?",
         )
-        .get(input.idempotencyKey) as CommandRow | undefined;
+        .get(commandKey) as CommandRow | undefined;
       if (existing) {
         if (existing.payload_hash !== hash) {
           throw new AgentHostConflictError(
@@ -571,7 +1384,7 @@ export class AgentHostDatabase {
              idempotency_key, method, payload_hash, state, created_at, updated_at
            ) VALUES (?, ?, ?, 'in_progress', ?, ?)`,
         )
-        .run(input.idempotencyKey, method, hash, now, now);
+        .run(commandKey, method, hash, now, now);
 
       const current = this.database
         .prepare(
@@ -646,7 +1459,7 @@ export class AgentHostDatabase {
            SET state = 'completed', result_json = ?, updated_at = ?
            WHERE idempotency_key = ?`,
         )
-        .run(canonicalJson({ ...result, replayed: false }), now, input.idempotencyKey);
+        .run(canonicalJson({ ...result, replayed: false }), now, commandKey);
       return result;
     }).immediate();
   }
@@ -845,7 +1658,7 @@ export class AgentHostDatabase {
     this.database.close();
   }
 
-  private applyMigrations(): number {
+  private applyMigrations(databasePath: string): number {
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
@@ -856,6 +1669,16 @@ export class AgentHostDatabase {
     const row = this.database
       .prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
       .get() as { version: number };
+    if (
+      row.version > 0 &&
+      row.version < AGENT_HOST_SCHEMA_VERSION
+    ) {
+      this.ensurePreMigrationBackup(
+        databasePath,
+        row.version,
+        AGENT_HOST_SCHEMA_VERSION,
+      );
+    }
     if (row.version > AGENT_HOST_SCHEMA_VERSION) {
       throw new AgentHostIntegrityError(
         "The Agent Host database was created by a newer schema version.",
@@ -884,6 +1707,43 @@ export class AgentHostDatabase {
     return AGENT_HOST_SCHEMA_VERSION;
   }
 
+  private ensurePreMigrationBackup(
+    databasePath: string,
+    fromVersion: number,
+    toVersion: number,
+  ): void {
+    const destination =
+      `${databasePath}.pre-v${fromVersion}-to-v${toVersion}.bak`;
+    if (!existsSync(destination)) {
+      this.database.pragma("wal_checkpoint(FULL)");
+      this.database.prepare("VACUUM INTO ?").run(destination);
+    }
+
+    const backup = new Database(destination, {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      const integrity = String(
+        backup.pragma("quick_check", { simple: true }),
+      );
+      const version = (
+        backup
+          .prepare(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
+          )
+          .get() as { version: number }
+      ).version;
+      if (integrity !== "ok" || version !== fromVersion) {
+        throw new AgentHostIntegrityError(
+          "The pre-migration Agent Host backup could not be verified.",
+        );
+      }
+    } finally {
+      backup.close();
+    }
+  }
+
   private assertLeaseFence(
     leaseName: string,
     ownerId: string,
@@ -898,6 +1758,98 @@ export class AgentHostDatabase {
       )
       .get(leaseName, ownerId, epoch, nowMs) as LeaseRow | undefined;
     if (!row) throw new AgentHostConflictError("The scheduler lease fence is no longer valid.");
+  }
+
+  private runtimeSessionRow(
+    sessionId: string,
+  ): RuntimeSessionRow | undefined {
+    return this.database
+      .prepare(
+        `SELECT ${RUNTIME_SESSION_COLUMNS}
+         FROM runtime_sessions WHERE session_id = ?`,
+      )
+      .get(sessionId) as RuntimeSessionRow | undefined;
+  }
+
+  private replayRuntimeCommand<T>(
+    idempotencyKey: string,
+    hash: string,
+  ): T | undefined {
+    const commandKey = durableCommandKey(idempotencyKey);
+    const existing = this.database
+      .prepare(
+        "SELECT payload_hash, state, result_json FROM durable_commands WHERE idempotency_key = ?",
+      )
+      .get(commandKey) as CommandRow | undefined;
+    if (!existing) return undefined;
+    if (existing.payload_hash !== hash) {
+      throw new AgentHostConflictError(
+        "The idempotency key was already used with a different payload.",
+      );
+    }
+    if (existing.state !== "completed" || !existing.result_json) {
+      throw new AgentHostConflictError(
+        "The idempotent runtime command is not complete.",
+      );
+    }
+    return JSON.parse(existing.result_json) as T;
+  }
+
+  private insertRuntimeCommand(
+    method: string,
+    idempotencyKey: string,
+    hash: string,
+    timestamp: string,
+  ): void {
+    const commandKey = durableCommandKey(idempotencyKey);
+    this.database
+      .prepare(
+        `INSERT INTO durable_commands(
+           idempotency_key, method, payload_hash, state, created_at, updated_at
+         ) VALUES (?, ?, ?, 'in_progress', ?, ?)`,
+      )
+      .run(commandKey, method, hash, timestamp, timestamp);
+  }
+
+  private completeRuntimeCommand(
+    idempotencyKey: string,
+    result: unknown,
+    timestamp: string,
+  ): void {
+    const commandKey = durableCommandKey(idempotencyKey);
+    this.database
+      .prepare(
+        `UPDATE durable_commands
+         SET state = 'completed', result_json = ?, updated_at = ?
+         WHERE idempotency_key = ? AND state = 'in_progress'`,
+      )
+      .run(canonicalJson(result), timestamp, commandKey);
+  }
+
+  private appendRuntimeSessionEvent(
+    sessionId: string,
+    aggregateVersion: number,
+    eventType: string,
+    payload: unknown,
+    timestamp: string,
+  ): { eventId: string; sequence: number } {
+    const eventId = randomUUID();
+    const result = this.database
+      .prepare(
+        `INSERT INTO outbox_events(
+           event_id, aggregate_type, aggregate_id, aggregate_version,
+           event_type, payload_json, created_at
+         ) VALUES (?, 'runtime-session', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        eventId,
+        sessionId,
+        aggregateVersion,
+        eventType,
+        canonicalJson(payload),
+        timestamp,
+      );
+    return { eventId, sequence: Number(result.lastInsertRowid) };
   }
 
   private finishJob(input: {
@@ -916,25 +1868,41 @@ export class AgentHostDatabase {
         input.epoch,
         nowMs,
       );
-      return (
-        this.database
-          .prepare(
-            `UPDATE queue_jobs
-             SET state = ?, lease_owner_id = NULL, lease_epoch = NULL,
-                 lease_expires_at_ms = NULL, updated_at = ?
-             WHERE job_id = ? AND state = 'running'
-               AND lease_owner_id = ? AND lease_epoch = ? AND lease_expires_at_ms > ?`,
-          )
-          .run(
-            input.nextState,
-            new Date(nowMs).toISOString(),
-            input.jobId,
-            input.ownerId,
-            input.epoch,
-            nowMs,
-          ).changes === 1
-      );
+      return this.finishClaimedJob({
+        jobId: input.jobId,
+        ownerId: input.ownerId,
+        epoch: input.epoch,
+        nextState: input.nextState,
+        nowMs,
+      });
     }).immediate();
+  }
+
+  private finishClaimedJob(input: {
+    jobId: string;
+    ownerId: string;
+    epoch: number;
+    nextState: "completed" | "failed" | "cancelled";
+    nowMs: number;
+  }): boolean {
+    return (
+      this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = ?, lease_owner_id = NULL, lease_epoch = NULL,
+               lease_expires_at_ms = NULL, updated_at = ?
+           WHERE job_id = ? AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ? AND lease_expires_at_ms > ?`,
+        )
+        .run(
+          input.nextState,
+          new Date(input.nowMs).toISOString(),
+          input.jobId,
+          input.ownerId,
+          input.epoch,
+          input.nowMs,
+        ).changes === 1
+    );
   }
 }
 
@@ -960,6 +1928,7 @@ function queueJob(row: QueueJobRow): QueueJobRecord {
     jobType: row.job_type,
     payload: JSON.parse(row.payload_json),
     state: row.state,
+    recoveryPolicy: row.recovery_policy,
     availableAt: new Date(row.available_at_ms).toISOString(),
     ...(row.lease_owner_id ? { leaseOwnerId: row.lease_owner_id } : {}),
     ...(row.lease_epoch !== null ? { leaseEpoch: row.lease_epoch } : {}),
@@ -970,6 +1939,557 @@ function queueJob(row: QueueJobRow): QueueJobRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function runtimeSessionJobId(sessionId: string): string {
+  return `runtime:${sessionId}`;
+}
+
+const RUNTIME_SESSION_COLUMNS = `
+  session_id, runtime_kind, runtime_profile_id, runtime_profile_revision,
+  model_profile_id, model_profile_revision,
+  project_id, thread_id, run_id, task_id, attempt_id, agent_session_id,
+  workspace_binding_id, permission_policy_id, permission_policy_hash,
+  effective_sandbox,
+  requested_model, resolved_model, requested_reasoning, resolved_reasoning,
+  prompt_hash, prompt_byte_count,
+  owner_id, scheduler_epoch, generation, state, version, process_id, exit_code,
+  failure_code, failure_detail, last_output_sequence,
+  output_checkpoint_sequence, output_checkpoint_hash, final_response_json,
+  reported_usage_json, created_at, updated_at, started_at,
+  cancel_requested_at, cancelled_at, interrupted_at, completed_at
+`;
+
+const RUNTIME_REASONING_EFFORTS = new Set<RuntimeReasoningEffort>([
+  "auto",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+const RUNTIME_TRANSITIONS: Readonly<
+  Record<RuntimeSessionState, ReadonlySet<RuntimeSessionState>>
+> = {
+  queued: new Set(["starting", "cancelling"]),
+  starting: new Set(["running", "cancelling", "failed", "interrupted"]),
+  running: new Set(["cancelling", "completed", "failed", "interrupted"]),
+  cancelling: new Set(["cancelled", "failed", "interrupted"]),
+  completed: new Set(),
+  failed: new Set(),
+  cancelled: new Set(),
+  interrupted: new Set(),
+};
+
+function runtimeSession(row: RuntimeSessionRow): RuntimeSessionRecord {
+  return {
+    sessionId: row.session_id,
+    runtimeKind: row.runtime_kind,
+    runtimeProfileId: row.runtime_profile_id,
+    runtimeProfileRevision: row.runtime_profile_revision,
+    modelProfileId: row.model_profile_id,
+    modelProfileRevision: row.model_profile_revision,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    ...(row.run_id ? { runId: row.run_id } : {}),
+    ...(row.task_id ? { taskId: row.task_id } : {}),
+    ...(row.attempt_id ? { attemptId: row.attempt_id } : {}),
+    ...(row.agent_session_id ? { agentSessionId: row.agent_session_id } : {}),
+    workspaceBindingId: row.workspace_binding_id,
+    permissionPolicyId: row.permission_policy_id,
+    permissionPolicyHash: row.permission_policy_hash,
+    effectiveSandbox: row.effective_sandbox,
+    requestedModel: row.requested_model,
+    resolvedModel: row.resolved_model,
+    requestedReasoning: row.requested_reasoning,
+    resolvedReasoning: row.resolved_reasoning,
+    promptHash: row.prompt_hash,
+    promptByteCount: row.prompt_byte_count,
+    ownerId: row.owner_id,
+    schedulerEpoch: row.scheduler_epoch,
+    generation: row.generation,
+    state: row.state,
+    version: row.version,
+    ...(row.process_id !== null ? { processId: row.process_id } : {}),
+    ...(row.exit_code !== null ? { exitCode: row.exit_code } : {}),
+    ...(row.failure_code ? { failureCode: row.failure_code } : {}),
+    ...(row.failure_detail
+      ? { sanitizedFailureDetail: row.failure_detail }
+      : {}),
+    lastOutputSequence: row.last_output_sequence,
+    outputCheckpoint: {
+      sequence: row.output_checkpoint_sequence,
+      ...(row.output_checkpoint_hash
+        ? { hash: row.output_checkpoint_hash }
+        : {}),
+    },
+    ...(row.final_response_json
+      ? {
+          sanitizedFinalResponse: JSON.parse(
+            row.final_response_json,
+          ) as RuntimeFinalResponse,
+        }
+      : {}),
+    ...(row.reported_usage_json
+      ? {
+          sanitizedReportedUsage: JSON.parse(
+            row.reported_usage_json,
+          ) as RuntimeReportedUsage,
+        }
+      : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ...(row.started_at ? { startedAt: row.started_at } : {}),
+    ...(row.cancel_requested_at
+      ? { cancelRequestedAt: row.cancel_requested_at }
+      : {}),
+    ...(row.cancelled_at ? { cancelledAt: row.cancelled_at } : {}),
+    ...(row.interrupted_at ? { interruptedAt: row.interrupted_at } : {}),
+    ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+  };
+}
+
+function assertRuntimeSessionStartInput(
+  input: RuntimeSessionStartInput,
+): void {
+  assertRuntimeIdentifier(input.sessionId, "Runtime session ID");
+  if (input.runtimeKind !== "codex-cli") {
+    throw new AgentHostConflictError(
+      "Only the Codex CLI runtime is supported by this schema.",
+    );
+  }
+  assertRuntimeIdentifier(input.runtimeProfileId, "Runtime profile ID");
+  assertPositiveInteger(
+    input.runtimeProfileRevision,
+    "Runtime profile revision",
+  );
+  assertRuntimeIdentifier(input.modelProfileId, "Model profile ID");
+  assertPositiveInteger(input.modelProfileRevision, "Model profile revision");
+  assertRuntimeIdentifier(input.projectId, "Project ID");
+  assertRuntimeIdentifier(input.threadId, "Thread ID");
+  if (input.runId) assertRuntimeIdentifier(input.runId, "Run ID");
+  if (input.taskId) assertRuntimeIdentifier(input.taskId, "Task ID");
+  if (input.attemptId) {
+    assertRuntimeIdentifier(input.attemptId, "Attempt ID");
+  }
+  if (input.agentSessionId) {
+    assertRuntimeIdentifier(input.agentSessionId, "Agent session ID");
+  }
+  assertRuntimeIdentifier(
+    input.workspaceBindingId,
+    "Workspace binding ID",
+  );
+  assertRuntimeIdentifier(
+    input.permissionPolicyId,
+    "Permission policy ID",
+  );
+  assertRuntimeHash(
+    input.permissionPolicyHash,
+    "Permission policy hash",
+  );
+  if (input.effectiveSandbox !== "read-only") {
+    throw new AgentHostConflictError(
+      "The effective runtime sandbox must be read-only.",
+    );
+  }
+  assertRuntimeModel(input.requestedModel);
+  assertRuntimeModel(input.resolvedModel);
+  if (
+    !RUNTIME_REASONING_EFFORTS.has(input.requestedReasoning) ||
+    !RUNTIME_REASONING_EFFORTS.has(input.resolvedReasoning)
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime reasoning provenance is invalid.",
+    );
+  }
+  assertRuntimeHash(input.promptHash, "Prompt hash");
+  if (
+    !Number.isInteger(input.promptByteCount) ||
+    input.promptByteCount < 0 ||
+    input.promptByteCount > 50 * 1024 * 1024
+  ) {
+    throw new AgentHostConflictError(
+      "The prompt byte count is invalid.",
+    );
+  }
+  assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+  assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+  assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+  assertPositiveInteger(input.generation ?? 1, "Runtime generation");
+  assertRuntimeIdempotencyKey(input.idempotencyKey);
+}
+
+function assertRuntimeSessionTransitionInput(
+  input: RuntimeSessionTransitionInput,
+): void {
+  assertRuntimeIdentifier(input.sessionId, "Runtime session ID");
+  assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+  assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+  assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+  assertPositiveInteger(input.generation, "Runtime generation");
+  assertRuntimeIdempotencyKey(input.idempotencyKey);
+  if (input.processId !== undefined) {
+    assertPositiveInteger(input.processId, "Runtime process ID");
+  }
+  if (
+    input.exitCode !== undefined &&
+    (!Number.isInteger(input.exitCode) ||
+      input.exitCode < -2_147_483_648 ||
+      input.exitCode > 2_147_483_647)
+  ) {
+    throw new AgentHostConflictError("The runtime exit code is invalid.");
+  }
+  if (input.failureCode !== undefined) {
+    if (
+      !/^[a-z0-9][a-z0-9._-]{0,159}$/i.test(input.failureCode)
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime failure code is invalid.",
+      );
+    }
+  }
+  if (input.sanitizedFailureDetail !== undefined) {
+    assertSanitizedText(
+      input.sanitizedFailureDetail,
+      "The sanitized runtime failure detail",
+      2_000,
+    );
+  }
+  if (input.lastOutputSequence !== undefined) {
+    assertNonnegativeInteger(
+      input.lastOutputSequence,
+      "Last runtime output sequence",
+    );
+  }
+  if (input.outputCheckpoint) {
+    assertNonnegativeInteger(
+      input.outputCheckpoint.sequence,
+      "Runtime output checkpoint sequence",
+    );
+    if (input.outputCheckpoint.hash) {
+      assertRuntimeHash(
+        input.outputCheckpoint.hash,
+        "Runtime output checkpoint hash",
+      );
+    }
+  }
+  if (input.sanitizedFinalResponse) {
+    assertExactObjectKeys(
+      input.sanitizedFinalResponse,
+      new Set(["text", "finishReason"]),
+      "The sanitized final response",
+    );
+    assertSanitizedText(
+      input.sanitizedFinalResponse.text,
+      "The sanitized final response",
+      256 * 1024,
+    );
+    if (
+      !["stop", "length", "error", "cancelled"].includes(
+        input.sanitizedFinalResponse.finishReason,
+      )
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime final response reason is invalid.",
+      );
+    }
+  }
+  if (input.sanitizedReportedUsage) {
+    assertRuntimeReportedUsage(input.sanitizedReportedUsage);
+  }
+  if (
+    input.terminalJobState !== undefined &&
+    !["completed", "failed", "cancelled"].includes(
+      input.terminalJobState,
+    )
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal job state is invalid.",
+    );
+  }
+}
+
+function assertRuntimeTransition(
+  current: RuntimeSessionRow,
+  input: RuntimeSessionTransitionInput,
+): void {
+  if (!RUNTIME_TRANSITIONS[current.state].has(input.nextState)) {
+    throw new AgentHostConflictError(
+      `Runtime session cannot transition from '${current.state}' to '${input.nextState}'.`,
+    );
+  }
+  if (input.nextState === "running") {
+    if (input.processId === undefined) {
+      throw new AgentHostConflictError(
+        "A running runtime session requires a process ID.",
+      );
+    }
+    if (
+      current.process_id !== null &&
+      current.process_id !== input.processId
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime process identity cannot change.",
+      );
+    }
+  } else if (input.processId !== undefined) {
+    throw new AgentHostConflictError(
+      "A process ID can only be recorded when entering the running state.",
+    );
+  }
+  const terminal = isTerminalRuntimeState(input.nextState);
+  if (!terminal && (input.exitCode !== undefined || input.failureCode)) {
+    throw new AgentHostConflictError(
+      "Exit metadata is allowed only for a terminal runtime state.",
+    );
+  }
+  if (!terminal && input.sanitizedFailureDetail) {
+    throw new AgentHostConflictError(
+      "Failure detail is allowed only for a terminal runtime state.",
+    );
+  }
+  if (input.nextState === "completed" && input.exitCode !== 0) {
+    throw new AgentHostConflictError(
+      "A completed runtime session requires exit code 0.",
+    );
+  }
+  if (
+    (input.nextState === "failed" || input.nextState === "interrupted") &&
+    !input.failureCode
+  ) {
+    throw new AgentHostConflictError(
+      "Failed and interrupted runtime sessions require a failure code.",
+    );
+  }
+  if (
+    input.nextState !== "failed" &&
+    input.nextState !== "interrupted" &&
+    input.failureCode
+  ) {
+    throw new AgentHostConflictError(
+      "Only failed or interrupted runtime sessions can store a failure code.",
+    );
+  }
+  if (
+    input.nextState !== "failed" &&
+    input.nextState !== "interrupted" &&
+    input.sanitizedFailureDetail
+  ) {
+    throw new AgentHostConflictError(
+      "Only failed or interrupted runtime sessions can store failure detail.",
+    );
+  }
+  if (
+    input.lastOutputSequence !== undefined &&
+    input.lastOutputSequence < current.last_output_sequence
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime output sequence cannot move backwards.",
+    );
+  }
+  const lastOutputSequence =
+    input.lastOutputSequence ?? current.last_output_sequence;
+  if (input.outputCheckpoint) {
+    if (
+      input.outputCheckpoint.sequence <
+      current.output_checkpoint_sequence
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime output checkpoint cannot move backwards.",
+      );
+    }
+    if (input.outputCheckpoint.sequence > lastOutputSequence) {
+      throw new AgentHostConflictError(
+        "The runtime output checkpoint cannot exceed the last output sequence.",
+      );
+    }
+    if (
+      input.outputCheckpoint.sequence > 0 &&
+      !input.outputCheckpoint.hash
+    ) {
+      throw new AgentHostConflictError(
+        "A non-empty runtime output checkpoint requires a hash.",
+      );
+    }
+  }
+  if (
+    input.sanitizedFinalResponse &&
+    input.nextState !== "completed"
+  ) {
+    throw new AgentHostConflictError(
+      "Only a completed runtime session can store a final response.",
+    );
+  }
+  if (input.sanitizedReportedUsage && !terminal) {
+    throw new AgentHostConflictError(
+      "Reported usage is allowed only for a terminal runtime state.",
+    );
+  }
+  if (input.terminalJobState && !terminal) {
+    throw new AgentHostConflictError(
+      "A runtime job can only finish with a terminal session transition.",
+    );
+  }
+}
+
+function isTerminalRuntimeState(state: RuntimeSessionState): boolean {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "interrupted"
+  );
+}
+
+function assertRuntimeIdentifier(value: string, label: string): void {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > 300 ||
+    /[\0\r\n]/.test(value)
+  ) {
+    throw new AgentHostConflictError(`${label} is invalid.`);
+  }
+}
+
+function assertRuntimeModel(value: string): void {
+  if (
+    !value ||
+    value.length > 300 ||
+    !/^[a-zA-Z0-9._:/-]+$/.test(value)
+  ) {
+    throw new AgentHostConflictError("The runtime model ID is invalid.");
+  }
+}
+
+function assertRuntimeHash(value: string, label: string): void {
+  if (!/^[a-f0-9]{64}$/i.test(value)) {
+    throw new AgentHostConflictError(`${label} is invalid.`);
+  }
+}
+
+function assertSanitizedText(
+  value: string,
+  label: string,
+  maximumBytes: number,
+): void {
+  if (
+    typeof value !== "string" ||
+    Buffer.byteLength(value, "utf8") > maximumBytes ||
+    value.includes("\0")
+  ) {
+    throw new AgentHostConflictError(`${label} is invalid.`);
+  }
+}
+
+function assertNonnegativeInteger(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new AgentHostConflictError(`${label} must be a nonnegative integer.`);
+  }
+}
+
+function assertRuntimeReportedUsage(usage: RuntimeReportedUsage): void {
+  assertExactObjectKeys(
+    usage,
+    new Set([
+      "source",
+      "inputTokens",
+      "outputTokens",
+      "totalTokens",
+      "cachedInputTokens",
+      "reasoningTokens",
+    ]),
+    "The runtime usage report",
+  );
+  if (Buffer.byteLength(canonicalJson(usage), "utf8") > 4 * 1024) {
+    throw new AgentHostConflictError(
+      "The runtime usage report is too large.",
+    );
+  }
+  if (usage.source !== "cli_reported" && usage.source !== "unavailable") {
+    throw new AgentHostConflictError(
+      "The runtime usage source is invalid.",
+    );
+  }
+  const values = [
+    usage.inputTokens,
+    usage.outputTokens,
+    usage.totalTokens,
+    usage.cachedInputTokens,
+    usage.reasoningTokens,
+  ].filter((value): value is number => value !== undefined);
+  if (
+    values.some(
+      (value) =>
+        !Number.isSafeInteger(value) ||
+        value < 0 ||
+        value > 1_000_000_000_000_000,
+    )
+  ) {
+    throw new AgentHostConflictError(
+      "Runtime usage token counts must be nonnegative integers.",
+    );
+  }
+  if (
+    usage.source === "unavailable" &&
+    values.length > 0
+  ) {
+    throw new AgentHostConflictError(
+      "Unavailable runtime usage cannot contain token counts.",
+    );
+  }
+  if (
+    usage.totalTokens !== undefined &&
+    usage.inputTokens !== undefined &&
+    usage.outputTokens !== undefined &&
+    usage.totalTokens < usage.inputTokens + usage.outputTokens
+  ) {
+    throw new AgentHostConflictError(
+      "Runtime total tokens cannot be less than input plus output tokens.",
+    );
+  }
+}
+
+function assertPositiveInteger(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new AgentHostConflictError(`${label} must be a positive integer.`);
+  }
+}
+
+function assertExactObjectKeys(
+  value: unknown,
+  allowedKeys: ReadonlySet<string>,
+  label: string,
+): void {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => !allowedKeys.has(key))
+  ) {
+    throw new AgentHostConflictError(`${label} has an invalid shape.`);
+  }
+}
+
+function assertRuntimeIdempotencyKey(value: string): void {
+  if (
+    typeof value !== "string" ||
+    !/^(?!((?:sk|api[-_]?key|token|bearer|password|secret)[._:-]))[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$/i.test(
+      value,
+    )
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime idempotency key is invalid.",
+    );
+  }
+}
+
+function durableCommandKey(idempotencyKey: string): string {
+  assertRuntimeIdempotencyKey(idempotencyKey);
+  return sha256(`ari-idempotency-v1\0${idempotencyKey}`);
 }
 
 function prepareJsonMigration(sourceText: string) {

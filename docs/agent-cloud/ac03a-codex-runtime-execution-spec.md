@@ -1,10 +1,42 @@
 # AC-03A Host-owned Codex JSONL Runtime 실행 규격
 
-상태: **구현 준비 완료, production code 미시작**
+상태: **구현 진행 중 — 안전한 fake-runtime vertical slice와 전체 회귀 게이트 통과; 실제 Codex 실행 미연결**
 
 이 문서는 검증된 Provider/Agent Settings compatibility 기준선 다음에 구현할 AC-03의 첫 vertical slice를 정의한다. 목표는 Codex CLI 실행 수명을 Next.js request에서 분리해 Ari Agent Host가 소유하고, 브라우저 새로고침 뒤에도 같은 실행의 상태와 출력을 다시 읽을 수 있게 하는 것이다.
 
 이 단계는 AC-03 전체 완료가 아니다. PTY, xterm.js, 브라우저 내 대화형 로그인, Gemini CLI·Claude Code·Antigravity parity와 Windows Job Object 기반 orphan 0 검증은 후속 묶음이다.
+
+## 현재 구현 증거
+
+2026-07-17 기준으로 다음 안전 기반이 구현되었다.
+
+- Agent Host protocol/schema v2와 v1→v2 migration
+- v1→v2 적용 전 동기 SQLite backup과 checksum/integrity 검증
+- 안전한 immutable RuntimeSession provenance, `read-only` sandbox 고정
+- start transaction의 interrupt-policy queue job·outbox·idempotency와 terminal session/job 원자 전이
+- opaque idempotency key 검증·DB hash 저장과 Host lease fence를 제외한 immutable start replay hash
+- owner/lease epoch/generation fence와 strict state transition
+- lease 상실 시 active handle 취소 확인 후 재획득, 재시작 시 active session `interrupted`, 관련 job `failed`, 자동 재queue 0
+- SHA-256/UTF-8 길이/sequence/generation을 검증하는 framed append log
+- append `fsync`, 세션별 64 MiB/20,000 frame 기본 상한, durable checkpoint 대조
+- torn tail 복구, 완전한 frame/log 유실·교체 탐지, cursor/generation gap 응답, bounded page
+- split/malformed Codex JSONL의 allowlist parser와 Host-local redaction
+- Codex `turn.failed` 우선 판정과 cancel reject/not-confirmed의 명시적 terminal failure
+- disabled-by-default production supervisor와 prompt 없는 fake supervisor
+- `runtime.session.start/get/output/cancel` Host RPC
+- typed Gateway helper와 public read/output/cancel Web route; public start route 없음
+- Web cancel의 loopback same-origin 및 현재 Agent 승인 정책 재검증
+- Browser output에서 Host 내부 `stderr` frame 비공개
+
+현재 검증 결과:
+
+- `npm run check`: secret scan, typecheck, Agent Host build, ESLint, Vitest **29 files / 187 tests**, Next production build, Gateway restart test 통과
+- AC-03A 집중 회귀: **7 files / 65 tests** 통과
+- Playwright: **59 passed / 40 configured skips / 0 failed**
+- Gateway restart: Host PID·identity·lease epoch 유지와 durable event 복구 통과
+- 실제 Provider/CLI/model 호출: **0회**
+
+현재 production Host에는 실제 Codex process supervisor를 주입하지 않는다. 따라서 start RPC는 DB mutation 전에 `503 runtime_unavailable`로 실패하며 legacy Next.js Codex adapter로 조용히 fallback하지 않는다. raw prompt의 인증된 메모리 전용 ingress와 hash/byte binding, prompt·credential echo redaction lifecycle, Registry/workspace control-plane snapshot, 실제 process-tree 종료, slow-client/parallel load, message/Usage reconciliation, inspector와 실제 Codex canary가 끝나기 전에는 AC-03A 완료로 표시하지 않는다.
 
 ## 1. 시작 전 게이트
 

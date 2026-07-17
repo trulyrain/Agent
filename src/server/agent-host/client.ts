@@ -1,7 +1,27 @@
 import { randomUUID } from "node:crypto";
 
-import type { AgentHostSafeHealth, RpcMethod, RpcResponse } from "@/agent-host/protocol";
-import { AGENT_HOST_PROTOCOL_VERSION } from "@/agent-host/protocol";
+import {
+  AGENT_HOST_PROTOCOL_VERSION,
+  rpcResponseSchema,
+  runtimeSessionCancelParamsSchema,
+  runtimeSessionCancelResultSchema,
+  runtimeSessionGetParamsSchema,
+  runtimeSessionGetResultSchema,
+  runtimeSessionOutputParamsSchema,
+  runtimeSessionOutputResultSchema,
+  runtimeSessionStartParamsSchema,
+  runtimeSessionStartResultSchema,
+  type AgentHostSafeHealth,
+  type RpcMethod,
+  type RuntimeSessionCancelParams,
+  type RuntimeSessionCancelResult,
+  type RuntimeSessionGetParams,
+  type RuntimeSessionGetResult,
+  type RuntimeSessionOutputParams,
+  type RuntimeSessionOutputResult,
+  type RuntimeSessionStartParams,
+  type RuntimeSessionStartResultDto,
+} from "@/agent-host/protocol";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 
@@ -68,7 +88,26 @@ export class AgentHostClient {
         ...(idempotencyKey ? { idempotencyKey } : {}),
       }),
     });
-    const payload = (await response.json()) as RpcResponse;
+    let candidate: unknown;
+    try {
+      candidate = await response.json();
+    } catch (error) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a non-JSON RPC response.",
+        response.status,
+        { cause: error },
+      );
+    }
+    const parsed = rpcResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid RPC response envelope.",
+        response.status,
+      );
+    }
+    const payload = parsed.data;
     if (!payload.ok) {
       throw new AgentHostClientError(payload.error.code, payload.error.message, response.status);
     }
@@ -76,6 +115,43 @@ export class AgentHostClient {
       throw new AgentHostClientError("protocol_error", "Agent Host response request ID did not match.");
     }
     return payload.result as T;
+  }
+
+  async startRuntimeSession(
+    params: RuntimeSessionStartParams,
+    idempotencyKey: string,
+  ): Promise<RuntimeSessionStartResultDto> {
+    const input = parseClientInput(runtimeSessionStartParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "runtime.session.start",
+      input,
+      idempotencyKey,
+    );
+    return parseHostResult(runtimeSessionStartResultSchema, result);
+  }
+
+  async getRuntimeSession(
+    params: RuntimeSessionGetParams,
+  ): Promise<RuntimeSessionGetResult> {
+    const input = parseClientInput(runtimeSessionGetParamsSchema, params);
+    const result = await this.rpc<unknown>("runtime.session.get", input);
+    return parseHostResult(runtimeSessionGetResultSchema, result);
+  }
+
+  async readRuntimeOutput(
+    params: RuntimeSessionOutputParams,
+  ): Promise<RuntimeSessionOutputResult> {
+    const input = parseClientInput(runtimeSessionOutputParamsSchema, params);
+    const result = await this.rpc<unknown>("runtime.session.output", input);
+    return parseHostResult(runtimeSessionOutputResultSchema, result);
+  }
+
+  async cancelRuntimeSession(
+    params: RuntimeSessionCancelParams,
+  ): Promise<RuntimeSessionCancelResult> {
+    const input = parseClientInput(runtimeSessionCancelParamsSchema, params);
+    const result = await this.rpc<unknown>("runtime.session.cancel", input);
+    return parseHostResult(runtimeSessionCancelResultSchema, result);
   }
 
   private async request(pathname: string, init: RequestInit): Promise<Response> {
@@ -106,6 +182,36 @@ export class AgentHostClient {
   }
 }
 
+function parseClientInput<T>(
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  value: unknown,
+): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new AgentHostClientError(
+      "invalid_request",
+      "Agent Host runtime input did not match the safe RPC contract.",
+      400,
+    );
+  }
+  return parsed.data;
+}
+
+function parseHostResult<T>(
+  schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } },
+  value: unknown,
+): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new AgentHostClientError(
+      "protocol_error",
+      "Agent Host returned an invalid runtime result.",
+      502,
+    );
+  }
+  return parsed.data;
+}
+
 export function createAgentHostClient(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): AgentHostClient | undefined {
@@ -117,6 +223,20 @@ export function createAgentHostClient(
     token,
     timeoutMs: positiveInteger(env.ARI_AGENT_HOST_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
   });
+}
+
+export function requireAgentHostClient(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): AgentHostClient {
+  const client = createAgentHostClient(env);
+  if (!client) {
+    throw new AgentHostClientError(
+      "not_configured",
+      "Agent Host is not configured for this Ari server.",
+      503,
+    );
+  }
+  return client;
 }
 
 export async function safeAgentHostStatus(

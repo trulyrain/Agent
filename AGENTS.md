@@ -4,25 +4,27 @@
 
 ## 현재 임무
 
-- Terra Phase 1, `agent-cloud-ac01`, `agent-cloud-ac02a` tag를 기준선으로 보존하고, 현재 구현 범위는 `docs/agent-cloud/provider-agent-settings-spec.md`의 **Provider/Runtime 등록·편집과 Agent 모델 정책 설정**이다.
-- 작업 순서는 `타입 계약 -> 안전한 인증/진단 -> Provider wizard/편집 -> Agent editor -> 실제 선택 경로 검증`이다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
-- AC-01의 Registry/workspace/file browser와 AC-02A Agent Host/durable state 계약을 유지한다. 환경변수 seed는 읽기 전용 호환 항목으로 분리하고, 사용자가 직접 등록한 연결과 혼동시키지 않는다.
-- 외부 API 연결은 raw credential을 Registry/JSON/응답에 넣지 않고 OS 계정에 묶인 encrypted secret store가 준비된 경우에만 입력·교체를 허용한다. CLI 연결은 서버에서 설치·로그인 상태를 진단하고 자격증명을 복제하지 않는다.
-- AC-02D immutable Chat/Work dispatch, AC-03 PTY/대화형 CLI 로그인, 파일 write/delete/upload, Git worktree 생성, 원격 Forge write는 자동으로 시작하지 않는다.
+- Terra Phase 1, `agent-cloud-ac01`, `agent-cloud-ac02a`, `agent-cloud-provider-settings` tag를 기준선으로 보존하고, 현재 구현 범위는 `docs/agent-cloud/ac03a-codex-runtime-execution-spec.md`의 **Host-owned Codex JSONL Runtime**이다.
+- 작업 순서는 `protocol/schema 계약 -> migration/rollback -> RuntimeSession 상태/outbox/idempotency -> framed log/parser -> fake process supervisor -> Host RPC/Gateway -> 실제 Codex canary`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
+- AC-01 Registry/workspace/file browser, AC-02A Agent Host/durable state, Provider/Agent Settings와 exact Chat dispatch 계약을 유지한다.
+- 이번 단계는 비대화형 Codex JSONL session만 구현한다. prompt는 argv·DB·outbox·로그·browser payload에 넣지 않고 Host 메모리에서 stdin으로만 전달한다.
+- AC-03 전체 PTY/xterm, 브라우저 대화형 CLI 로그인, Gemini/Claude/Antigravity parity, 파일 write/delete/upload, Git worktree 생성, 원격 Forge write는 자동으로 시작하지 않는다.
 - 실제 키 폐기·발급, CLI 로그인, 외부 Provider/Forge의 상태 변경은 사용자가 수행하거나 명시적으로 승인해야 하는 외부 선행 조건이다. 이를 완료했다고 추정하지 않는다.
 
 ## 먼저 읽을 문서
 
 1. `docs/agent-cloud/README.md`
-2. `docs/agent-cloud/registry-workspace-spec.md`
-3. `docs/agent-cloud/work-breakdown.md`
-4. `docs/agent-cloud/acceptance-matrix.md`
-5. `docs/agent-cloud/provider-agent-orchestration-plan.md`
-6. `docs/agent-cloud/target-architecture.md`
-7. `docs/agent-cloud/orca-analysis.md`
-8. `docs/agent-cloud/ac01-final-report.md`
-9. `docs/implementation/terra-phase-1/final-report.md`
-10. `docs/architecture.md`, `docs/security.md`, 루트 `README.md`
+2. `docs/agent-cloud/ac03a-codex-runtime-execution-spec.md`
+3. `docs/agent-cloud/provider-agent-settings-final-report.md`
+4. `docs/agent-cloud/registry-workspace-spec.md`
+5. `docs/agent-cloud/work-breakdown.md`
+6. `docs/agent-cloud/acceptance-matrix.md`
+7. `docs/agent-cloud/provider-agent-orchestration-plan.md`
+8. `docs/agent-cloud/target-architecture.md`
+9. `docs/agent-cloud/orca-analysis.md`
+10. `docs/agent-cloud/ac02a-final-report.md`
+11. `docs/implementation/terra-phase-1/final-report.md`
+12. `docs/architecture.md`, `docs/security.md`, 루트 `README.md`
 
 지침이 충돌하면 보안 불변조건과 이 파일, Agent Cloud 실행 패킷, 기존 Phase 1 문서, 로드맵 순으로 우선한다.
 
@@ -68,7 +70,7 @@
 
 ## 완료 및 보고 규칙
 
-- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/provider-agent-settings-spec.md`의 acceptance다.
-- 실패하거나 실행하지 못한 검증이 있으면 Provider/Agent Settings 완료로 표시하지 않는다.
-- 완료 보고는 변경 파일, 타입별 등록/편집, credential 경계, 모델 동기화, Agent 선택 정책, 실제 dispatch 범위, 접근성, 보안과 미검증 위험을 포함한다.
+- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/ac03a-codex-runtime-execution-spec.md`의 acceptance다.
+- 실패하거나 실행하지 못한 검증이 있으면 AC-03A 완료로 표시하지 않는다.
+- 완료 보고는 변경 파일, RuntimeSession/RPC/출력/lease/cancel 경계, prompt·credential 경계, 실제 process/dispatch 범위, 접근성, 보안과 미검증 위험을 포함한다.
 - Agent별·Model별 사용량은 제품 또는 실행 환경이 실제로 측정한 값만 보고한다. telemetry가 없으면 `측정 불가`라고 쓰고 추정하지 않는다.

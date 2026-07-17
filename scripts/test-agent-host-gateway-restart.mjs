@@ -17,7 +17,8 @@ if (!existsSync(hostEntry) || !existsSync(gatewayEntry)) {
 const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "ari-gateway-restart-"));
 const token = randomBytes(48).toString("base64url");
 const hostPort = await availablePort();
-const gatewayPort = await availablePort();
+let gatewayPort = await availablePort();
+while (gatewayPort === hostPort) gatewayPort = await availablePort();
 const children = [];
 
 try {
@@ -27,7 +28,11 @@ try {
     ARI_AGENT_HOST_DB: path.join(temporaryRoot, "host", "agent-host.db"),
   });
   children.push(host);
-  const initialHost = await waitForJson(`http://127.0.0.1:${hostPort}/health`, 30_000);
+  const initialHost = await waitForJson(
+    `http://127.0.0.1:${hostPort}/health`,
+    30_000,
+    host,
+  );
   assert(initialHost.status === "ok", "Agent Host did not acquire the scheduler lease.");
 
   let gateway = startGateway();
@@ -35,6 +40,7 @@ try {
   const initialGateway = await waitForJson(
     `http://127.0.0.1:${gatewayPort}/api/agent-host/health`,
     45_000,
+    gateway,
   );
   assert(initialGateway.status === "ready", "Initial Gateway did not see a ready Agent Host.");
 
@@ -62,6 +68,7 @@ try {
   const restartedGateway = await waitForJson(
     `http://127.0.0.1:${gatewayPort}/api/agent-host/health`,
     45_000,
+    gateway,
   );
   const events = await rpc("outbox.list", { afterSequence: 0, limit: 20 });
   assert(restartedGateway.health?.pid === initialHost.pid, "Restarted Gateway attached to a different Host PID.");
@@ -112,6 +119,9 @@ function startChild(entry, extraEnvironment) {
   capture(child.stdout, output);
   capture(child.stderr, output);
   child.safeOutput = output;
+  child.once("error", (error) => {
+    child.safeSpawnError = safeError(error);
+  });
   return child;
 }
 
@@ -143,7 +153,7 @@ async function rpc(method, params, idempotencyKey) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      protocolVersion: 1,
+      protocolVersion: 2,
       requestId: randomUUID(),
       method,
       params,
@@ -158,7 +168,7 @@ async function rpc(method, params, idempotencyKey) {
   return payload.result;
 }
 
-async function waitForJson(url, timeoutMs) {
+async function waitForJson(url, timeoutMs, child) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
@@ -171,7 +181,10 @@ async function waitForJson(url, timeoutMs) {
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  throw new Error(`Timed out waiting for a local process endpoint: ${safeError(lastError)}`);
+  const diagnostic = safeChildDiagnostic(child);
+  throw new Error(
+    `Timed out waiting for a local process endpoint: ${safeError(lastError)}${diagnostic ? ` (${diagnostic})` : ""}`,
+  );
 }
 
 async function stopChild(child) {
@@ -220,4 +233,20 @@ function assert(condition, message) {
 
 function safeError(error) {
   return error instanceof Error ? error.name : "UnknownError";
+}
+
+function safeChildDiagnostic(child) {
+  if (!child) return "";
+  const output = child.safeOutput
+    .slice(-3)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .replace(/[A-Za-z0-9_+/=-]{32,}/g, "[redacted]")
+    .slice(0, 500);
+  return [
+    child.safeSpawnError ? `spawn=${child.safeSpawnError}` : "",
+    child.exitCode !== null ? `exit=${child.exitCode}` : "",
+    child.signalCode ? `signal=${child.signalCode}` : "",
+    output,
+  ].filter(Boolean).join(" ");
 }

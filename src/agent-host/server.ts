@@ -12,6 +12,7 @@ import {
   type RpcSuccess,
 } from "./protocol";
 import { AgentHostService } from "./service";
+import type { RuntimeProcessSupervisor } from "./runtime/supervisor";
 
 const MAX_RPC_BODY_BYTES = 52 * 1024 * 1024;
 
@@ -21,6 +22,8 @@ export interface AgentHostServerOptions {
   hostId: string;
   port?: number;
   leaseTtlMs?: number;
+  runtimeDirectory?: string;
+  runtimeSupervisor?: RuntimeProcessSupervisor;
 }
 
 export class AgentHostServer {
@@ -43,6 +46,8 @@ export class AgentHostServer {
     this.service = new AgentHostService(options.database, {
       hostId: options.hostId,
       schedulerLeaseTtlMs: options.leaseTtlMs,
+      runtimeDirectory: options.runtimeDirectory,
+      runtimeSupervisor: options.runtimeSupervisor,
     });
     this.server = http.createServer((request, response) => {
       void this.route(request, response);
@@ -74,13 +79,13 @@ export class AgentHostServer {
       if (!address || typeof address === "string") throw new Error("Agent Host did not receive a TCP address.");
       this.listeningPort = address.port;
     } catch (error) {
-      this.service.stop();
+      await this.service.stop();
       throw error;
     }
   }
 
   async close(): Promise<void> {
-    this.service.stop();
+    await this.service.stop();
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));
@@ -106,7 +111,7 @@ export class AgentHostServer {
       const body = await readJsonBody(request);
       const rpcRequest = rpcRequestSchema.parse(body);
       requestId = rpcRequest.requestId;
-      const result = this.service.handle(rpcRequest);
+      const result = await this.service.handle(rpcRequest);
       const payload: RpcSuccess = {
         protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId,

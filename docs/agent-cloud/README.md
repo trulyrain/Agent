@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-01·AC-02A 완료, Web Gateway Provider/Agent Settings compatibility slice 검증, AC-02B Host 소유권 전환 이후 구현 계획 확정**
+상태: **AC-01·AC-02A·Provider/Agent Settings 완료, AC-03A Host-owned Codex Runtime 안전 기반 구현 중**
 작성 기준일: 2026-07-16  
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -33,7 +33,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 
 ## 현재 구현과의 관계
 
-현재 Ari에는 이미 대화, LLM 기반 plan 생성, specialist 역할, verifier/synthesizer, provider routing, usage의 기초가 있다. 반면 JSON 파일 저장소, Next.js 프로세스 내부 실행, 일회성 provider 호출 구조라서 지속형 Agent와 terminal, worktree, 원격 Forge 작업을 안전하게 수용할 수 없다.
+현재 Ari에는 대화, LLM 기반 plan 생성, specialist 역할, verifier/synthesizer, provider routing, usage와 별도 Agent Host/SQLite WAL 기반 durable state가 있다. AC-03A에서는 RuntimeSession schema, interrupt recovery, fsync·상한·checkpoint 검증 framed output, fake supervisor, Host RPC와 승인 정책을 재검증하는 Web read/cancel 경계까지 구현했다. 전체 `npm run check`와 Playwright 59건이 통과했지만, 실제 Codex process와 인증된 메모리 전용 raw prompt ingress, process-tree 종료, message/Usage reconciliation은 아직 Next.js의 기존 일회성 provider 경로에서 분리되지 않았다. 따라서 AC-03A나 지속형 terminal·worktree·원격 Forge 완료를 주장하지 않는다.
 
 이 설계는 기존 `docs/implementation/terra-phase-1`을 대체하지 않는다. 다음 순서를 강제한다.
 
