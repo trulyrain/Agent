@@ -159,6 +159,8 @@ type ConnectionDraft = {
 };
 type AgentDraft = {
   id?: string;
+  familyId?: string;
+  revision?: number;
   displayName: string;
   role: string;
   selectionMode: "auto" | "manual";
@@ -876,6 +878,8 @@ export function RegistrySettings({
         : "";
     return {
       id: item.id,
+      familyId: item.familyId,
+      revision: item.revision,
       displayName: item.displayName,
       role: item.roles[0] ?? "custom",
       selectionMode: item.modelSelector.mode ?? (modelId ? "manual" : "auto"),
@@ -908,6 +912,31 @@ export function RegistrySettings({
     resetConnection();
     resetForge();
     if (copy) onMessage("기본 템플릿에서 역할과 이름만 복제했습니다. 모델·권한·실행 한도를 새 Agent에 맞게 검토하세요.");
+  }
+
+  function restoreAgentVersion(item: AgentDefinition) {
+    if (!agentDraft?.id || !agentDraft.familyId) return;
+    if (!agentPolicyEditable(item)) {
+      onMessage(
+        "이 revision에는 현재 편집기가 보존할 수 없는 고급 정책이 있어 복원이 차단되었습니다.",
+      );
+      return;
+    }
+    const restored = agentDraftFrom(item);
+    setAgentDraft({
+      ...restored,
+      id: agentDraft.id,
+      familyId: agentDraft.familyId,
+      revision: agentDraft.revision,
+      // Historical revisions are deliberately marked inactive when a new
+      // current revision is created. Restoring configuration must preserve
+      // the current Agent's explicit enabled/disabled state instead of
+      // copying that archival marker.
+      enabled: agentDraft.enabled,
+    });
+    onMessage(
+      `rev ${item.revision} 구성을 새 revision 후보로 불러왔습니다. 변경 내용을 확인하고 저장하세요.`,
+    );
   }
 
   async function saveAgent() {
@@ -1281,12 +1310,20 @@ export function RegistrySettings({
               <AgentEditor
                 draft={agentDraft}
                 setDraft={setAgentDraft}
+                versions={registry.agentDefinitions
+                  .filter(
+                    (item) =>
+                      item.familyId === agentDraft.familyId &&
+                      item.id !== agentDraft.id,
+                  )
+                  .sort((left, right) => right.revision - left.revision)}
                 owners={userOwners}
                 models={agentModels}
                 selectedOwner={selectedOwner}
                 busy={busy}
                 onSave={() => void saveAgent()}
                 onDelete={() => void deleteAgent()}
+                onRestore={restoreAgentVersion}
                 onClose={() => {
                   if (confirmDiscard()) resetAgent();
                 }}
@@ -2140,22 +2177,26 @@ function CommandRow({ label, command, onCopy }: { label: string; command: string
 function AgentEditor({
   draft,
   setDraft,
+  versions,
   owners,
   models,
   selectedOwner,
   busy,
   onSave,
   onDelete,
+  onRestore,
   onClose,
 }: {
   draft: AgentDraft;
   setDraft: (value: AgentDraft) => void;
+  versions: AgentDefinition[];
   owners: Owner[];
   models: ModelProfile[];
   selectedOwner?: Owner;
   busy: boolean;
   onSave: () => void;
   onDelete: () => void;
+  onRestore: (version: AgentDefinition) => void;
   onClose: () => void;
 }) {
   const selectedModel = models.find((item) => item.id === draft.modelId);
@@ -2180,6 +2221,45 @@ function AgentEditor({
         onClose={onClose}
       />
       <div className="editor-form agent-form">
+        {draft.id && (
+          <section className="agent-version-strip" aria-label="Agent revision 이력">
+            <div>
+              <strong>현재 rev {draft.revision ?? "—"}</strong>
+              <span>
+                저장할 때마다 이전 실행 snapshot은 유지되고 새 revision이
+                생성됩니다.
+              </span>
+            </div>
+            {versions.length > 0 ? (
+              <details>
+                <summary>이전 revision {versions.length}개</summary>
+                <div>
+                  {versions.map((version) => (
+                    <button
+                      type="button"
+                      key={version.id}
+                      disabled={busy}
+                      onClick={() => onRestore(version)}
+                    >
+                      <span>
+                        <strong>rev {version.revision}</strong>
+                        <small>
+                          {version.displayName} ·{" "}
+                          {roleLabels[version.roles[0]] ??
+                            version.roles[0] ??
+                            "custom"}
+                        </small>
+                      </span>
+                      새 revision으로 복원
+                    </button>
+                  ))}
+                </div>
+              </details>
+            ) : (
+              <small>아직 이전 revision이 없습니다.</small>
+            )}
+          </section>
+        )}
         <section className="editor-section">
           <SectionHeading number="01" title="Agent 역할" description="역할은 향후 Work 오케스트레이터의 배정 기준으로 사용됩니다." />
           <label className="form-field"><span>Agent 이름</span><input value={draft.displayName} maxLength={160} onChange={(event) => setDraft({ ...draft, displayName: event.target.value })} /></label>

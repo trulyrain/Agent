@@ -270,6 +270,17 @@ Browser Lab은 terminal/Run/Review 핵심이 안정된 뒤 AC-06 후반에 추�
 
 완료 조건: mouse 없이 terminal 두 개를 분할/이동/닫고, Inbox에서 승인 후 해당 Run/diff로 이동하며, refresh 뒤 layout과 실제 process 상태가 복구된다.
 
+### AC-06 Beta 현재 판정
+
+2026-07-29 기준 AC06-01~09는 pane Workbench, Inbox/Review, Task DAG,
+Agent/Provider/runtime/model/reasoning/usage provenance, Agent revision rollback과
+360/768/desktop E2E를 통과했다. 실제 Host-owned Terminal 두 process,
+warm attach, restart 보존과 secret redaction canary도 통과해 **Beta 완료**로
+판정한다. managed Browser Lab은 Beta 후속 확장이고 AC-07/AC-08은 시작하지
+않았다. 상세 결과는
+[AC-06 Web Agent IDE Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md)를
+따른다.
+
 ## AC-07 — Remote PWA와 운영 보안
 
 목표: PC의 Agent Host를 개인 Agent Cloud처럼 안전하게 원격 관리한다.

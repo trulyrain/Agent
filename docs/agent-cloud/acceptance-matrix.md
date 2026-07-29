@@ -94,6 +94,23 @@ Host 강제 종료 exact root orphan 0을 통과했다. CLI parity 전체인 AC0
 | AC06-08 | mode UX | 새 대화에서만 Chat/Work를 선택하고 기존 대화에는 잠긴 mode가 명확히 표시 | E2E/a11y audit |
 | AC06-09 | Agent provenance | 우측 panel에서 모든 Agent의 역할, Provider/runtime/model/reasoning/status/elapsed/usage source 확인 | UI/data assertion |
 
+## AC-06 Beta 판정
+
+2026-07-29 기준 AC06-01~09는
+`tests/e2e/agent-cloud-web-ide.spec.ts`와 기존 baseline/feedback/Phase 1,
+Files, Registry 회귀에서 통과했다. 전용 시나리오는 desktop 기능 5건과
+desktop/tablet/mobile 반응형 3건으로 7 passed였고, 기존 회귀 45건도
+모두 통과했다. 실제 Host-owned Terminal canary는 서로 다른 process 2개,
+동일 process warm attach, 연속 output, secret redaction, restart 상태 보존,
+automatic respawn 0과 controller empty 2건을 확인했다.
+
+따라서 AC-06 Web Agent IDE는 **Beta 완료**다. Browser Lab은 arbitrary
+iframe으로 대체하지 않고 managed browser runtime 후속 acceptance로 남긴다.
+AC-07 원격 공개와 AC-08 Agent marketplace는 시작하지 않았으며,
+Gemini/Claude/Antigravity CLI parity와 HTTP-only GitLab 외부 canary가
+완료된 것으로 보지 않는다. 상세 evidence와 rollback은
+[AC-06 Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md)를 따른다.
+
 ## AC-04/AC-05 현재 판정
 
 2026-07-27 기준 AC04-01~05/07~08/10과

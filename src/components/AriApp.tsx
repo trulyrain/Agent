@@ -58,6 +58,26 @@ import type {
 } from "@/core/types";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import { AccessibleDialog } from "./AccessibleDialog";
+import {
+  AgentWorkbench,
+  type WorkbenchSurfaceKind,
+} from "./AgentWorkbench";
+import {
+  AgentInboxPanel,
+  type AgentInboxItem,
+} from "./AgentInboxPanel";
+import {
+  AgentFleetPanel,
+  RepositoriesPanel,
+  UsageWorkbenchPanel,
+  type FleetEntry,
+  type UsagePanelData,
+} from "./AgentIdePanels";
+import {
+  RunReviewPanel,
+  type ReviewArtifact,
+  type RunReviewSummary,
+} from "./RunReviewPanel";
 import { SettingsApp, type Settings as SettingsSnapshot } from "./SettingsApp";
 import { ProjectWorkspaceSettings, WorkspaceFilesPanel } from "./WorkspaceFilesPanel";
 import {
@@ -123,6 +143,7 @@ interface MessageView {
 
 interface TaskView {
   id: string;
+  dependsOn?: string[];
   planTaskId?: string;
   planRevision?: number;
   toolGrant?: string[];
@@ -485,6 +506,302 @@ function runTasks(run?: RunView) {
   return run.plan?.tasks ?? [];
 }
 
+function buildInboxItems(
+  runs: RunView[],
+  threads: ThreadView[],
+  projects: ProjectView[],
+  busy: boolean,
+): AgentInboxItem[] {
+  const threadById = new Map(threads.map((thread) => [thread.id, thread]));
+  const projectById = new Map(
+    projects.map((project) => [project.id, project]),
+  );
+  return runs
+    .flatMap((run): AgentInboxItem[] => {
+      const thread = threadById.get(run.threadId);
+      const project = thread
+        ? projectById.get(thread.projectId)
+        : undefined;
+      if (!thread || !project || project.status !== "active") return [];
+      const base = {
+        id: `inbox:${run.id}`,
+        runId: run.id,
+        threadId: thread.id,
+        projectId: project.id,
+        projectName: project.name,
+        title: run.objective,
+        createdAt: run.updatedAt,
+        busy,
+      };
+      if (run.status === "awaiting_approval") {
+        return [{
+          ...base,
+          kind: "approval",
+          detail: "실행 계획 승인 대기",
+        }];
+      }
+      if (run.completion?.outcome === "needs_review") {
+        return [{
+          ...base,
+          kind: "review",
+          detail: run.completion.notes[0] ?? "검증 결과 확인 필요",
+        }];
+      }
+      if (run.status === "failed" || run.status === "interrupted") {
+        return [{
+          ...base,
+          kind: "error",
+          detail: run.error ?? taskStatusLabel(run.status),
+        }];
+      }
+      if (run.status === "completed") {
+        const artifactCount = runTasks(run).reduce(
+          (count, task) =>
+            count + (task.worktreeResult?.artifacts.length ?? 0),
+          0,
+        );
+        return [{
+          ...base,
+          kind: "completed",
+          detail: artifactCount
+            ? `검증된 산출물 ${artifactCount}개`
+            : "최종 결과 확인 가능",
+        }];
+      }
+      return [];
+    })
+    .sort(
+      (left, right) =>
+        inboxPriority(left.kind) - inboxPriority(right.kind) ||
+        right.createdAt.localeCompare(left.createdAt),
+    )
+    .slice(0, 30);
+}
+
+function inboxPriority(kind: AgentInboxItem["kind"]) {
+  return { approval: 0, error: 1, review: 2, completed: 3 }[kind];
+}
+
+function buildRunReviewSummary(
+  run: RunView | undefined,
+  orchestration: OrchestrationView | undefined,
+  registry: PublicRegistrySnapshot | undefined,
+): RunReviewSummary | undefined {
+  if (!run) return undefined;
+  const tasks = runTasks(run);
+  const taskById = new Map(
+    orchestration?.tasks.map((task) => [task.taskId, task]) ?? [],
+  );
+  const settledUsage = new Map(
+    orchestration?.usage
+      .filter((usage) => usage.state === "settled")
+      .map((usage) => [usage.attemptId, usage]) ?? [],
+  );
+  const artifacts: ReviewArtifact[] = tasks.flatMap((task) => {
+    const receipt = task.worktreeResult;
+    if (!receipt) return [];
+    return receipt.artifacts.map((artifact) => ({
+      attemptId: receipt.attemptId,
+      taskTitle: task.title,
+      path: artifact.path,
+      byteCount: artifact.byteCount,
+      contentSha256: artifact.contentSha256,
+      mediaType: artifact.mediaType,
+      commitSha: receipt.commitSha,
+      branchName: receipt.branchName,
+    }));
+  });
+  return {
+    id: run.id,
+    objective: run.objective,
+    status: run.status,
+    outcome: run.completion?.outcome,
+    result: run.result,
+    error: run.error,
+    verificationStatus: run.completion?.verification.status,
+    verificationAgent:
+      run.completion?.verification.agent ??
+      run.verificationAssignment?.agent,
+    verificationNotes: run.completion?.verification.notes ?? [],
+    artifacts,
+    attempts:
+      orchestration?.attempts.map((attempt) => {
+        const task = taskById.get(attempt.taskId);
+        const provider = registry?.providerConnections.find(
+          (candidate) =>
+            candidate.id === attempt.providerConnectionId &&
+            candidate.revision === attempt.providerConnectionRevision,
+        );
+        const model = registry?.modelProfiles.find(
+          (candidate) =>
+            candidate.id === attempt.modelProfileId &&
+            candidate.revision === attempt.modelProfileRevision,
+        );
+        const runtime = registry?.runtimeProfiles.find(
+          (candidate) =>
+            candidate.id === attempt.runtimeProfileId &&
+            candidate.revision === attempt.runtimeProfileRevision,
+        );
+        const usage = settledUsage.get(attempt.attemptId);
+        return {
+          attemptId: attempt.attemptId,
+          taskId: attempt.taskId,
+          role: task?.role ?? "Agent",
+          attemptNumber: attempt.attemptNumber,
+          provider:
+            provider?.displayName ?? attempt.providerConnectionId,
+          model: model?.modelId ?? attempt.modelProfileId,
+          runtime: runtime?.displayName,
+          reasoning: reasoningEffortLabels[attempt.reasoningEffort],
+          state: attempt.state,
+          inputTokens: usage?.inputTokens,
+          outputTokens: usage?.outputTokens,
+          usageSource: usage?.source ?? "unavailable",
+        };
+      }) ?? [],
+  };
+}
+
+function buildFleetEntries(
+  registry: PublicRegistrySnapshot | undefined,
+  orchestration: OrchestrationView | undefined,
+): FleetEntry[] {
+  if (!registry) return [];
+  const activeAttemptStates = new Set([
+    "reserved",
+    "dispatching",
+    "dispatched",
+    "running",
+    "waiting",
+  ]);
+  return registry.agentDefinitions
+    .filter((agent) => agent.isCurrent && !agent.userDisabled)
+    .map((agent) => {
+      const attempts =
+        orchestration?.attempts.filter(
+          (attempt) =>
+            attempt.agentDefinitionId === agent.id &&
+            attempt.agentDefinitionRevision === agent.revision,
+        ) ?? [];
+      const running = attempts.some((attempt) =>
+        activeAttemptStates.has(attempt.state),
+      );
+      const modelId = agent.modelSelector.allowedModelIds[0];
+      const model = registry.modelProfiles.find(
+        (candidate) => candidate.id === modelId,
+      );
+      const runtimeId =
+        model?.runtimeProfileId ??
+        agent.runtimeSelector.allowedRuntimeIds[0];
+      const runtime = registry.runtimeProfiles.find(
+        (candidate) => candidate.id === runtimeId,
+      );
+      const provider = registry.providerConnections.find(
+        (candidate) => candidate.id === model?.providerConnectionId,
+      );
+      const usage = orchestration?.usage.filter(
+        (item) =>
+          attempts.some(
+            (attempt) => attempt.attemptId === item.attemptId,
+          ) && item.state === "settled",
+      ) ?? [];
+      const measured = usage.filter(
+        (item) => item.totalTokens !== undefined,
+      );
+      const executable =
+        agent.modelSelector.mode === "manual"
+          ? Boolean(
+              model &&
+                model.enabled &&
+                model.availability !== "unavailable" &&
+                ((runtime &&
+                  runtime.enabled &&
+                  runtime.availability === "ready") ||
+                  (provider &&
+                    provider.enabled &&
+                    provider.health === "ready")),
+            )
+          : registry.modelProfiles.some(
+              (candidate) =>
+                candidate.enabled &&
+                candidate.availability !== "unavailable",
+            );
+      const state: FleetEntry["state"] = running
+        ? "running"
+        : !agent.enabled
+          ? "disabled"
+          : executable
+            ? "ready"
+            : "unavailable";
+      return {
+        id: agent.id,
+        name: agent.displayName,
+        role: agent.roles.join(", ") || "custom",
+        revision: agent.revision,
+        enabled: agent.enabled,
+        managedBy: agent.managedBy,
+        selection:
+          agent.modelSelector.mode === "manual"
+            ? "고정 모델"
+            : "자동 정책",
+        runtime:
+          runtime?.displayName ??
+          provider?.displayName ??
+          (agent.modelSelector.mode === "manual"
+            ? "실행 경로 미확인"
+            : "정책 라우팅"),
+        model:
+          model?.modelId ??
+          (agent.modelSelector.mode === "manual"
+            ? "모델 미확인"
+            : "자동 선택"),
+        state,
+        attempts: attempts.length,
+        totalTokens: measured.length
+          ? measured.reduce(
+              (total, item) => total + (item.totalTokens ?? 0),
+              0,
+            )
+          : undefined,
+        usageSource:
+          [...new Set(usage.map((item) => item.source))].join(", ") ||
+          "unavailable",
+      };
+    })
+    .sort(
+      (left, right) =>
+        Number(right.state === "running") -
+          Number(left.state === "running") ||
+        Number(right.enabled) - Number(left.enabled) ||
+        left.name.localeCompare(right.name),
+    );
+}
+
+function buildUsagePanelData(
+  usage: BootstrapState["usage"],
+): UsagePanelData {
+  return {
+    requests: usage?.requests ?? 0,
+    measuredRequests: usage?.measuredRequests ?? 0,
+    costMeasuredRequests: usage?.costMeasuredRequests ?? 0,
+    inputTokens: usage?.inputTokens,
+    outputTokens: usage?.outputTokens,
+    totalTokens: usage?.totalTokens,
+    estimatedCostUsd: usage?.estimatedCostUsd,
+    tokenSources: usage?.sources ?? [],
+    costSources: usage?.costSources ?? [],
+    byProvider:
+      usage?.byProvider?.map((entry) => ({
+        provider: entry.provider,
+        requests: entry.requests,
+        measuredRequests: entry.measuredRequests ?? 0,
+        totalTokens: entry.totalTokens,
+        costMeasuredRequests: entry.costMeasuredRequests ?? 0,
+        estimatedCostUsd: entry.estimatedCostUsd,
+      })) ?? [],
+  };
+}
+
 function formatTime(value: string) {
   return new Intl.DateTimeFormat("ko-KR", {
     hour: "2-digit",
@@ -646,9 +963,8 @@ export function AriApp() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [orchestration, setOrchestration] = useState<OrchestrationView>();
-  const [inspectorView, setInspectorView] = useState<
-    "run" | "files" | "terminal"
-  >("run");
+  const [inspectorView, setInspectorView] =
+    useState<WorkbenchSurfaceKind>("run");
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [projectDialog, setProjectDialog] = useState(false);
   const [projectName, setProjectName] = useState("");
@@ -785,6 +1101,26 @@ export function AriApp() {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   const activeRunId = activeRun?.id;
   const activeRunStatus = activeRun?.status;
+  const inboxItems = buildInboxItems(
+    state.runs,
+    state.threads,
+    state.projects,
+    sending,
+  );
+  const reviewSummary = buildRunReviewSummary(
+    activeRun,
+    orchestration?.run.runId === activeRun?.id
+      ? orchestration
+      : undefined,
+    state.registry,
+  );
+  const fleetEntries = buildFleetEntries(
+    state.registry,
+    orchestration?.run.runId === activeRun?.id
+      ? orchestration
+      : undefined,
+  );
+  const usagePanelData = buildUsagePanelData(state.usage);
   const activeForgeConnections = (
     state.registry?.forgeConnections ?? []
   ).filter(
@@ -942,7 +1278,12 @@ export function AriApp() {
   }, [activeRun, hasPendingChat, loadState, sending]);
 
   useEffect(() => {
-    if (!activeRunId || !activeRunStatus || !inspectorOpen || inspectorView !== "run") return;
+    if (
+      !activeRunId ||
+      !activeRunStatus ||
+      !inspectorOpen ||
+      (inspectorView !== "run" && inspectorView !== "review")
+    ) return;
     let disposed = false;
     const loadOrchestration = async () => {
       try {
@@ -1891,6 +2232,68 @@ export function AriApp() {
     if (window.matchMedia("(max-width: 850px)").matches) setSidebarOpen(false);
   }
 
+  function openInbox() {
+    setInspectorView("inbox");
+    setInspectorOpen(true);
+    if (window.matchMedia("(max-width: 850px)").matches) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function openReview() {
+    setInspectorView("review");
+    setInspectorOpen(true);
+    if (window.matchMedia("(max-width: 850px)").matches) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function openWorkbenchSurface(surface: WorkbenchSurfaceKind) {
+    setInspectorView(surface);
+    setInspectorOpen(true);
+    if (window.matchMedia("(max-width: 850px)").matches) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function openInboxItem(item: AgentInboxItem) {
+    const thread = state.threads.find(
+      (candidate) => candidate.id === item.threadId,
+    );
+    if (!thread) {
+      setError("선택한 Inbox 항목의 대화를 찾을 수 없습니다.");
+      return;
+    }
+    selectThread(thread);
+    setInspectorView(
+      item.kind === "review" || item.kind === "completed"
+        ? "review"
+        : "run",
+    );
+    setInspectorOpen(true);
+  }
+
+  async function approveInboxItem(item: AgentInboxItem) {
+    setSending(true);
+    try {
+      await requestJson(`/api/runs/${encodeURIComponent(item.runId)}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ approved: true }),
+      });
+      const thread = state.threads.find(
+        (candidate) => candidate.id === item.threadId,
+      );
+      if (thread) selectThread(thread);
+      setInspectorView("run");
+      setInspectorOpen(true);
+      await loadState(true);
+    } catch (approvalError) {
+      setError(cleanError(approvalError));
+    } finally {
+      setSending(false);
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return;
@@ -1921,7 +2324,7 @@ export function AriApp() {
       .map((thread) => ({ thread, matched: "title" as const, snippet: "최근 대화" }));
 
   return (
-    <main className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"} ${inspectorView === "files" ? "files-inspector" : ""} ${inspectorView === "terminal" ? "terminal-inspector" : ""}`}>
+    <main className={`app-shell workbench-inspector ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"} ${inspectorView === "files" ? "files-inspector" : ""} ${inspectorView === "terminal" ? "terminal-inspector" : ""}`}>
       <aside className="sidebar" aria-hidden={!sidebarOpen} inert={sidebarOpen ? undefined : true}>
         <div className="brand-row">
           <AriMark />
@@ -1943,7 +2346,43 @@ export function AriApp() {
         <nav className="primary-nav">
           <button className="nav-row" onClick={() => setSearchOpen(true)}><Search size={17} /><span>검색</span></button>
           <button className="nav-row" type="button" disabled={loading || !activeProjectId} onClick={() => beginThread("chat", true)}><ShieldCheck size={17} /><span>Temporary Chat</span></button>
-          <button className="nav-row" type="button" disabled title="실행 활동 통합 화면은 Phase 4에서 제공됩니다."><Activity size={17} /><span>활동 · Phase 4</span></button>
+          <button
+            className={`nav-row ${inspectorOpen && inspectorView === "inbox" ? "active" : ""}`}
+            type="button"
+            onClick={openInbox}
+          >
+            <Activity size={17} />
+            <span>Inbox</span>
+            {inboxItems.some((item) => item.kind !== "completed") && (
+              <b className="nav-count">
+                {inboxItems.filter((item) => item.kind !== "completed").length}
+              </b>
+            )}
+          </button>
+          <button
+            className={`nav-row ${inspectorOpen && inspectorView === "agents" ? "active" : ""}`}
+            type="button"
+            onClick={() => openWorkbenchSurface("agents")}
+          >
+            <Bot size={17} />
+            <span>Agents</span>
+          </button>
+          <button
+            className={`nav-row ${inspectorOpen && inspectorView === "repositories" ? "active" : ""}`}
+            type="button"
+            onClick={() => openWorkbenchSurface("repositories")}
+          >
+            <GitPullRequest size={17} />
+            <span>Repositories</span>
+          </button>
+          <button
+            className={`nav-row ${inspectorOpen && inspectorView === "usage" ? "active" : ""}`}
+            type="button"
+            onClick={() => openWorkbenchSurface("usage")}
+          >
+            <Gauge size={17} />
+            <span>Usage</span>
+          </button>
           <button className={`nav-row ${sidebarView === "archive" ? "active" : ""}`} type="button" onClick={() => setSidebarView((view) => view === "archive" ? "projects" : "archive")}><Archive size={17} /><span>{sidebarView === "archive" ? "프로젝트로 돌아가기" : "보관함"}</span></button>
         </nav>
 
@@ -2445,131 +2884,136 @@ export function AriApp() {
       </section>
 
       <aside className="inspector" aria-hidden={!inspectorOpen} inert={inspectorOpen ? undefined : true}>
-        {inspectorView === "files" ? (
-          <WorkspaceFilesPanel key={`${activeProjectId ?? "none"}:${workspaceRevision}`} projectId={activeProjectId} onClose={() => setInspectorOpen(false)} />
-        ) : inspectorView === "terminal" ? (
-          <TerminalPanel
-            key={activeProjectId ?? "none"}
-            projectId={activeProjectId}
-            capability={state.terminal}
-            workspaces={state.terminalWorkspaces ?? []}
-            onClose={() => setInspectorOpen(false)}
-          />
-        ) : <>
-        <div className="inspector-header"><div><Activity size={17} /><strong>실행 상태</strong></div><button className="icon-button" onClick={() => setInspectorOpen(false)} aria-label="실행 패널 닫기"><X size={17} /></button></div>
-        <div className="inspector-scroll">
-        {activeRun ? (
-          <RunInspector
-            run={activeRun}
-            now={clock}
-            onOpenArtifact={openWorktreeArtifact}
-            orchestration={
-              orchestration?.run.runId === activeRun.id
-                ? orchestration
-                : undefined
+        <AgentWorkbench
+          scopeKey={`${activeProjectId ?? "none"}:${activeThreadId ?? "project"}`}
+          activeSurface={inspectorView}
+          onActiveSurfaceChange={setInspectorView}
+          onClose={() => setInspectorOpen(false)}
+          renderSurface={(surface, instanceId) => {
+            if (surface === "agents") {
+              return (
+                <AgentFleetPanel
+                  agents={fleetEntries}
+                  onSettings={() => setSettingsOpen(true)}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
             }
-            registry={state.registry}
-          />
-        ) : (
-          <div className="inspector-empty">
-            <div><Waypoints size={22} /></div>
-            <strong>Work 실행이 없습니다</strong>
-            <p>Work 모드에서 목표를 맡기면 계획, 하위 Agent, 진행 상황이 여기에 표시됩니다.</p>
-          </div>
-        )}
-        <div className="provider-panel">
-          <div className="panel-heading provider-heading">
-            <span>모델 경로</span>
-            <div>
-              <span>{enabledProviders}/{state.providers.length}</span>
-              <button
-                type="button"
-                onClick={() => void diagnoseProviders()}
-                disabled={diagnosingProviders}
-                aria-busy={diagnosingProviders}
-              >
-                {diagnosingProviders && <LoaderCircle className="spin" size={11} />}
-                {diagnosingProviders ? "점검 중" : "연결 점검"}
-              </button>
-            </div>
-          </div>
-          {state.providers.map((provider) => {
-            const checkedAt = formatCheckedAt(provider.checkedAt);
-            const detail = providerDetail(provider);
-            return (
-              <div className="provider-row" key={provider.id}>
-                <span className={`provider-dot ${provider.status}`} aria-hidden="true" />
-                <div className="provider-copy">
-                  <strong>{provider.label}</strong>
-                  <span className="provider-detail" title={detail}>{detail}</span>
-                  {(provider.latencyMs !== undefined || checkedAt) && (
-                    <small>
-                      {provider.latencyMs !== undefined && `${provider.latencyMs.toLocaleString()}ms`}
-                      {provider.latencyMs !== undefined && checkedAt && " · "}
-                      {checkedAt && `${checkedAt} 점검`}
-                    </small>
+            if (surface === "files") {
+              return (
+                <WorkspaceFilesPanel
+                  key={`${activeProjectId ?? "none"}:${workspaceRevision}:${instanceId}`}
+                  projectId={activeProjectId}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "terminal") {
+              return (
+                <TerminalPanel
+                  key={`${activeProjectId ?? "none"}:${instanceId}`}
+                  projectId={activeProjectId}
+                  capability={state.terminal}
+                  workspaces={state.terminalWorkspaces ?? []}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "inbox") {
+              return (
+                <AgentInboxPanel
+                  items={inboxItems}
+                  onOpen={openInboxItem}
+                  onApprove={(item) => void approveInboxItem(item)}
+                  onRefresh={() => void loadState(true)}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "review") {
+              return (
+                <RunReviewPanel
+                  run={reviewSummary}
+                  forgeAvailable={activeForgeConnections.length > 0}
+                  onOpenRun={openRunInspector}
+                  onOpenArtifact={(artifact) =>
+                    openWorktreeArtifact(
+                      artifact.attemptId,
+                      artifact.path,
+                    )
+                  }
+                  onPrepareForge={() => {
+                    if (activeRun) openForgeDraft(activeRun);
+                  }}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "repositories") {
+              return (
+                <RepositoriesPanel
+                  repositories={(state.registry?.forgeConnections ?? []).map(
+                    (connection) => ({
+                      id: connection.id,
+                      name: connection.displayName,
+                      kind: connection.kind,
+                      status: connection.health,
+                      enabled: connection.enabled,
+                      secretConfigured: connection.secretConfigured,
+                    }),
                   )}
-                </div>
-                <span className={`provider-state ${provider.status}`}>
-                  {providerStatusLabel(provider.status)}
-                </span>
-              </div>
+                  workspaces={(state.terminalWorkspaces ?? [])
+                    .filter(
+                      (workspace) =>
+                        workspace.projectId === activeProjectId,
+                    )
+                    .map((workspace) => ({
+                      id: workspace.id,
+                      name: workspace.displayName,
+                      kind: workspace.kind,
+                      access: workspace.access,
+                      status: workspace.status,
+                    }))}
+                  artifactCount={reviewSummary?.artifacts.length ?? 0}
+                  onReview={openReview}
+                  onSettings={() => setSettingsOpen(true)}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "usage") {
+              return (
+                <UsageWorkbenchPanel
+                  usage={usagePanelData}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            return (
+              <RunWorkbenchSurface
+                run={activeRun}
+                now={clock}
+                orchestration={
+                  orchestration?.run.runId === activeRun?.id
+                    ? orchestration
+                    : undefined
+                }
+                registry={state.registry}
+                providers={state.providers}
+                usage={state.usage}
+                enabledProviders={enabledProviders}
+                diagnosingProviders={diagnosingProviders}
+                onDiagnoseProviders={() => void diagnoseProviders()}
+                onOpenArtifact={openWorktreeArtifact}
+                onClose={() => setInspectorOpen(false)}
+              />
             );
-          })}
-        </div>
-        <div className="usage-card">
-          <div className="usage-title"><Gauge size={16} /><strong>이번 로컬 저장소</strong></div>
-          <dl>
-            <div><dt>요청</dt><dd>{state.usage?.requests ?? 0}</dd></div>
-            <div><dt>토큰 측정</dt><dd>{state.usage?.measuredRequests ?? 0}/{state.usage?.requests ?? 0}</dd></div>
-            <div><dt>비용 측정</dt><dd>{state.usage?.costMeasuredRequests ?? 0}/{state.usage?.requests ?? 0}</dd></div>
-            <div><dt>입력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.inputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
-            <div><dt>출력 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.outputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
-            <div><dt>전체 토큰</dt><dd>{hasMeasuredUsage ? (state.usage?.totalTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
-            <div><dt>API 비용</dt><dd>{hasMeasuredCost ? `$${(state.usage?.estimatedCostUsd ?? 0).toFixed(3)}` : "측정 불가"}</dd></div>
-            <div><dt>토큰 출처</dt><dd>{state.usage?.sources?.join(", ") || "unavailable"}</dd></div>
-            <div><dt>비용 출처</dt><dd>{state.usage?.costSources?.join(", ") || "unavailable"}</dd></div>
-            {(state.usage?.estimates?.length ?? 0) > 0 && (
-              <div className="usage-estimate-row">
-                <dt>추정 근거</dt>
-                <dd>
-                  {state.usage?.estimates?.map((estimate) =>
-                    `${estimate.kind === "tokens" ? "토큰" : "비용"}: ${estimateMethodLabel(estimate.method)} · 신뢰도 ${estimateConfidenceLabel(estimate.confidence)} (${estimate.requests}회)`
-                  ).join(", ")}
-                </dd>
-              </div>
-            )}
-          </dl>
-          {(state.usage?.byProvider?.length ?? 0) > 0 && (
-            <div className="usage-breakdown">
-              <span>Provider별 사용량</span>
-              {state.usage?.byProvider?.map((entry) => (
-                <div className="usage-provider-row" key={entry.provider}>
-                  <div>
-                    <strong>{entry.provider}</strong>
-                    <small>
-                      {(entry.unavailableRequests ?? Math.max(0, entry.requests - (entry.measuredRequests ?? 0))) > 0
-                        ? `${(entry.measuredRequests ?? 0).toLocaleString()}/${entry.requests.toLocaleString()}회 측정`
-                        : `${entry.requests.toLocaleString()}회`}
-                    </small>
-                  </div>
-                  <span>{(entry.measuredRequests ?? 0) > 0 ? `${entry.totalTokens.toLocaleString()} tokens` : "측정 불가"}</span>
-                  <b title={`${entry.costMeasuredRequests ?? 0}/${entry.requests}회 비용 측정`}>
-                    {(entry.costMeasuredRequests ?? 0) > 0
-                      ? `$${entry.estimatedCostUsd.toFixed(3)}${(entry.costMeasuredRequests ?? 0) < entry.requests ? ` · ${entry.costMeasuredRequests ?? 0}/${entry.requests}` : ""}`
-                      : "측정 불가"}
-                  </b>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        </div>
-        </>}
+          }}
+        />
       </aside>
 
       {sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="사이드바 닫기" onClick={() => setSidebarOpen(false)} />}
-      {inspectorOpen && !sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label={inspectorView === "files" ? "파일 패널 닫기" : inspectorView === "terminal" ? "터미널 패널 닫기" : "실행 패널 닫기"} onClick={() => setInspectorOpen(false)} />}
+      {inspectorOpen && !sidebarOpen && <button className="mobile-panel-backdrop" type="button" aria-label="Workbench 닫기" onClick={() => setInspectorOpen(false)} />}
 
       {projectDialog && (
         <AccessibleDialog title="새 프로젝트" onClose={() => setProjectDialog(false)}>
@@ -3229,6 +3673,185 @@ function ThreadMenu({
   );
 }
 
+function RunWorkbenchSurface({
+  run,
+  now,
+  orchestration,
+  registry,
+  providers,
+  usage,
+  enabledProviders,
+  diagnosingProviders,
+  onDiagnoseProviders,
+  onOpenArtifact,
+  onClose,
+}: {
+  run?: RunView;
+  now: number;
+  orchestration?: OrchestrationView;
+  registry?: PublicRegistrySnapshot;
+  providers: ProviderView[];
+  usage?: BootstrapState["usage"];
+  enabledProviders: number;
+  diagnosingProviders: boolean;
+  onDiagnoseProviders: () => void;
+  onOpenArtifact: (attemptId: string, artifactPath: string) => void;
+  onClose: () => void;
+}) {
+  const hasMeasuredUsage = (usage?.measuredRequests ?? 0) > 0;
+  const hasMeasuredCost = (usage?.costMeasuredRequests ?? 0) > 0;
+  return (
+    <div className="run-workbench-surface">
+      <div className="inspector-header">
+        <div>
+          <Activity size={17} />
+          <strong>실행 상태</strong>
+        </div>
+        <button
+          className="icon-button"
+          onClick={onClose}
+          aria-label="실행 패널 닫기"
+        >
+          <X size={17} />
+        </button>
+      </div>
+      <div className="inspector-scroll">
+        {run ? (
+          <RunInspector
+            run={run}
+            now={now}
+            onOpenArtifact={onOpenArtifact}
+            orchestration={orchestration}
+            registry={registry}
+          />
+        ) : (
+          <div className="inspector-empty">
+            <div>
+              <Waypoints size={22} />
+            </div>
+            <strong>Work 실행이 없습니다</strong>
+            <p>
+              Work 모드에서 목표를 맡기면 계획, 하위 Agent, 진행 상황이
+              여기에 표시됩니다.
+            </p>
+          </div>
+        )}
+        <div className="provider-panel">
+          <div className="panel-heading provider-heading">
+            <span>모델 경로</span>
+            <div>
+              <span>{enabledProviders}/{providers.length}</span>
+              <button
+                type="button"
+                onClick={onDiagnoseProviders}
+                disabled={diagnosingProviders}
+                aria-busy={diagnosingProviders}
+              >
+                {diagnosingProviders && (
+                  <LoaderCircle className="spin" size={11} />
+                )}
+                {diagnosingProviders ? "점검 중" : "연결 점검"}
+              </button>
+            </div>
+          </div>
+          {providers.map((provider) => {
+            const checkedAt = formatCheckedAt(provider.checkedAt);
+            const detail = providerDetail(provider);
+            return (
+              <div className="provider-row" key={provider.id}>
+                <span
+                  className={`provider-dot ${provider.status}`}
+                  aria-hidden="true"
+                />
+                <div className="provider-copy">
+                  <strong>{provider.label}</strong>
+                  <span className="provider-detail" title={detail}>
+                    {detail}
+                  </span>
+                  {(provider.latencyMs !== undefined || checkedAt) && (
+                    <small>
+                      {provider.latencyMs !== undefined &&
+                        `${provider.latencyMs.toLocaleString()}ms`}
+                      {provider.latencyMs !== undefined && checkedAt && " · "}
+                      {checkedAt && `${checkedAt} 점검`}
+                    </small>
+                  )}
+                </div>
+                <span className={`provider-state ${provider.status}`}>
+                  {providerStatusLabel(provider.status)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+        <div className="usage-card">
+          <div className="usage-title">
+            <Gauge size={16} />
+            <strong>이번 로컬 저장소</strong>
+          </div>
+          <dl>
+            <div><dt>요청</dt><dd>{usage?.requests ?? 0}</dd></div>
+            <div><dt>토큰 측정</dt><dd>{usage?.measuredRequests ?? 0}/{usage?.requests ?? 0}</dd></div>
+            <div><dt>비용 측정</dt><dd>{usage?.costMeasuredRequests ?? 0}/{usage?.requests ?? 0}</dd></div>
+            <div><dt>입력 토큰</dt><dd>{hasMeasuredUsage ? (usage?.inputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>출력 토큰</dt><dd>{hasMeasuredUsage ? (usage?.outputTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>전체 토큰</dt><dd>{hasMeasuredUsage ? (usage?.totalTokens ?? 0).toLocaleString() : "측정 불가"}</dd></div>
+            <div><dt>API 비용</dt><dd>{hasMeasuredCost ? `$${(usage?.estimatedCostUsd ?? 0).toFixed(3)}` : "측정 불가"}</dd></div>
+            <div><dt>토큰 출처</dt><dd>{usage?.sources?.join(", ") || "unavailable"}</dd></div>
+            <div><dt>비용 출처</dt><dd>{usage?.costSources?.join(", ") || "unavailable"}</dd></div>
+            {(usage?.estimates?.length ?? 0) > 0 && (
+              <div className="usage-estimate-row">
+                <dt>추정 근거</dt>
+                <dd>
+                  {usage?.estimates
+                    ?.map(
+                      (estimate) =>
+                        `${estimate.kind === "tokens" ? "토큰" : "비용"}: ${estimateMethodLabel(estimate.method)} · 신뢰도 ${estimateConfidenceLabel(estimate.confidence)} (${estimate.requests}회)`,
+                    )
+                    .join(", ")}
+                </dd>
+              </div>
+            )}
+          </dl>
+          {(usage?.byProvider?.length ?? 0) > 0 && (
+            <div className="usage-breakdown">
+              <span>Provider별 사용량</span>
+              {usage?.byProvider?.map((entry) => (
+                <div className="usage-provider-row" key={entry.provider}>
+                  <div>
+                    <strong>{entry.provider}</strong>
+                    <small>
+                      {(entry.unavailableRequests ??
+                        Math.max(
+                          0,
+                          entry.requests - (entry.measuredRequests ?? 0),
+                        )) > 0
+                        ? `${(entry.measuredRequests ?? 0).toLocaleString()}/${entry.requests.toLocaleString()}회 측정`
+                        : `${entry.requests.toLocaleString()}회`}
+                    </small>
+                  </div>
+                  <span>
+                    {(entry.measuredRequests ?? 0) > 0
+                      ? `${entry.totalTokens.toLocaleString()} tokens`
+                      : "측정 불가"}
+                  </span>
+                  <b
+                    title={`${entry.costMeasuredRequests ?? 0}/${entry.requests}회 비용 측정`}
+                  >
+                    {(entry.costMeasuredRequests ?? 0) > 0
+                      ? `$${entry.estimatedCostUsd.toFixed(3)}${(entry.costMeasuredRequests ?? 0) < entry.requests ? ` · ${entry.costMeasuredRequests ?? 0}/${entry.requests}` : ""}`
+                      : "측정 불가"}
+                  </b>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function WorkRunCard({
   run,
   onApprove,
@@ -3393,6 +4016,8 @@ function RunInspector({
         </div>
       </section>
 
+      {tasks.length > 0 && <TaskDag tasks={tasks} />}
+
       <section className="inspector-section" aria-labelledby="child-agents-heading">
         <div className="panel-heading"><span id="child-agents-heading">하위 Agent</span><span>{tasks.length}</span></div>
         <div className="agent-execution-list">
@@ -3531,6 +4156,76 @@ function RunInspector({
   );
 }
 
+function TaskDag({ tasks }: { tasks: TaskView[] }) {
+  const levels = taskDagLevels(tasks);
+  const taskById = new Map(tasks.map((task) => [task.id, task]));
+  return (
+    <section
+      className="inspector-section task-dag-section"
+      aria-labelledby="task-dag-heading"
+    >
+      <div className="panel-heading">
+        <span id="task-dag-heading">Task DAG</span>
+        <span>{levels.length} stages</span>
+      </div>
+      <div className="task-dag" aria-label="Task 의존성 그래프">
+        {levels.map((level, levelIndex) => (
+          <div className="task-dag-stage" key={`stage:${levelIndex}`}>
+            <span className="task-dag-stage-label">Stage {levelIndex + 1}</span>
+            {level.map((task) => {
+              const dependencies = (task.dependsOn ?? [])
+                .map((id) => taskById.get(id)?.title ?? id)
+                .join(", ");
+              return (
+                <article className={`task-dag-node ${task.status}`} key={task.id}>
+                  <span className="task-dag-status">
+                    <StatusIcon status={task.status} />
+                  </span>
+                  <div>
+                    <strong>{task.title}</strong>
+                    <small>{task.agent ?? task.role ?? "Agent"}</small>
+                    <span>{taskStatusLabel(task.status)}</span>
+                    {dependencies && (
+                      <em title={dependencies}>선행: {dependencies}</em>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function taskDagLevels(tasks: TaskView[]) {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const levelById = new Map<string, number>();
+  const visiting = new Set<string>();
+  const levelOf = (task: TaskView): number => {
+    const stored = levelById.get(task.id);
+    if (stored !== undefined) return stored;
+    if (visiting.has(task.id)) return 0;
+    visiting.add(task.id);
+    const dependencies = (task.dependsOn ?? [])
+      .map((id) => byId.get(id))
+      .filter((item): item is TaskView => Boolean(item));
+    const level = dependencies.length
+      ? Math.max(...dependencies.map(levelOf)) + 1
+      : 0;
+    visiting.delete(task.id);
+    levelById.set(task.id, level);
+    return level;
+  };
+  const levels: TaskView[][] = [];
+  for (const task of tasks) {
+    const level = Math.min(levelOf(task), tasks.length);
+    (levels[level] ??= []).push(task);
+  }
+  return levels.filter(Boolean);
+}
+
 function HostOrchestrationLedger({
   orchestration,
   registry,
@@ -3608,6 +4303,13 @@ function HostOrchestrationLedger({
                   <strong>{agent?.displayName ?? attempt.agentDefinitionId}</strong>
                   <small>
                     {task?.role ?? "Agent"} · attempt {attempt.attemptNumber}
+                    {" · "}
+                    {provider?.displayName ?? attempt.providerConnectionId}
+                    {" · "}
+                    {model?.modelId ?? attempt.modelProfileId}
+                    {runtimeProfile?.displayName
+                      ? ` · ${runtimeProfile.displayName}`
+                      : ""}
                   </small>
                 </span>
                 <span className="agent-task-state">

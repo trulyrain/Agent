@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-03B 완료, 같은 mixed-provider Run의 credential-isolated GitHub push·Draft PR #2 및 멀티 Agent Work 통과, 실제 GitLab first Run 보류**
+상태: **AC-06 Web Agent IDE Beta 완료, 같은 mixed-provider Run의 credential-isolated GitHub push·Draft PR #2 및 멀티 Agent Work 통과, 실제 GitLab first Run 보류**
 작성 기준일: 2026-07-29
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -35,6 +35,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-03A 완료 보고서](./ac03a-final-report.md): 구현 범위, 실제 canary, process audit, 전체 gate와 후속 제한
 - [AC-03B Shell Terminal 실행 규격](./ac03b-shell-terminal-execution-spec.md): 지속형 shell terminal의 상태, output cursor, attach, 입력, resize, 종료와 ConPTY activation gate
 - [AC-04/AC-05 구현 보고서](./ac04-ac05-implementation-report.md): Local Git, Forge parity, schema v8, durable orchestration evidence와 실제 외부 canary 보류 항목
+- [AC-06 Web Agent IDE Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md): pane Workbench, Inbox/Review, provenance, Agent revision rollback, 반응형·접근성·Terminal canary evidence
 
 ## 현재 구현과의 관계
 
