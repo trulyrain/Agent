@@ -85,7 +85,9 @@ export class WindowsDpapiSecretStore implements SecretStore {
   }
 
   private file(reference: string) {
-    const suffix = reference.startsWith("ari:provider:setup:") ? ".setup.dpapi" : ".dpapi";
+    const suffix = /^(?:ari:provider|ari:forge):setup:/.test(reference)
+      ? ".setup.dpapi"
+      : ".dpapi";
     return path.join(this.directory, `${createHash("sha256").update(reference).digest("hex")}${suffix}`);
   }
 }
@@ -114,7 +116,7 @@ export class MemorySecretStore implements SecretStore {
 }
 
 function assertReference(reference: string) {
-  if (!/^ari:provider:[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
+  if (!/^ari:(?:provider|forge):[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
     throw new Error("Invalid credential reference.");
   }
 }

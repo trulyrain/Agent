@@ -4,11 +4,11 @@
 
 ## 현재 임무
 
-- Terra Phase 1, `agent-cloud-ac01`, `agent-cloud-ac02a`, `agent-cloud-provider-settings` tag를 기준선으로 보존하고, 현재 구현 범위는 `docs/agent-cloud/ac03a-codex-runtime-execution-spec.md`의 **Host-owned Codex JSONL Runtime**이다.
-- 작업 순서는 `protocol/schema 계약 -> migration/rollback -> RuntimeSession 상태/outbox/idempotency -> framed log/parser -> fake process supervisor -> Host RPC/Gateway -> 실제 Codex canary`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
+- Terra Phase 1, AC-01/AC-02A/Provider Settings, AC-03A/AC-03B 기준선을 보존한다. 현재 검증 범위는 `docs/agent-cloud/ac04-ac05-implementation-report.md`의 **Local Git/Forge와 durable orchestration**이다.
+- 작업 순서는 `schema v8 계약 -> offline migration/rollback -> Local Git/worktree/artifact -> GitLab read -> 승인된 write/webhook -> GitHub parity -> DAG/routing/attempt/gate/budget/usage -> Host RPC/restart -> first Run -> 실제 외부 canary`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
 - AC-01 Registry/workspace/file browser, AC-02A Agent Host/durable state, Provider/Agent Settings와 exact Chat dispatch 계약을 유지한다.
-- 이번 단계는 비대화형 Codex JSONL session만 구현한다. prompt는 argv·DB·outbox·로그·browser payload에 넣지 않고 Host 메모리에서 stdin으로만 전달한다.
-- AC-03 전체 PTY/xterm, 브라우저 대화형 CLI 로그인, Gemini/Claude/Antigravity parity, 파일 write/delete/upload, Git worktree 생성, 원격 Forge write는 자동으로 시작하지 않는다.
+- 완료된 비대화형 Codex JSONL session은 기준선으로 보존한다. AC-03B shell input은 same-origin transient request와 Host 메모리에서만 전달하고 DB·outbox·로그·오류·browser response에 원문을 넣지 않는다.
+- Local Git/worktree와 Forge adapter는 schema v8 Host 경계에서만 확장한다. 브라우저 대화형 CLI 로그인, Gemini/Claude/Antigravity parity, 실제 원격 Forge write와 배포는 자동으로 시작하지 않는다.
 - 실제 키 폐기·발급, CLI 로그인, 외부 Provider/Forge의 상태 변경은 사용자가 수행하거나 명시적으로 승인해야 하는 외부 선행 조건이다. 이를 완료했다고 추정하지 않는다.
 
 ## 먼저 읽을 문서
@@ -25,6 +25,10 @@
 10. `docs/agent-cloud/ac02a-final-report.md`
 11. `docs/implementation/terra-phase-1/final-report.md`
 12. `docs/architecture.md`, `docs/security.md`, 루트 `README.md`
+13. `docs/agent-cloud/ac03a-final-report.md`
+14. `docs/agent-cloud/ac03b-shell-terminal-execution-spec.md`
+15. `docs/agent-cloud/ac04-workspace-git-forge-spec.md`
+16. `docs/agent-cloud/ac04-ac05-implementation-report.md`
 
 지침이 충돌하면 보안 불변조건과 이 파일, Agent Cloud 실행 패킷, 기존 Phase 1 문서, 로드맵 순으로 우선한다.
 
@@ -70,7 +74,7 @@
 
 ## 완료 및 보고 규칙
 
-- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/ac03a-codex-runtime-execution-spec.md`의 acceptance다.
-- 실패하거나 실행하지 못한 검증이 있으면 AC-03A 완료로 표시하지 않는다.
+- 최종 게이트는 `npm run check`, 관련 integration/E2E, secret scan과 `docs/agent-cloud/ac03b-shell-terminal-execution-spec.md`의 acceptance다.
+- 실패하거나 실행하지 못한 검증이 있으면 AC-03B 완료로 표시하지 않는다. 특히 실제 ConPTY 두 개 병렬 실행, warm attach, process orphan 0과 secret canary 검증 전에는 완료가 아니다.
 - 완료 보고는 변경 파일, RuntimeSession/RPC/출력/lease/cancel 경계, prompt·credential 경계, 실제 process/dispatch 범위, 접근성, 보안과 미검증 위험을 포함한다.
 - Agent별·Model별 사용량은 제품 또는 실행 환경이 실제로 측정한 값만 보고한다. telemetry가 없으면 `측정 불가`라고 쓰고 추정하지 않는다.

@@ -8,6 +8,8 @@ import { AgentHostError } from "./errors";
 import {
   AGENT_HOST_PROTOCOL_VERSION,
   AGENT_HOST_VERSION,
+  outboxListParamsSchema,
+  outboxListResultSchema,
   runtimeSessionCancelParamsSchema,
   runtimeSessionCancelResultSchema,
   runtimeSessionGetParamsSchema,
@@ -17,12 +19,68 @@ import {
   runtimeSessionRecordSchema,
   runtimeSessionStartParamsSchema,
   runtimeSessionStartResultSchema,
+  runtimeTerminalAckParamsSchema,
+  runtimeTerminalAckResultSchema,
+  runtimeTerminalClaimDueParamsSchema,
+  runtimeTerminalClaimDueResultSchema,
+  runtimeTerminalConsumerStatusParamsSchema,
+  runtimeTerminalConsumerStatusResultSchema,
+  runtimeTerminalDeferParamsSchema,
+  runtimeTerminalDeferResultSchema,
   type AgentHostSafeHealth,
   type RpcRequest,
   type RuntimeSessionRecordDto,
 } from "./protocol";
 import { RuntimeSessionRuntime } from "./runtime/session-runtime";
+import type { RuntimeStageCoordinator } from "./runtime/stage-coordinator";
 import type { RuntimeProcessSupervisor } from "./runtime/supervisor";
+import {
+  terminalSessionAttachParamsSchema,
+  terminalSessionAttachResultSchema,
+  terminalSessionCreateParamsSchema,
+  terminalSessionCreateResultSchema,
+  terminalSessionDetachParamsSchema,
+  terminalSessionDetachResultSchema,
+  terminalSessionGetParamsSchema,
+  terminalSessionGetResultSchema,
+  terminalSessionInputResultSchema,
+  terminalSessionListParamsSchema,
+  terminalSessionListResultSchema,
+  terminalSessionResizeParamsSchema,
+  terminalSessionResizeResultSchema,
+  terminalSessionSignalParamsSchema,
+  terminalSessionSignalResultSchema,
+  terminalSessionTerminateParamsSchema,
+  terminalSessionTerminateResultSchema,
+  terminalSessionTransientInputParamsSchema,
+  TERMINAL_SESSION_PROTOCOL_VERSION,
+  terminalStatusParamsSchema,
+  terminalStatusResultSchema,
+} from "./terminal/terminal-protocol";
+import type { TerminalSessionRuntime } from "./terminal/terminal-runtime";
+import type {
+  TerminalRuntimeFence,
+} from "./terminal/terminal-runtime";
+import type { TerminalWorkspaceClaimRegistry } from "./terminal/terminal-workspace-claim";
+import {
+  artifactCaptureParamsSchema,
+  repositoryRegisterParamsSchema,
+  worktreeCreateParamsSchema,
+  worktreeGetParamsSchema,
+  worktreeMaterializeParamsSchema,
+} from "./workspace/git-protocol";
+import type { GitWorkspaceRuntime } from "./workspace/git-workspace-runtime";
+import {
+  orchestrationCommandParamsSchema,
+  orchestrationSnapshotParamsSchema,
+  orchestrationThreadHistoryParamsSchema,
+} from "./orchestration/orchestration-host-protocol";
+import { OrchestrationHostRuntime } from "./orchestration/orchestration-host-runtime";
+import {
+  forgeActionExecuteParamsSchema,
+  forgeActionGetParamsSchema,
+} from "./forge/forge-host-protocol";
+import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -51,20 +109,70 @@ export interface AgentHostServiceOptions {
   schedulerLeaseTtlMs?: number;
   runtimeDirectory?: string;
   runtimeSupervisor?: RuntimeProcessSupervisor;
+  runtimeStaging?: RuntimeStageCoordinator;
+  terminalRuntime?: TerminalRuntimePort;
+  terminalRuntimeFactory?: TerminalRuntimeFactory;
+  gitWorkspaceRuntime?: GitWorkspaceRuntime;
+  gitWorkspaceRuntimeFactory?: GitWorkspaceRuntimeFactory;
+  forgeRuntime?: ForgeHostRuntime;
   now?: () => number;
 }
+
+export type TerminalRuntimePort = Pick<
+  TerminalSessionRuntime,
+  | "recover"
+  | "available"
+  | "stop"
+  | "create"
+  | "get"
+  | "list"
+  | "attach"
+  | "detach"
+  | "input"
+  | "resize"
+  | "signal"
+  | "terminate"
+>;
+
+export interface TerminalRuntimeAssembly {
+  runtime: TerminalRuntimePort;
+  workspaceClaims: TerminalWorkspaceClaimRegistry;
+}
+
+export interface TerminalRuntimeFactoryContext {
+  hostId: string;
+  hostCreationTime: string;
+  schedulerLeaseName: string;
+  fence(): TerminalRuntimeFence | undefined;
+}
+
+export type TerminalRuntimeFactory = (
+  context: TerminalRuntimeFactoryContext,
+) => TerminalRuntimeAssembly;
+
+export type GitWorkspaceRuntimeFactory = (
+  context: TerminalRuntimeFactoryContext,
+) => GitWorkspaceRuntime;
 
 export class AgentHostService {
   readonly hostId: string;
   readonly startedAt: string;
   readonly runtime: RuntimeSessionRuntime;
+  readonly terminal?: TerminalRuntimePort;
+  readonly terminalWorkspaceClaims?: TerminalWorkspaceClaimRegistry;
+  readonly gitWorkspaceRuntime?: GitWorkspaceRuntime;
+  readonly forgeRuntime?: ForgeHostRuntime;
+  readonly orchestration: OrchestrationHostRuntime;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
   private readonly now: () => number;
+  private readonly runtimeStaging?: RuntimeStageCoordinator;
   private heartbeat?: NodeJS.Timeout;
   private leaseEpoch?: number;
+  private lostLeaseEpoch?: number;
   private tickPromise?: Promise<void>;
+  private schedulerLifecycleTail: Promise<void> = Promise.resolve();
   private stopping = false;
 
   constructor(
@@ -76,20 +184,77 @@ export class AgentHostService {
     this.leaseName = options.schedulerLeaseName ?? "scheduler";
     this.leaseTtlMs = options.schedulerLeaseTtlMs ?? 15_000;
     this.now = options.now ?? Date.now;
+    this.runtimeStaging = options.runtimeStaging;
     this.startedAt = new Date(this.now()).toISOString();
+    if (
+      options.gitWorkspaceRuntime &&
+      options.gitWorkspaceRuntimeFactory
+    ) {
+      throw new AgentHostError(
+        "invalid_configuration",
+        "The Git workspace runtime cannot be configured twice.",
+        500,
+      );
+    }
+    if (options.terminalRuntime && options.terminalRuntimeFactory) {
+      throw new AgentHostError(
+        "invalid_configuration",
+        "The terminal runtime cannot be configured twice.",
+        500,
+      );
+    }
+    const terminalAssembly = options.terminalRuntimeFactory?.({
+      hostId: this.hostId,
+      hostCreationTime: this.startedAt,
+      schedulerLeaseName: this.leaseName,
+      fence: () =>
+        this.leaseEpoch === undefined
+          ? undefined
+          : {
+              hostId: this.hostId,
+              hostCreationTime: this.startedAt,
+              schedulerLeaseName: this.leaseName,
+              schedulerEpoch: this.leaseEpoch,
+            },
+    });
+    this.terminal =
+      options.terminalRuntime ?? terminalAssembly?.runtime;
+    this.terminalWorkspaceClaims =
+      terminalAssembly?.workspaceClaims;
+    this.gitWorkspaceRuntime =
+      options.gitWorkspaceRuntime ??
+      options.gitWorkspaceRuntimeFactory?.({
+        hostId: this.hostId,
+        hostCreationTime: this.startedAt,
+        schedulerLeaseName: this.leaseName,
+        fence: () =>
+          this.leaseEpoch === undefined
+            ? undefined
+            : {
+                hostId: this.hostId,
+                hostCreationTime: this.startedAt,
+                schedulerLeaseName: this.leaseName,
+              schedulerEpoch: this.leaseEpoch,
+            },
+      });
+    this.forgeRuntime = options.forgeRuntime;
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
+      hostCreationTime: this.startedAt,
       schedulerLeaseName: this.leaseName,
       runtimeDirectory: options.runtimeDirectory,
       supervisor: options.runtimeSupervisor,
       now: this.now,
       leaseEpoch: () => this.leaseEpoch,
     });
+    this.orchestration = new OrchestrationHostRuntime(database);
   }
 
-  start(): void {
+  async start(): Promise<void> {
     this.stopping = false;
+    this.lostLeaseEpoch = undefined;
+    this.orchestration.recover(this.startedAt);
     this.database.registerHost(this.hostId, this.processId, this.startedAt);
     const lease = this.database.acquireLease(
       this.leaseName,
@@ -97,41 +262,151 @@ export class AgentHostService {
       this.leaseTtlMs,
       this.now(),
     );
-    this.leaseEpoch = lease.acquired ? lease.epoch : undefined;
-    if (this.leaseEpoch !== undefined) {
-      this.runtime.reconcile(this.leaseEpoch);
+    this.leaseEpoch = undefined;
+    const startEpoch =
+      lease.acquired ? lease.epoch : undefined;
+    if (startEpoch !== undefined) {
+      try {
+        await this.runtime.reconcile(startEpoch);
+        const readyNow = this.now();
+        const ready = this.database.renewLease(
+          this.leaseName,
+          this.hostId,
+          startEpoch,
+          this.leaseTtlMs,
+          readyNow,
+        );
+        if (!ready.acquired) {
+          await this.runtime.suspend();
+          throw new AgentHostError(
+            "scheduler_unavailable",
+            "The scheduler lease expired during startup recovery.",
+            503,
+          );
+        }
+        this.database.recoverExpiredJobs({
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: startEpoch,
+          nowMs: readyNow,
+        });
+        this.leaseEpoch = startEpoch;
+        await this.terminal?.recover();
+      } catch (error) {
+        this.database.releaseLease(
+          this.leaseName,
+          this.hostId,
+          startEpoch,
+        );
+        this.leaseEpoch = undefined;
+        throw error;
+      }
     }
     this.heartbeat = setInterval(
       () => this.scheduleTick(),
-      Math.max(1_000, Math.floor(this.leaseTtlMs / 3)),
+      Math.max(100, Math.floor(this.leaseTtlMs / 3)),
     );
     this.heartbeat.unref();
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    this.heartbeat = undefined;
     await this.tickPromise;
-    await this.runtime.shutdown();
-    if (this.leaseEpoch !== undefined) {
-      this.database.releaseLease(this.leaseName, this.hostId, this.leaseEpoch);
-    }
-    this.leaseEpoch = undefined;
+    await this.withSchedulerLifecycle(async () => {
+      let shutdownComplete = false;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          if (this.leaseEpoch === undefined) {
+            await this.acquireSchedulerLease(
+              this.leaseTtlMs,
+              this.now(),
+            );
+          } else {
+            const epoch = this.leaseEpoch;
+            const renewed = this.database.renewLease(
+              this.leaseName,
+              this.hostId,
+              epoch,
+              this.leaseTtlMs,
+              this.now(),
+            );
+            if (!renewed.acquired) {
+              await this.markSchedulerLeaseLost(epoch);
+              await this.acquireSchedulerLease(
+                this.leaseTtlMs,
+                this.now(),
+              );
+            }
+          }
+          await this.terminal?.stop();
+          await this.runtime.shutdown();
+          shutdownComplete = true;
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (!shutdownComplete) {
+        this.stopping = false;
+        throw new AgentHostError(
+          "runtime_shutdown_incomplete",
+          "The Agent Host retained runtime ownership after bounded shutdown retries.",
+          503,
+          { cause: lastError },
+        );
+      }
+      if (this.heartbeat) clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+      if (this.leaseEpoch !== undefined) {
+        this.database.releaseLease(
+          this.leaseName,
+          this.hostId,
+          this.leaseEpoch,
+        );
+      }
+      this.leaseEpoch = undefined;
+      this.lostLeaseEpoch = undefined;
+    });
   }
 
   health(): AgentHostSafeHealth {
     const lease = this.database.currentLease(this.leaseName, this.now());
     const held = lease.acquired && lease.ownerId === this.hostId;
+    const schedulerReady =
+      held &&
+      !this.stopping &&
+      this.leaseEpoch !== undefined &&
+      lease.epoch === this.leaseEpoch &&
+      this.lostLeaseEpoch === undefined;
+    const pendingCancellationRecovery =
+      held && lease.epoch
+        ? this.database.staleUnsafeRuntimeSessionCount(
+            this.hostId,
+            lease.epoch,
+          )
+        : 0;
+    const runtimeRecoveryPending =
+      this.runtime.ownershipRecoveryPending();
     return {
-      status: held ? "ok" : "degraded",
+      status:
+        schedulerReady &&
+        pendingCancellationRecovery === 0 &&
+        !runtimeRecoveryPending
+          ? "ok"
+          : "degraded",
       hostVersion: AGENT_HOST_VERSION,
       protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
       schemaVersion: this.database.schemaVersion,
       hostId: this.hostId,
       pid: this.processId,
       startedAt: this.startedAt,
-      database: "ready",
+      database:
+        schedulerReady &&
+        pendingCancellationRecovery === 0 &&
+        !runtimeRecoveryPending
+          ? "ready"
+          : "degraded",
       lease: {
         held,
         ...(held && lease.epoch ? { epoch: lease.epoch } : {}),
@@ -146,52 +421,104 @@ export class AgentHostService {
         return this.health();
       case "lease.acquire": {
         const input = leaseAcquireSchema.parse(request.params);
-        const result = this.database.acquireLease(
-          input.leaseName,
-          this.hostId,
-          input.ttlMs,
-          this.now(),
-        );
-        if (
-          input.leaseName === this.leaseName &&
-          result.acquired &&
-          result.epoch !== this.leaseEpoch
-        ) {
-          await this.runtime.suspend();
-          this.leaseEpoch = result.epoch;
-          if (this.leaseEpoch !== undefined) {
-            this.runtime.reconcile(this.leaseEpoch);
+        return this.withSchedulerLifecycle(async () => {
+          const now = this.now();
+          if (input.leaseName === this.leaseName) {
+            this.assertSchedulerRpcAvailable();
+            const current = this.database.currentLease(
+              this.leaseName,
+              now,
+            );
+            if (
+              current.acquired &&
+              current.ownerId === this.hostId &&
+              current.epoch === this.leaseEpoch
+            ) {
+              return publicLease(current, this.hostId);
+            }
+            if (this.leaseEpoch !== undefined) {
+              await this.markSchedulerLeaseLost(
+                this.leaseEpoch,
+              );
+            }
+            const result = await this.acquireSchedulerLease(
+              input.ttlMs,
+              now,
+            );
+            return publicLease(result, this.hostId);
           }
-        }
-        return publicLease(result, this.hostId);
+          const result = this.database.acquireLease(
+            input.leaseName,
+            this.hostId,
+            input.ttlMs,
+            now,
+          );
+          return publicLease(result, this.hostId);
+        });
       }
       case "lease.renew": {
         const input = leaseRenewSchema.parse(request.params);
-        const result = this.database.renewLease(
-          input.leaseName,
-          this.hostId,
-          input.epoch,
-          input.ttlMs,
-          this.now(),
-        );
-        if (
-          input.leaseName === this.leaseName &&
-          !result.acquired &&
-          this.leaseEpoch === input.epoch
-        ) {
-          this.leaseEpoch = undefined;
-          await this.runtime.suspend();
-        }
-        return publicLease(result, this.hostId);
+        return this.withSchedulerLifecycle(async () => {
+          if (input.leaseName === this.leaseName) {
+            this.assertSchedulerRpcAvailable();
+          }
+          const result = this.database.renewLease(
+            input.leaseName,
+            this.hostId,
+            input.epoch,
+            input.ttlMs,
+            this.now(),
+          );
+          if (
+            input.leaseName === this.leaseName &&
+            !result.acquired &&
+            this.leaseEpoch === input.epoch
+          ) {
+            await this.markSchedulerLeaseLost(input.epoch);
+          } else if (
+            input.leaseName === this.leaseName &&
+            result.acquired &&
+            this.leaseEpoch === input.epoch
+          ) {
+            await this.runtime.reconcile(input.epoch);
+          }
+          return publicLease(result, this.hostId);
+        });
       }
       case "lease.release": {
         const input = leaseEpochSchema.parse(request.params);
-        const released = this.database.releaseLease(input.leaseName, this.hostId, input.epoch);
-        if (released && input.leaseName === this.leaseName) {
-          this.leaseEpoch = undefined;
-          await this.runtime.suspend();
-        }
-        return { released };
+        return this.withSchedulerLifecycle(async () => {
+          if (input.leaseName === this.leaseName) {
+            this.assertSchedulerRpcAvailable();
+          }
+          if (
+            input.leaseName === this.leaseName &&
+            this.leaseEpoch === input.epoch
+          ) {
+            // Drain owned processes and durable terminal commits while the
+            // execution fence is still valid. Releasing first would strand a
+            // child whose terminal envelope can no longer be sealed.
+            await this.runtime.suspend();
+            await this.runtime.reconcile(
+              input.epoch,
+              [],
+              false,
+            );
+          }
+          const released = this.database.releaseLease(
+            input.leaseName,
+            this.hostId,
+            input.epoch,
+          );
+          if (
+            released &&
+            input.leaseName === this.leaseName &&
+            this.leaseEpoch === input.epoch
+          ) {
+            this.leaseEpoch = undefined;
+          }
+          return { released };
+        });
       }
       case "state.transition": {
         const input = transitionSchema.parse(request.params);
@@ -204,11 +531,70 @@ export class AgentHostService {
       }
       case "outbox.list": {
         const input = outboxListSchema.parse(request.params);
-        return this.database.listOutbox(input.afterSequence, input.limit);
+        return outboxListResultSchema.parse(
+          this.database.listOutbox(
+            input.afterSequence,
+            input.limit,
+          ),
+        );
       }
       case "outbox.ack": {
         const input = outboxAckSchema.parse(request.params);
         return { acknowledged: this.database.acknowledgeOutbox(input.sequence) };
+      }
+      case "runtime.outbox.listTerminal": {
+        const input = outboxListParamsSchema.parse(request.params);
+        return outboxListResultSchema.parse(
+          this.database.listTerminalRuntimeOutbox(
+            input.afterSequence,
+            input.limit,
+          ),
+        );
+      }
+      case "runtime.terminal.claimDue": {
+        const input = runtimeTerminalClaimDueParamsSchema.parse(
+          request.params,
+        );
+        return runtimeTerminalClaimDueResultSchema.parse(
+          this.database.claimRuntimeTerminalDeliveries({
+            ...input,
+            nowMs: this.now(),
+          }),
+        );
+      }
+      case "runtime.terminal.ack": {
+        const input = runtimeTerminalAckParamsSchema.parse(
+          request.params,
+        );
+        return runtimeTerminalAckResultSchema.parse(
+          this.database.acknowledgeRuntimeTerminalDelivery({
+            ...input,
+            nowMs: this.now(),
+          }),
+        );
+      }
+      case "runtime.terminal.defer": {
+        const input = runtimeTerminalDeferParamsSchema.parse(
+          request.params,
+        );
+        return runtimeTerminalDeferResultSchema.parse(
+          this.database.deferRuntimeTerminalDelivery({
+            ...input,
+            nowMs: this.now(),
+          }),
+        );
+      }
+      case "runtime.terminal.consumerStatus": {
+        const input =
+          runtimeTerminalConsumerStatusParamsSchema.parse(
+            request.params,
+          );
+        return runtimeTerminalConsumerStatusResultSchema.parse(
+          this.database.runtimeTerminalConsumerStatus({
+            ...input,
+            nowMs: this.now(),
+          }),
+        );
       }
       case "migration.dryRun": {
         const input = migrationSourceSchema.parse(request.params);
@@ -224,10 +610,56 @@ export class AgentHostService {
         return { rolledBack: this.database.rollbackMigration(input.runId) };
       }
       case "runtime.session.start": {
+        if (
+          this.stopping ||
+          this.leaseEpoch === undefined ||
+          this.lostLeaseEpoch !== undefined
+        ) {
+          throw new AgentHostError(
+            "runtime_unavailable",
+            "The scheduler lease is not available for a new runtime session.",
+            503,
+          );
+        }
         const input = runtimeSessionStartParamsSchema.parse(request.params);
+        let workspaceProof:
+          | {
+              sessionId: string;
+              generation: number;
+              canonicalWorkspaceHash: string;
+              canonicalWorkspaceByteCount: number;
+            }
+          | undefined;
+        if (this.runtimeStaging) {
+          const existing = this.database.getRuntimeSession(input.sessionId);
+          try {
+            const receipt =
+              this.runtimeStaging.assertStartAuthorized(input);
+            workspaceProof = {
+              sessionId: receipt.sessionId,
+              generation: receipt.generation,
+              canonicalWorkspaceHash:
+                receipt.canonicalWorkspaceHash,
+              canonicalWorkspaceByteCount:
+                receipt.canonicalWorkspaceByteCount,
+            };
+          } catch (error) {
+            if (
+              !existing ||
+              !(error instanceof AgentHostError) ||
+              error.code !== "runtime_stage_unavailable"
+            ) {
+              throw error;
+            }
+            // Host restart clears memory-only staging. An existing durable
+            // session may still replay; createRuntimeSession revalidates its
+            // exact idempotency key and payload hash below.
+          }
+        }
         const result = await this.runtime.start(
           input,
           requiredIdempotencyKey(request),
+          workspaceProof,
         );
         return runtimeSessionStartResultSchema.parse({
           session: publicRuntimeSession(result.session),
@@ -248,15 +680,289 @@ export class AgentHostService {
       }
       case "runtime.session.cancel": {
         const input = runtimeSessionCancelParamsSchema.parse(request.params);
-        const result = await this.runtime.cancel(
-          input.sessionId,
-          input.generation,
-        );
+        const result = await this.runtime.cancel({
+          ...input,
+          idempotencyKey: requiredIdempotencyKey(request),
+        });
         return runtimeSessionCancelResultSchema.parse({
           session: publicRuntimeSession(result.session),
           cancellationRequested: result.cancellationRequested,
         });
       }
+      case "terminal.status": {
+        terminalStatusParamsSchema.parse(request.params);
+        return terminalStatusResultSchema.parse(
+          this.terminal?.available()
+            ? {
+                protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+                status: "ready",
+              }
+            : {
+                protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+                status: "disabled",
+                reasonCode: this.terminal
+                  ? "process_supervisor_unavailable"
+                  : "runtime_not_activated",
+              },
+        );
+      }
+      case "terminal.session.create": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionCreateParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionCreateResultSchema.parse(
+          await terminal.create(input),
+        );
+      }
+      case "terminal.session.get": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionGetParamsSchema.parse(request.params);
+        return terminalSessionGetResultSchema.parse({
+          session: terminal.get(input.terminalSessionId),
+        });
+      }
+      case "terminal.session.list": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionListParamsSchema.parse(request.params);
+        return terminalSessionListResultSchema.parse({
+          sessions: terminal.list(input.projectId, input.limit),
+        });
+      }
+      case "terminal.session.attach": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionAttachParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionAttachResultSchema.parse(
+          await terminal.attach(input),
+        );
+      }
+      case "terminal.session.detach": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionDetachParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionDetachResultSchema.parse(
+          terminal.detach(input),
+        );
+      }
+      case "terminal.session.input": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionTransientInputParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionInputResultSchema.parse(
+          await terminal.input(input),
+        );
+      }
+      case "terminal.session.resize": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionResizeParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionResizeResultSchema.parse(
+          await terminal.resize(input),
+        );
+      }
+      case "terminal.session.signal": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionSignalParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionSignalResultSchema.parse(
+          await terminal.signal(input),
+        );
+      }
+      case "terminal.session.terminate": {
+        const terminal = this.requiredTerminalRuntime();
+        const input = terminalSessionTerminateParamsSchema.parse(
+          request.params,
+        );
+        return terminalSessionTerminateResultSchema.parse(
+          await terminal.terminate(input),
+        );
+      }
+      case "git.repository.register": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = repositoryRegisterParamsSchema.parse(request.params);
+        return runtime.registerRepository(input);
+      }
+      case "git.worktree.create": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = worktreeCreateParamsSchema.parse(request.params);
+        return runtime.createWorktree(input);
+      }
+      case "git.worktree.get": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = worktreeGetParamsSchema.parse(request.params);
+        return runtime.getWorktree(input);
+      }
+      case "git.worktree.materialize": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = worktreeMaterializeParamsSchema.parse(
+          request.params,
+        );
+        return runtime.materializeWorktree(input);
+      }
+      case "git.artifact.capture": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = artifactCaptureParamsSchema.parse(request.params);
+        return runtime.captureArtifact(input);
+      }
+      case "forge.action.execute": {
+        const runtime = this.requiredForgeRuntime();
+        const input = forgeActionExecuteParamsSchema.parse(
+          request.params,
+        );
+        return runtime.execute(input);
+      }
+      case "forge.action.get": {
+        const runtime = this.requiredForgeRuntime();
+        const input = forgeActionGetParamsSchema.parse(request.params);
+        return runtime.get(input);
+      }
+      case "orchestration.command": {
+        const input = orchestrationCommandParamsSchema.parse(
+          request.params,
+        );
+        return this.orchestration.command(
+          input.command,
+          requiredIdempotencyKey(request),
+        );
+      }
+      case "orchestration.snapshot": {
+        const input = orchestrationSnapshotParamsSchema.parse(
+          request.params,
+        );
+        return this.orchestration.snapshot(input.runId);
+      }
+      case "orchestration.threadHistory": {
+        const input = orchestrationThreadHistoryParamsSchema.parse(
+          request.params,
+        );
+        return this.orchestration.threadHistory(input.threadId);
+      }
+    }
+  }
+
+  private requiredTerminalRuntime(): TerminalRuntimePort {
+    if (!this.terminal) {
+      throw new AgentHostError(
+        "terminal_unavailable",
+        "The Host-owned terminal runtime is not activated.",
+        503,
+      );
+    }
+    return this.terminal;
+  }
+
+  private requiredGitWorkspaceRuntime(): GitWorkspaceRuntime {
+    if (!this.gitWorkspaceRuntime) {
+      throw new AgentHostError(
+        "git_runtime_unavailable",
+        "The Host-owned Git workspace runtime is not activated.",
+        503,
+      );
+    }
+    return this.gitWorkspaceRuntime;
+  }
+
+  private requiredForgeRuntime(): ForgeHostRuntime {
+    if (!this.forgeRuntime) {
+      throw new AgentHostError(
+        "forge_runtime_unavailable",
+        "The Host-owned Forge runtime is not activated.",
+        503,
+      );
+    }
+    return this.forgeRuntime;
+  }
+
+  private async markSchedulerLeaseLost(
+    epoch: number,
+  ): Promise<void> {
+    if (
+      this.lostLeaseEpoch !== undefined &&
+      this.lostLeaseEpoch !== epoch
+    ) {
+      throw new AgentHostError(
+        "runtime_process_recovery_required",
+        "Multiple unresolved scheduler fences require manual recovery.",
+        503,
+      );
+    }
+    this.lostLeaseEpoch = epoch;
+    this.leaseEpoch = undefined;
+    await this.runtime.quiesceLostLease(epoch);
+  }
+
+  private async acquireSchedulerLease(
+    ttlMs: number,
+    _requestedAt: number,
+  ): Promise<ReturnType<AgentHostDatabase["acquireLease"]>> {
+    let receipts = [] as Awaited<
+      ReturnType<RuntimeSessionRuntime["quiesceLostLease"]>
+    >["receipts"];
+    const lostEpoch = this.lostLeaseEpoch;
+    if (lostEpoch !== undefined) {
+      const quiesced =
+        await this.runtime.quiesceLostLease(lostEpoch);
+      if (!quiesced.complete) {
+        throw new AgentHostError(
+          "runtime_process_recovery_required",
+          "The prior scheduler fence still owns a runtime process tree.",
+          503,
+        );
+      }
+      receipts = quiesced.receipts;
+    }
+
+    const acquireNow = this.now();
+    const acquired = this.database.acquireLease(
+      this.leaseName,
+      this.hostId,
+      ttlMs,
+      acquireNow,
+    );
+    if (!acquired.acquired || acquired.epoch === undefined) {
+      return acquired;
+    }
+    try {
+      await this.runtime.reconcile(acquired.epoch, receipts);
+      const readyNow = this.now();
+      const ready = this.database.renewLease(
+        this.leaseName,
+        this.hostId,
+        acquired.epoch,
+        ttlMs,
+        readyNow,
+      );
+      if (!ready.acquired) {
+        await this.runtime.suspend();
+        throw new AgentHostError(
+          "scheduler_unavailable",
+          "The scheduler lease expired during runtime recovery.",
+          503,
+        );
+      }
+      this.database.recoverExpiredJobs({
+        schedulerLeaseName: this.leaseName,
+        ownerId: this.hostId,
+        epoch: acquired.epoch,
+        nowMs: readyNow,
+      });
+      this.leaseEpoch = acquired.epoch;
+      this.lostLeaseEpoch = undefined;
+      return ready;
+    } catch (error) {
+      this.database.releaseLease(
+        this.leaseName,
+        this.hostId,
+        acquired.epoch,
+      );
+      this.leaseEpoch = undefined;
+      throw error;
     }
   }
 
@@ -273,44 +979,80 @@ export class AgentHostService {
   }
 
   private async tick(): Promise<void> {
+    return this.withSchedulerLifecycle(() => this.tickLocked());
+  }
+
+  private async tickLocked(): Promise<void> {
     if (this.stopping) return;
     const now = this.now();
     this.database.heartbeatHost(this.hostId, new Date(now).toISOString());
-    this.database.recoverExpiredJobs(now);
     if (this.leaseEpoch === undefined) {
-      const acquired = this.database.acquireLease(
-        this.leaseName,
-        this.hostId,
+      const acquired = await this.acquireSchedulerLease(
         this.leaseTtlMs,
         now,
       );
       if (acquired.acquired && acquired.epoch !== undefined) {
-        await this.runtime.suspend();
         if (this.stopping) {
           this.database.releaseLease(
             this.leaseName,
             this.hostId,
             acquired.epoch,
           );
+          this.leaseEpoch = undefined;
           return;
-        }
-        this.leaseEpoch = acquired.epoch;
-        if (this.leaseEpoch !== undefined) {
-          this.runtime.reconcile(this.leaseEpoch);
         }
       }
       return;
     }
+    const currentEpoch = this.leaseEpoch;
     const renewed = this.database.renewLease(
       this.leaseName,
       this.hostId,
-      this.leaseEpoch,
+      currentEpoch,
       this.leaseTtlMs,
       now,
     );
     if (!renewed.acquired) {
-      this.leaseEpoch = undefined;
-      await this.runtime.suspend();
+      await this.markSchedulerLeaseLost(currentEpoch);
+      return;
+    }
+    await this.runtime.reconcile(currentEpoch);
+    this.database.recoverExpiredJobs({
+      schedulerLeaseName: this.leaseName,
+      ownerId: this.hostId,
+      epoch: currentEpoch,
+      nowMs: now,
+    });
+  }
+
+  private async withSchedulerLifecycle<T>(
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.schedulerLifecycleTail;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.schedulerLifecycleTail = tail;
+    await previous;
+    try {
+      return await action();
+    } finally {
+      release();
+      if (this.schedulerLifecycleTail === tail) {
+        this.schedulerLifecycleTail = Promise.resolve();
+      }
+    }
+  }
+
+  private assertSchedulerRpcAvailable(): void {
+    if (this.stopping) {
+      throw new AgentHostError(
+        "host_stopping",
+        "The Agent Host is draining and cannot change the scheduler lease.",
+        503,
+      );
     }
   }
 }

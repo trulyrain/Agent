@@ -116,7 +116,7 @@ export async function discoverApiConnection(input: {
         modelId,
         displayName: modelId,
         reasoningEfforts: [...reasoningEffortsForModel(source, modelId)],
-        capabilities: input.kind === "openai-compatible" ? ["chat"] : ["chat", "json"],
+        capabilities: ["chat", "json"],
         reasoningSource: input.kind === "openai-api" ? "verified-catalog" : "provider-default",
       })),
       excludedModels,

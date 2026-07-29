@@ -303,6 +303,9 @@ test("Provider and Agent settings stay viewport-safe and have no serious accessi
   await page.goto("/settings");
   const registry = page.locator(".registry-settings");
   await expect(registry).toBeVisible();
+  const readiness = page.locator(".ac05-readiness");
+  await expect(readiness.getByRole("heading", { name: "실제 Agent 업무 준비" })).toBeVisible();
+  await expect(readiness.locator(".ac05-readiness-check")).toHaveCount(3);
   const settingsNavigation = page.getByRole("navigation", { name: "설정 섹션" });
   await expect(settingsNavigation).toBeVisible();
   await expect(settingsNavigation.getByRole("button")).toHaveCount(5);
@@ -349,6 +352,22 @@ test("Provider and Agent settings stay viewport-safe and have no serious accessi
     .filter((violation) => violation.impact === "critical" || violation.impact === "serious")
     .map((violation) => ({ id: violation.id, impact: violation.impact, nodes: violation.nodes.map((node) => node.target) }));
   expect(blocking).toEqual([]);
+});
+
+test("AC-05 readiness checks open the exact Coder and Forge editors", async ({ page }, testInfo) => {
+  desktopOnly(testInfo.project.name);
+  await page.goto("/settings");
+  const readiness = page.locator(".ac05-readiness");
+
+  await readiness.locator("button").filter({ hasText: "Coder 실행 정책" }).click();
+  await expect(page.getByRole("tab", { name: /Agent 구성/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByLabel("Agent 이름")).toHaveValue("Coder Agent");
+  await expect(page.getByLabel("Workspace 권한")).toHaveValue("git-worktree");
+
+  await readiness.locator("button").filter({ hasText: "Forge 연결" }).click();
+  await expect(page.getByRole("tab", { name: /Git 저장소/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("heading", { name: "GitHub 연결" })).toBeVisible();
+  await expect(page.getByLabel("Forge Base URL")).toHaveValue("https://github.com");
 });
 
 test("Codex registration exposes package, account and catalog stages before model selection", async ({ page, request }) => {
@@ -433,6 +452,380 @@ test("Codex registration exposes package, account and catalog stages before mode
     enabled: true,
     maxSensitivity: "internal",
   });
+});
+
+test("GitHub Forge registration separates authentication probe from approved remote writes", async ({ page, request }, testInfo) => {
+  desktopOnly(testInfo.project.name);
+  const registryResponse = await request.get("/api/registry");
+  expect(registryResponse.ok()).toBeTruthy();
+  const { registry } = await registryResponse.json();
+  let commitBody: Record<string, unknown> | undefined;
+  let probeCount = 0;
+
+  await page.route("**/api/registry/forge/prepare", async (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    probeCount += 1;
+    expect(body).toMatchObject({
+      displayName: "GitHub E2E",
+      kind: "github",
+      baseUrl: "https://github.com",
+    });
+    expect(body).toHaveProperty("credential");
+    if (probeCount === 1) {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({
+          status: "unauthorized",
+          detail: "인증정보가 거부되었습니다.",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ready",
+        detail: "연결과 인증을 확인했습니다.",
+        authenticatedAccountId: "e2e-account",
+        setupToken: "22222222-2222-4222-8222-222222222222",
+      }),
+    });
+  });
+  await page.route("**/api/registry/forge/commit", async (route) => {
+    commitBody = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        registry,
+        probe: {
+          status: "ready",
+          detail: "연결과 인증을 확인했습니다.",
+        },
+      }),
+    });
+  });
+
+  await page.goto("/settings");
+  await page.getByRole("tab", { name: "Git 저장소" }).click();
+  await expect(page.getByRole("complementary", { name: "Forge 연결 목록" })).toBeVisible();
+  await page.getByRole("button", { name: "GitHub 또는 GitLab 추가" }).click();
+  await page.locator(".provider-kind-grid").getByRole("button", { name: /GitHub/ }).click();
+
+  await expect(page.getByText("Fine-grained Personal Access Token", { exact: true })).toBeVisible();
+  await expect(page.getByText("side effect 0", { exact: true })).toBeVisible();
+  await page.getByLabel("표시 이름").fill("GitHub E2E");
+  const token = page.getByLabel(/Access Token/);
+  await token.fill("test-only-rejected-forge-token");
+  await page.getByRole("button", { name: "인증정보 저장 후 연결 확인" }).click();
+  await expect(page.getByText("인증이 거부됨", { exact: true })).toBeVisible();
+
+  await token.fill("test-only-ready-forge-token");
+  await page.getByRole("button", { name: "인증정보 저장 후 연결 확인" }).click();
+  await expect(page.getByText("인증 확인됨", { exact: true })).toBeVisible();
+  await expect(token).toHaveValue("");
+  await expect(page.getByText(/계정 ID e2e-account/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Forge 등록" })).toBeEnabled();
+  await page.getByRole("button", { name: "Forge 등록" }).click();
+  await expect.poll(() => commitBody).toBeDefined();
+  expect(commitBody).toEqual({
+    setupToken: "22222222-2222-4222-8222-222222222222",
+    enabled: true,
+  });
+  expect(JSON.stringify(commitBody)).not.toContain("test-only-ready-forge-token");
+});
+
+test("Forge settings remain viewport-safe and accessible", async ({ page }) => {
+  await page.goto("/settings");
+  await page.getByRole("tab", { name: "Git 저장소" }).click();
+  const master = page.getByRole("complementary", { name: "Forge 연결 목록" });
+  await expect(master).toBeVisible();
+  await page.getByRole("button", { name: "GitHub 또는 GitLab 추가" }).click();
+
+  const singlePane = page.viewportSize()!.width <= 1180;
+  if (singlePane) {
+    await expect(master).toBeHidden();
+    await expect(page.getByRole("button", { name: "목록으로 돌아가기" })).toBeVisible();
+  }
+  await page.locator(".provider-kind-grid").getByRole("button", { name: /GitHub/ }).click();
+  await expect(page.getByRole("button", { name: "취소" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Forge 등록" })).toBeVisible();
+
+  const layout = await page.evaluate(() => {
+    const actions = document.querySelector<HTMLElement>(".editor-actions")?.getBoundingClientRect();
+    const detail = document.querySelector<HTMLElement>(".registry-detail")?.getBoundingClientRect();
+    if (!actions || !detail) throw new Error("Forge editor layout is incomplete.");
+    return {
+      actionsBottom: actions.bottom,
+      detailBottom: detail.bottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      scrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(layout.actionsBottom).toBeLessThanOrEqual(layout.detailBottom + 1);
+  expect(layout.actionsBottom).toBeLessThanOrEqual(layout.viewportHeight);
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.viewportWidth);
+
+  const result = await new AxeBuilder({ page }).analyze();
+  const blocking = result.violations
+    .filter((violation) => violation.impact === "critical" || violation.impact === "serious")
+    .map((violation) => ({
+      id: violation.id,
+      impact: violation.impact,
+      nodes: violation.nodes.map((node) => node.target),
+    }));
+  expect(blocking).toEqual([]);
+});
+
+test("completed Work requires an exact Forge payload review before creating a Draft PR", async ({ page, request }) => {
+  const bootstrapResponse = await request.get("/api/bootstrap");
+  expect(bootstrapResponse.ok()).toBeTruthy();
+  const bootstrap = await bootstrapResponse.json();
+  const now = new Date().toISOString();
+  const project = {
+    ...(bootstrap.projects[0] ?? {}),
+    id: "10000000-0000-4000-8000-000000000001",
+    name: "Forge Work project",
+    status: "active",
+    sensitivity: "internal",
+    updatedAt: now,
+  };
+  const thread = {
+    id: "20000000-0000-4000-8000-000000000002",
+    projectId: project.id,
+    title: "Forge 승인 테스트",
+    mode: "work",
+    status: "active",
+    temporary: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const run = {
+    id: "30000000-0000-4000-8000-000000000003",
+    projectId: project.id,
+    threadId: thread.id,
+    objective: "검증된 결과를 Draft PR로 공유",
+    status: "completed",
+    tasks: [],
+    result: "verified",
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  };
+  const registry = {
+    ...bootstrap.registry,
+    forgeConnections: [{
+      schemaVersion: 1,
+      id: "forge:user:e2e-work",
+      revision: 4,
+      displayName: "GitHub E2E Work",
+      enabled: true,
+      managedBy: "user",
+      kind: "github",
+      baseUrl: "https://github.com",
+      secretConfigured: true,
+      credentialKind: "windows-dpapi",
+      health: "ready",
+      createdAt: now,
+      updatedAt: now,
+    }],
+  };
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...bootstrap,
+        projects: [project],
+        threads: [thread],
+        messages: [{
+          id: "40000000-0000-4000-8000-000000000004",
+          threadId: thread.id,
+          role: "user",
+          content: "검증된 결과를 Draft PR로 공유해줘",
+          status: "completed",
+          createdAt: now,
+          updatedAt: now,
+        }],
+        runs: [run],
+        registry,
+        terminalWorkspaces: [{
+          id: "workspace-forge-e2e",
+          revision: 7,
+          displayName: "Forge E2E workspace",
+          projectId: project.id,
+          kind: "managed",
+          access: "write",
+          status: "ready",
+          enabled: true,
+        }],
+        settings: {
+          ...bootstrap.settings,
+          ui: {
+            ...bootstrap.settings?.ui,
+            lastActiveProjectId: project.id,
+          },
+        },
+      }),
+    });
+  });
+  const preparedActions: Record<string, unknown>[] = [];
+  await page.route(`**/api/runs/${run.id}/forge-actions/prepare`, async (route) => {
+    const body = route.request().postDataJSON() as {
+      connectionId: string;
+      action: Record<string, unknown>;
+    };
+    preparedActions.push(body.action);
+    expect(body.connectionId).toBe("forge:user:e2e-work");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        schemaVersion: 1,
+        runId: run.id,
+        projectId: project.id,
+        connection: {
+          id: "forge:user:e2e-work",
+          revision: 4,
+          kind: "github",
+          displayName: "GitHub E2E Work",
+          baseUrl: "https://github.com",
+        },
+        action: body.action,
+        payloadHash:
+          body.action.kind === "push"
+            ? "c".repeat(64)
+            : "d".repeat(64),
+        riskLevel: "R2",
+        executable: true,
+      }),
+    });
+  });
+  const executionBodies: Record<string, unknown>[] = [];
+  await page.route(`**/api/runs/${run.id}/forge-actions/execute`, async (route) => {
+    const executionBody =
+      route.request().postDataJSON() as Record<string, unknown>;
+    executionBodies.push(executionBody);
+    const executionAction =
+      executionBody.action as Record<string, unknown>;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        schemaVersion: 1,
+        action: {
+          actionId: executionBody.actionId,
+          state: "applied",
+          externalObjectId:
+            executionAction.kind === "push"
+              ? executionAction.branch
+              : "77",
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  const threadHeading = page.getByRole("heading", { name: thread.title });
+  await expect(threadHeading).toBeVisible();
+  const closeSidebar = page
+    .locator(".sidebar")
+    .getByRole("button", { name: "사이드바 닫기" });
+  if (await closeSidebar.isVisible()) await closeSidebar.click();
+  await page.getByRole("button", { name: "Draft PR/MR 준비" }).click();
+  const dialog = page.getByRole("dialog", { name: "Draft PR/MR 준비" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(/별도의 exact R2 payload 승인/)).toBeVisible();
+  await dialog.getByLabel("Repository").fill("trulyrain/Agent");
+  await dialog.getByLabel("Source branch").fill("ari/ac05-canary");
+  await dialog
+    .getByLabel("서버 workspace의 commit을 먼저 push")
+    .check();
+  await dialog
+    .getByLabel("저장소 상대경로")
+    .fill("worktrees/task-one");
+  await dialog
+    .getByLabel("Source commit SHA")
+    .fill("b".repeat(40));
+  await dialog
+    .getByRole("button", { name: "Push payload 확인" })
+    .click();
+  await expect(dialog.getByText("Exact R2 payload", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("c".repeat(64), { exact: true })).toBeVisible();
+  expect(preparedActions[0]).toMatchObject({
+    kind: "push",
+    repositoryExternalId: "trulyrain/Agent",
+    branch: "ari/ac05-canary",
+    sourceSha: "b".repeat(40),
+    protectedBranch: false,
+  });
+
+  await dialog
+    .getByRole("button", { name: "승인하고 branch push" })
+    .click();
+  await expect(dialog.getByText(/Branch push가 applied 상태/)).toBeVisible();
+  expect(executionBodies[0]).toMatchObject({
+    connectionId: "forge:user:e2e-work",
+    connectionRevision: 4,
+    action: preparedActions[0],
+    approvedPayloadHash: "c".repeat(64),
+    confirmation: "approve-exact-r2",
+    workspaceId: "workspace-forge-e2e",
+    workspaceRevision: 7,
+    repositoryRelativePath: "worktrees/task-one",
+  });
+  expect(JSON.stringify(executionBodies[0])).not.toMatch(
+    /credential|password|token|[A-Z]:\\/i,
+  );
+
+  await dialog
+    .getByRole("button", { name: "Draft payload 확인" })
+    .click();
+  await expect(dialog.getByText("d".repeat(64), { exact: true })).toBeVisible();
+  expect(preparedActions[1]).toMatchObject({
+    kind: "draft-change-request",
+    repositoryExternalId: "trulyrain/Agent",
+    sourceBranch: "ari/ac05-canary",
+    targetBranch: "main",
+    targetProtected: true,
+  });
+
+  await dialog.getByRole("button", { name: "승인하고 Draft PR/MR 생성" }).click();
+  await expect(dialog.getByText(/Forge action이 applied 상태/)).toBeVisible();
+  expect(executionBodies[1]).toMatchObject({
+    connectionId: "forge:user:e2e-work",
+    connectionRevision: 4,
+    action: preparedActions[1],
+    approvedPayloadHash: "d".repeat(64),
+    confirmation: "approve-exact-r2",
+  });
+  expect(JSON.stringify(executionBodies[1])).not.toMatch(
+    /credential|password|token/i,
+  );
+  const link = dialog.getByRole("link", { name: "변경 요청 열기" });
+  await expect(link).toHaveAttribute(
+    "href",
+    "https://github.com/trulyrain/Agent/pull/77",
+  );
+
+  const layout = await dialog.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      left: rect.left,
+      right: rect.right,
+      bottom: rect.bottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      scrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(layout.left).toBeGreaterThanOrEqual(0);
+  expect(layout.right).toBeLessThanOrEqual(layout.viewportWidth);
+  expect(layout.bottom).toBeLessThanOrEqual(layout.viewportHeight);
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.viewportWidth);
 });
 
 test("changing an API provider name after connection verification requires a fresh check", async ({ page, request }) => {
@@ -718,6 +1111,15 @@ test("Agent editor separates automatic routing from fixed executable model polic
   await expect(page.getByText(/역할별 instructions, Tool·Skill allowlist/)).toBeVisible();
   await expect(page.getByLabel("승인 정책")).toHaveValue("policy:default:ask");
   await expect(page.getByLabel("Workspace 권한")).toHaveValue("read");
+  await expect(
+    page.getByLabel("Workspace 권한").locator(
+      'option[value="git-worktree"]',
+    ),
+  ).toHaveText("격리 worktree 산출물");
+  await page.getByLabel("Workspace 권한").selectOption("git-worktree");
+  await expect(
+    page.getByText(/LLM은 읽기 전용이며.*Host가 전용 branch에 commit/),
+  ).toBeVisible();
 });
 
 test("embedded Settings keeps its information architecture inside a closeable modal", async ({ page }) => {

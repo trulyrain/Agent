@@ -93,6 +93,92 @@ test("project settings connects a server folder without returning its absolute p
   }
 });
 
+test("Files keeps managed artifacts and linked source as separate selectable workspaces", async ({ page, request }, testInfo) => {
+  test.skip(
+    testInfo.project.name !== "desktop-chromium",
+    "Dual workspace mutation runs once on desktop.",
+  );
+  const sourceFolder = await mkdtemp(
+    path.join(os.tmpdir(), "ari-dual-workspace-source-"),
+  );
+  try {
+    await writeFile(
+      path.join(sourceFolder, "source-only.md"),
+      "# Linked source",
+      "utf8",
+    );
+    const projectResponse = await request.post("/api/projects", {
+      data: { name: `Dual workspace ${Date.now()}` },
+    });
+    const project = (await projectResponse.json()).project as {
+      id: string;
+      name: string;
+    };
+    const managedResponse = await request.post(
+      `/api/projects/${project.id}/workspace-bindings`,
+      { data: { kind: "managed" } },
+    );
+    expect(managedResponse.status()).toBe(201);
+    const linkedResponse = await request.post(
+      `/api/projects/${project.id}/workspace-bindings`,
+      {
+        data: {
+          kind: "linked-folder",
+          linkedRoot: sourceFolder,
+        },
+      },
+    );
+    expect(linkedResponse.status()).toBe(201);
+
+    const workspaces = await (
+      await request.get(`/api/workspaces?projectId=${project.id}`)
+    ).json() as {
+      workspaces: Array<{ kind: string; access: string }>;
+    };
+    expect(workspaces.workspaces).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "managed", access: "write" }),
+        expect.objectContaining({
+          kind: "linked-folder",
+          access: "read",
+        }),
+      ]),
+    );
+
+    await page.goto("/");
+    await selectProject(page, project.name);
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    const selector = page.getByLabel("표시할 workspace");
+    await expect(selector).toBeVisible();
+    await expect(selector).toHaveValue(/^workspace:/);
+    await expect(
+      page.getByRole("treeitem", { name: /worktrees/ }),
+    ).toBeVisible();
+
+    const linkedOptionValue = await selector
+      .locator("option")
+      .filter({ hasText: "Linked · 소스" })
+      .getAttribute("value");
+    expect(linkedOptionValue).toBeTruthy();
+    await selector.selectOption(linkedOptionValue!);
+    await expect(
+      page.getByRole("treeitem", { name: /source-only.md/ }),
+    ).toBeVisible();
+    await page.getByRole("treeitem", { name: /source-only.md/ }).click();
+    await expect(
+      page.getByRole("heading", { name: "Linked source" }),
+    ).toBeVisible();
+
+    await page.reload();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "source-only.md", exact: true }),
+    ).toBeVisible();
+  } finally {
+    await rm(sourceFolder, { recursive: true, force: true });
+  }
+});
+
 test("file panel remains within the viewport and has no serious accessibility violations", async ({ page, request }, testInfo) => {
   const folder = await mkdtemp(path.join(os.tmpdir(), "ari-files-responsive-"));
   try {

@@ -26,6 +26,12 @@ export type CodexJsonlEvent =
       usage: CodexUsage;
     }
   | {
+      kind: "web-search";
+      state: "started" | "completed";
+      itemId?: string;
+      sources: Array<{ url: string; domain: string }>;
+    }
+  | {
       kind: "terminal";
       state: "started" | "completed" | "failed";
       threadId?: string;
@@ -68,18 +74,23 @@ export interface CodexJsonlParserOptions {
  * output, or malformed input.
  */
 export class CodexJsonlParser {
-  private readonly decoder = new TextDecoder("utf-8", { fatal: false });
+  private decoder: TextDecoder | undefined = new TextDecoder("utf-8", {
+    fatal: true,
+  });
   private readonly sensitiveValues: string[];
   private readonly maxLineBytes: number;
   private readonly maxMessageBytes: number;
   private buffer = "";
   private lineNumber = 0;
   private threadId?: string;
+  private pendingWebSearchCitationItemId?: string;
   private discardingOversizedLine = false;
   private finished = false;
 
   constructor(options: CodexJsonlParserOptions = {}) {
-    this.sensitiveValues = [...(options.sensitiveValues ?? [])];
+    this.sensitiveValues = [
+      ...new Set(options.sensitiveValues ?? []),
+    ].sort((left, right) => right.length - left.length);
     this.maxLineBytes = boundedBytes(
       options.maxLineBytes,
       DEFAULT_MAX_CODEX_JSONL_LINE_BYTES,
@@ -96,11 +107,22 @@ export class CodexJsonlParser {
     if (this.finished) {
       throw new Error("The Codex JSONL parser is already finished.");
     }
-    const text =
-      typeof chunk === "string"
-        ? chunk
-        : this.decoder.decode(chunk, { stream: true });
-    return this.consume(text, false);
+    try {
+      const text =
+        typeof chunk === "string"
+          ? chunk
+          : this.decoder!.decode(chunk, { stream: true });
+      if (
+        typeof chunk === "string" &&
+        Buffer.from(text, "utf8").toString("utf8") !== text
+      ) {
+        throw new TypeError("Codex emitted invalid UTF-8 output.");
+      }
+      return this.consume(text, false);
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
   finish(): CodexJsonlParseBatch {
@@ -108,14 +130,44 @@ export class CodexJsonlParser {
       throw new Error("The Codex JSONL parser is already finished.");
     }
     this.finished = true;
-    const batch = this.consume(this.decoder.decode(), true);
+    try {
+      return this.consume(this.decoder!.decode(), true);
+    } finally {
+      this.clearSensitiveState();
+    }
+  }
+
+  dispose(): void {
+    if (this.finished && !this.decoder) return;
+    this.finished = true;
+    this.clearSensitiveState();
+  }
+
+  private clearSensitiveState(): void {
+    this.buffer = "";
+    this.threadId = undefined;
+    this.pendingWebSearchCitationItemId = undefined;
+    this.discardingOversizedLine = false;
     this.sensitiveValues.fill("");
-    return batch;
+    this.sensitiveValues.length = 0;
+    this.decoder = undefined;
   }
 
   private consume(text: string, final: boolean): CodexJsonlParseBatch {
     const batch: CodexJsonlParseBatch = { events: [], errors: [] };
-    this.buffer += text;
+    if (this.discardingOversizedLine) {
+      const discardedNewline = text.indexOf("\n");
+      if (discardedNewline < 0) {
+        this.buffer = "";
+        if (final) this.discardingOversizedLine = false;
+        return batch;
+      }
+      this.lineNumber += 1;
+      this.discardingOversizedLine = false;
+      this.buffer = text.slice(discardedNewline + 1);
+    } else {
+      this.buffer += text;
+    }
 
     let newline = this.buffer.indexOf("\n");
     while (newline >= 0) {
@@ -206,8 +258,25 @@ export class CodexJsonlParser {
       return;
     }
 
-    if (event.type === "item.completed") {
+    if (event.type === "item.started" || event.type === "item.completed") {
       const item = isRecord(event.item) ? event.item : undefined;
+      if (item?.type === "web_search") {
+        const itemId = this.safeIdentifier(item.id);
+        const sources = this.safeWebSources(item);
+        if (event.type === "item.completed") {
+          this.pendingWebSearchCitationItemId = sources.length
+            ? undefined
+            : itemId;
+        }
+        batch.events.push({
+          kind: "web-search",
+          state: event.type === "item.started" ? "started" : "completed",
+          ...(itemId ? { itemId } : {}),
+          sources,
+        });
+        return;
+      }
+      if (event.type !== "item.completed") return;
       if (item?.type !== "agent_message" || typeof item.text !== "string") {
         return;
       }
@@ -221,6 +290,18 @@ export class CodexJsonlParser {
         return;
       }
       const itemId = this.safeIdentifier(item.id);
+      const citedSources = this.pendingWebSearchCitationItemId
+        ? this.safeWebSourcesFromText(text)
+        : [];
+      if (citedSources.length) {
+        batch.events.push({
+          kind: "web-search",
+          state: "completed",
+          itemId: this.pendingWebSearchCitationItemId,
+          sources: citedSources,
+        });
+        this.pendingWebSearchCitationItemId = undefined;
+      }
       batch.events.push({
         kind: "message",
         text,
@@ -230,6 +311,7 @@ export class CodexJsonlParser {
     }
 
     if (event.type === "turn.completed") {
+      this.pendingWebSearchCitationItemId = undefined;
       if (isRecord(event.usage)) {
         const usage = parseUsage(event.usage);
         if (usage) {
@@ -283,6 +365,79 @@ export class CodexJsonlParser {
     if (typeof value !== "string") return undefined;
     const safe = this.safeText(value);
     return SAFE_IDENTIFIER.test(safe) ? safe : undefined;
+  }
+
+  private safeWebSources(item: Record<string, unknown>): Array<{ url: string; domain: string }> {
+    const candidates: unknown[] = [item.url];
+    for (const key of ["sources", "results"] as const) {
+      if (Array.isArray(item[key])) candidates.push(...item[key]);
+    }
+    if (isRecord(item.action)) {
+      candidates.push(item.action.url);
+      if (Array.isArray(item.action.sources)) candidates.push(...item.action.sources);
+    }
+    const sources = new Map<string, { url: string; domain: string }>();
+    for (const candidate of candidates) {
+      const raw = typeof candidate === "string"
+        ? candidate
+        : isRecord(candidate) && typeof candidate.url === "string"
+          ? candidate.url
+          : undefined;
+      if (!raw) continue;
+      const safe = this.safeWebSource(raw);
+      if (safe) sources.set(safe.url, safe);
+      if (sources.size >= 20) break;
+    }
+    return [...sources.values()];
+  }
+
+  private safeWebSourcesFromText(text: string): Array<{ url: string; domain: string }> {
+    const sources = new Map<string, { url: string; domain: string }>();
+    for (const match of text.matchAll(/https:\/\/[^\s<>"'`\])}]+/giu)) {
+      const candidate = match[0].replace(/[.,;:!?]+$/u, "");
+      const safe = this.safeWebSource(candidate);
+      if (safe) sources.set(safe.url, safe);
+      if (sources.size >= 20) break;
+    }
+    return [...sources.values()];
+  }
+
+  private safeWebSource(value: string): { url: string; domain: string } | undefined {
+    const redacted = this.safeText(value);
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(value);
+    } catch {
+      return undefined;
+    }
+    if (
+      redacted.includes("[redacted]") ||
+      this.safeText(decoded).includes("[redacted]") ||
+      redacted.length > 2_048
+    ) return undefined;
+    try {
+      const parsed = new URL(redacted);
+      const domain = parsed.hostname.toLocaleLowerCase();
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username ||
+        parsed.password ||
+        !domain ||
+        domain === "localhost" ||
+        domain.endsWith(".local") ||
+        domain.endsWith(".internal") ||
+        /^\d{1,3}(?:\.\d{1,3}){3}$/.test(domain) ||
+        domain.includes(":")
+      ) {
+        return undefined;
+      }
+      parsed.search = "";
+      parsed.hash = "";
+      const url = parsed.toString();
+      return url.length <= 2_048 ? { url, domain } : undefined;
+    } catch {
+      return undefined;
+    }
   }
 }
 

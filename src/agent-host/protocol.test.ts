@@ -3,7 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_HOST_PROTOCOL_VERSION,
   AGENT_HOST_SCHEMA_VERSION,
+  AGENT_HOST_VERSION,
+  agentHostSafeHealthSchema,
   framedLogPageSchema,
+  outboxAckParamsSchema,
+  outboxAckResultSchema,
+  outboxEventRecordSchema,
+  outboxListParamsSchema,
+  outboxListResultSchema,
   rpcMethodSchema,
   rpcRequestSchema,
   runtimeSessionCancelParamsSchema,
@@ -14,6 +21,16 @@ import {
   runtimeSessionRecordSchema,
   runtimeSessionStartParamsSchema,
   runtimeSessionStartResultSchema,
+  runtimeTerminalAckParamsSchema,
+  runtimeTerminalAckResultSchema,
+  runtimeTerminalClaimDueParamsSchema,
+  runtimeTerminalClaimDueResultSchema,
+  runtimeTerminalConsumerStatusParamsSchema,
+  runtimeTerminalConsumerStatusResultSchema,
+  runtimeTerminalDeferParamsSchema,
+  runtimeTerminalDeferResultSchema,
+  runtimeTerminalDeliveryClaimSchema,
+  runtimeTerminalEventPayloadSchema,
   type RuntimeSessionRecordDto,
   type RuntimeSessionStartParams,
 } from "./protocol";
@@ -22,10 +39,10 @@ const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
 const TIMESTAMP = "2026-07-17T01:02:03.000Z";
 
-describe("Agent Host protocol v2 runtime contract", () => {
-  it("preserves existing RPC methods and adds the four runtime session methods", () => {
-    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(2);
-    expect(AGENT_HOST_SCHEMA_VERSION).toBe(2);
+describe("Agent Host protocol v3 runtime contract", () => {
+  it("preserves existing RPC methods and adds runtime session and terminal projection methods", () => {
+    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(3);
+    expect(AGENT_HOST_SCHEMA_VERSION).toBe(8);
     expect(rpcMethodSchema.options).toEqual(
       expect.arrayContaining([
         "host.status",
@@ -42,8 +59,127 @@ describe("Agent Host protocol v2 runtime contract", () => {
         "runtime.session.get",
         "runtime.session.output",
         "runtime.session.cancel",
+        "runtime.outbox.listTerminal",
+        "runtime.terminal.claimDue",
+        "runtime.terminal.ack",
+        "runtime.terminal.defer",
+        "runtime.terminal.consumerStatus",
+        "terminal.status",
+        "terminal.session.create",
+        "terminal.session.get",
+        "terminal.session.list",
+        "terminal.session.attach",
+        "terminal.session.detach",
+        "terminal.session.input",
+        "terminal.session.resize",
+        "terminal.session.signal",
+        "terminal.session.terminate",
       ]),
     );
+  });
+
+  it("requires matching RPC and terminal idempotency keys", () => {
+    const params = {
+      protocolVersion: 1,
+      terminalSessionId: "terminal-rpc-one",
+      projectId: "project-one",
+      workspaceBindingId: "workspace-one",
+      workspaceBindingRevision: 3,
+      shellProfileId: "powershell-default",
+      relativeCwd: ".",
+      dimensions: { columns: 120, rows: 36 },
+      idempotencyKey: "terminal-create-rpc-0001",
+    };
+    const request = {
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      requestId: "request-terminal-create",
+      method: "terminal.session.create",
+      idempotencyKey: params.idempotencyKey,
+      params,
+    };
+
+    expect(rpcRequestSchema.parse(request)).toEqual(request);
+    expect(
+      rpcRequestSchema.safeParse({
+        ...request,
+        idempotencyKey: "terminal-create-rpc-other",
+      }).success,
+    ).toBe(false);
+    expect(
+      rpcRequestSchema.safeParse({
+        ...request,
+        idempotencyKey: undefined,
+      }).success,
+    ).toBe(false);
+    expect(
+      rpcRequestSchema.safeParse({
+        ...request,
+        params: { ...params, executable: "powershell.exe" },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts only the exact current safe health contract", () => {
+    const health = {
+      status: "ok",
+      hostVersion: AGENT_HOST_VERSION,
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      schemaVersion: AGENT_HOST_SCHEMA_VERSION,
+      hostId: "host-runtime-1",
+      pid: 4319,
+      startedAt: TIMESTAMP,
+      database: "ready",
+      lease: {
+        held: true,
+        epoch: 7,
+        expiresAt: TIMESTAMP,
+      },
+    } as const;
+
+    expect(agentHostSafeHealthSchema.parse(health)).toEqual(health);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION - 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        schemaVersion: AGENT_HOST_SCHEMA_VERSION - 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        unexpected: "must-not-cross-the-health-boundary",
+      }).success,
+    ).toBe(false);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        database: "degraded",
+      }).success,
+    ).toBe(false);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        status: "degraded",
+        database: "degraded",
+        lease: {
+          held: false,
+          epoch: 7,
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      agentHostSafeHealthSchema.safeParse({
+        ...health,
+        lease: {
+          held: true,
+        },
+      }).success,
+    ).toBe(false);
   });
 
   it("accepts only safe immutable start provenance and requires RPC idempotency", () => {
@@ -52,7 +188,7 @@ describe("Agent Host protocol v2 runtime contract", () => {
 
     expect(
       rpcRequestSchema.parse({
-        protocolVersion: 2,
+        protocolVersion: 3,
         requestId: "request-runtime-start",
         method: "runtime.session.start",
         idempotencyKey: "runtime-start-key",
@@ -65,12 +201,99 @@ describe("Agent Host protocol v2 runtime contract", () => {
 
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 2,
+        protocolVersion: 3,
         requestId: "request-runtime-start",
         method: "runtime.session.start",
         params,
       }).success,
     ).toBe(false);
+
+    const cancelParams = {
+      sessionId: "runtime-session-1",
+      generation: 1,
+      expectedVersion: 3,
+      expectedAgentSessionId: "agent-session-1",
+      expectedPermissionPolicyHash: HASH_A,
+      expectedWorkspaceBindingId: "workspace-binding-1",
+    };
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-runtime-cancel",
+        method: "runtime.session.cancel",
+        params: cancelParams,
+      }).success,
+    ).toBe(false);
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-runtime-cancel",
+        method: "runtime.session.cancel",
+        idempotencyKey: "runtime-cancel-key",
+        params: cancelParams,
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires explicit immutable result routing and fails closed for unbound Runtime Chat starts", () => {
+    const params = runtimeStartParams();
+    expect(params.resultConsumer).toBe("none");
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: undefined,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: "legacy-unscoped",
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: "ari-runtime-chat-v1",
+        attemptId: undefined,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: "ari-runtime-chat-v1",
+        agentSessionId: undefined,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: "ari-runtime-chat-v1",
+      }).success,
+    ).toBe(true);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        toolGrant: ["web-search"],
+      }).success,
+    ).toBe(true);
+    expect(
+      runtimeSessionStartParamsSchema.safeParse({
+        ...params,
+        resultConsumer: "ari-runtime-chat-v1",
+        toolGrant: ["web-search"],
+      }).success,
+    ).toBe(false);
+    for (const toolGrant of [["shell"], ["web-search", "web-search"]]) {
+      expect(
+        runtimeSessionStartParamsSchema.safeParse({ ...params, toolGrant }).success,
+      ).toBe(false);
+    }
+    expect(
+      runtimeSessionRecordSchema.safeParse({
+        ...runtimeSession(),
+        resultConsumer: "legacy-unscoped",
+      }).success,
+    ).toBe(true);
   });
 
   it("accepts opaque idempotency identifiers and rejects secret-like or free-form values", () => {
@@ -84,7 +307,7 @@ describe("Agent Host protocol v2 runtime contract", () => {
     ]) {
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 2,
+          protocolVersion: 3,
           requestId: "request-idempotency-validation",
           method: "runtime.session.start",
           idempotencyKey,
@@ -107,6 +330,10 @@ describe("Agent Host protocol v2 runtime contract", () => {
     ["schedulerEpoch", 7],
     ["schedulerLeaseName", "host-scheduler"],
     ["generation", 1],
+    ["canonicalWorkspace", "C:\\private\\workspace"],
+    ["canonicalWorkspaceHash", HASH_A],
+    ["canonicalWorkspaceByteCount", 20],
+    ["workspaceProof", { canonicalWorkspaceHash: HASH_A }],
   ])("rejects start field smuggling through %s", (field, value) => {
     const params = { ...runtimeStartParams(), [field]: value };
     expect(runtimeSessionStartParamsSchema.safeParse(params).success).toBe(
@@ -114,7 +341,7 @@ describe("Agent Host protocol v2 runtime contract", () => {
     );
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 2,
+        protocolVersion: 3,
         requestId: `request-smuggle-${field}`,
         method: "runtime.session.start",
         idempotencyKey: "runtime-start-key",
@@ -183,12 +410,26 @@ describe("Agent Host protocol v2 runtime contract", () => {
       runtimeSessionCancelParamsSchema.parse({
         sessionId: "runtime-session-1",
         generation: 1,
+        expectedVersion: 3,
+        expectedAgentSessionId: "agent-session-1",
+        expectedPermissionPolicyHash: HASH_A,
+        expectedWorkspaceBindingId: "workspace-binding-1",
       }),
-    ).toEqual({ sessionId: "runtime-session-1", generation: 1 });
+    ).toEqual({
+      sessionId: "runtime-session-1",
+      generation: 1,
+      expectedVersion: 3,
+      expectedAgentSessionId: "agent-session-1",
+      expectedPermissionPolicyHash: HASH_A,
+      expectedWorkspaceBindingId: "workspace-binding-1",
+    });
     expect(
       runtimeSessionCancelParamsSchema.safeParse({
         sessionId: "runtime-session-1",
         generation: 1,
+        expectedVersion: 3,
+        expectedPermissionPolicyHash: HASH_A,
+        expectedWorkspaceBindingId: "workspace-binding-1",
         schedulerEpoch: 2,
       }).success,
     ).toBe(false);
@@ -237,6 +478,24 @@ describe("Agent Host protocol v2 runtime contract", () => {
         ...base,
         state: "completed",
         exitCode: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionRecordSchema.safeParse({
+        ...base,
+        state: "completed",
+        exitCode: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSessionRecordSchema.safeParse({
+        ...base,
+        state: "completed",
+        exitCode: 0,
+        sanitizedFinalResponse: {
+          text: " \n\t ",
+          finishReason: "stop",
+        },
       }).success,
     ).toBe(false);
     expect(
@@ -303,6 +562,363 @@ describe("Agent Host protocol v2 runtime contract", () => {
         credential: "not-an-output-field",
       }).success,
     ).toBe(false);
+    expect(
+      framedLogPageSchema.safeParse({
+        ...page,
+        frames: [],
+        cursor: { ...page.cursor, sequence: 0 },
+        nextSequence: 1,
+        gap: {
+          reason: "checkpoint-hash-mismatch",
+          expectedSequence: 2,
+          actualSequence: 2,
+          expectedHash: HASH_A,
+          actualHash: HASH_B,
+          byteOffset: 512,
+        },
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("Agent Host protocol v3 outbox RPC contract", () => {
+  it("defaults bounded list params and keeps list and ack requests strict", () => {
+    expect(outboxListParamsSchema.parse({})).toEqual({
+      afterSequence: 0,
+      limit: 100,
+    });
+    expect(
+      outboxAckParamsSchema.parse({
+        sequence: 1,
+      }),
+    ).toEqual({ sequence: 1 });
+
+    for (const params of [
+      { afterSequence: -1 },
+      { limit: 0 },
+      { limit: 501 },
+      { afterSequence: 0, limit: 100, prompt: "not permitted" },
+    ]) {
+      expect(outboxListParamsSchema.safeParse(params).success).toBe(false);
+    }
+    for (const params of [
+      { sequence: 0 },
+      { sequence: 1, publishedAt: TIMESTAMP },
+    ]) {
+      expect(outboxAckParamsSchema.safeParse(params).success).toBe(false);
+    }
+
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-outbox-list",
+        method: "outbox.list",
+        params: { limit: 501 },
+      }).success,
+    ).toBe(false);
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-outbox-ack",
+        method: "outbox.ack",
+        params: { sequence: 1, extra: true },
+      }).success,
+    ).toBe(false);
+    expect(
+      rpcRequestSchema.parse({
+        protocolVersion: 3,
+        requestId: "request-runtime-terminal-outbox",
+        method: "runtime.outbox.listTerminal",
+        params: { afterSequence: 10, limit: 25 },
+      }),
+    ).toMatchObject({
+      method: "runtime.outbox.listTerminal",
+      params: { afterSequence: 10, limit: 25 },
+    });
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-runtime-terminal-outbox-invalid",
+        method: "runtime.outbox.listTerminal",
+        params: { afterSequence: -1 },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates strict, bounded event records and acknowledgement results", () => {
+    const event = outboxEvent();
+    expect(outboxEventRecordSchema.parse(event)).toEqual(event);
+    expect(outboxListResultSchema.parse([event])).toEqual([event]);
+    expect(outboxAckResultSchema.parse({ acknowledged: true })).toEqual({
+      acknowledged: true,
+    });
+    expect(
+      outboxAckResultSchema.safeParse({
+        acknowledged: true,
+        sequence: 1,
+      }).success,
+    ).toBe(false);
+
+    for (const patch of [
+      { sequence: 0 },
+      { aggregateVersion: 0 },
+      { eventId: "../unsafe" },
+      { eventType: "runtime session completed" },
+      { createdAt: "not-a-timestamp" },
+      { publishedAt: "not-a-timestamp" },
+      { ownerId: "host-internal-owner" },
+    ]) {
+      expect(
+        outboxEventRecordSchema.safeParse({ ...event, ...patch }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("rejects arbitrary prompt, path and credential-like payload structures", () => {
+    const event = outboxEvent();
+    const canary = "runtime-sensitive-canary";
+    for (const payload of [
+      { prompt: canary },
+      { messages: [{ role: "user", content: canary }] },
+      { workspacePath: "C:\\private\\workspace" },
+      { detail: "C:\\private\\workspace" },
+      { credential: canary },
+      { detail: `Bearer ${canary}` },
+      { nested: { apiKey: canary } },
+    ]) {
+      expect(
+        outboxEventRecordSchema.safeParse({ ...event, payload }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("rejects oversized, excessively deep and non-JSON payloads", () => {
+    const event = outboxEvent();
+    let deep: unknown = "leaf";
+    for (let index = 0; index < 10; index += 1) {
+      deep = { nested: deep };
+    }
+
+    for (const payload of [
+      { detail: "x".repeat(17 * 1024) },
+      deep,
+      { invalid: Number.POSITIVE_INFINITY },
+      { invalid: undefined },
+      new Date(TIMESTAMP),
+    ]) {
+      expect(
+        outboxEventRecordSchema.safeParse({ ...event, payload }).success,
+      ).toBe(false);
+    }
+  });
+});
+
+describe("Agent Host protocol v3 terminal-consumer contract", () => {
+  const tuple = {
+    consumerId: "ari-runtime-chat-v1" as const,
+    outboxSequence: 9,
+    eventId: "event-terminal-9",
+    aggregateId: "runtime-session-9",
+    aggregateVersion: 4,
+    claimOwnerId: "terminal-worker-1",
+    claimNonce: "5fdd3db8-870c-4e40-bf2b-e112ad1a58db",
+    deliveryVersion: 2,
+  };
+
+  it("keeps claim input bounded and validates the dedicated safe terminal payload", () => {
+    expect(
+      runtimeTerminalClaimDueParamsSchema.parse({
+        consumerId: "ari-runtime-chat-v1",
+        workerOwnerId: "terminal-worker-1",
+      }),
+    ).toEqual({
+      consumerId: "ari-runtime-chat-v1",
+      workerOwnerId: "terminal-worker-1",
+      limit: 25,
+      claimLeaseMs: 30_000,
+    });
+    expect(
+      runtimeTerminalClaimDueParamsSchema.safeParse({
+        consumerId: "ari-runtime-chat-v1",
+        workerOwnerId: "terminal-worker-1",
+        limit: 1,
+      }).success,
+    ).toBe(false);
+    const claim = {
+      protocolVersion: 1 as const,
+      ...tuple,
+      eventType: "runtime.session.completed" as const,
+      payload: {
+        sessionId: "runtime-session-9",
+        state: "completed" as const,
+        generation: 1,
+        exitCode: 0 as const,
+      },
+      resultConsumer: "ari-runtime-chat-v1" as const,
+      claimExpiresAt: TIMESTAMP,
+      attemptCount: 1,
+    };
+    expect(
+      runtimeTerminalDeliveryClaimSchema.parse(claim),
+    ).toEqual(claim);
+    expect(
+      runtimeTerminalClaimDueResultSchema.parse({
+        protocolVersion: 1,
+        consumerId: "ari-runtime-chat-v1",
+        consumerVersion: 2,
+        deliveries: [claim],
+      }).deliveries,
+    ).toHaveLength(1);
+
+    for (const candidate of [
+      {
+        ...claim,
+        eventType: "runtime.session.failed",
+      },
+      {
+        ...claim,
+        aggregateId: "runtime-session-other",
+      },
+      {
+        ...claim,
+        payload: {
+          ...claim.payload,
+          prompt: "must-not-cross-terminal-rpc",
+        },
+      },
+    ]) {
+      expect(
+        runtimeTerminalDeliveryClaimSchema.safeParse(
+          candidate,
+        ).success,
+      ).toBe(false);
+    }
+    expect(
+      runtimeTerminalEventPayloadSchema.safeParse({
+        sessionId: "runtime-session-9",
+        state: "interrupted",
+        generation: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeTerminalEventPayloadSchema.safeParse({
+        sessionId: "runtime-session-9",
+        state: "failed",
+        generation: 1,
+        failureCode: "runtime_failed_without_exit",
+      }).success,
+    ).toBe(true);
+    expect(
+      runtimeTerminalEventPayloadSchema.safeParse({
+        sessionId: "runtime-session-9",
+        state: "cancelled",
+        generation: 1,
+        failureCode: "legacy_cancel_reason",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires an exact claim capability for ack/defer and exposes only aggregate status", () => {
+    expect(runtimeTerminalAckParamsSchema.parse(tuple)).toEqual(
+      tuple,
+    );
+    expect(
+      runtimeTerminalAckResultSchema.parse({
+        acknowledged: true,
+        replayed: false,
+        deliveryVersion: 3,
+      }),
+    ).toMatchObject({ acknowledged: true });
+    expect(
+      runtimeTerminalDeferParamsSchema.parse({
+        ...tuple,
+        failureCode: "store_io_transient",
+      }),
+    ).toMatchObject({ failureCode: "store_io_transient" });
+    expect(
+      runtimeTerminalDeferResultSchema.parse({
+        deferred: true,
+        replayed: false,
+        deliveryVersion: 3,
+        attemptCount: 1,
+        nextAttemptAt: TIMESTAMP,
+        failureCode: "store_io_transient",
+      }),
+    ).toMatchObject({ deferred: true });
+    expect(
+      runtimeTerminalDeferParamsSchema.safeParse({
+        ...tuple,
+        failureCode: "C:\\private\\failure",
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeTerminalConsumerStatusParamsSchema.parse({
+        consumerId: "ari-runtime-chat-v1",
+      }),
+    ).toEqual({ consumerId: "ari-runtime-chat-v1" });
+    expect(
+      runtimeTerminalConsumerStatusResultSchema.parse({
+        protocolVersion: 1,
+        consumerId: "ari-runtime-chat-v1",
+        consumerState: "active",
+        consumerVersion: 3,
+        counts: {
+          pending: 1,
+          claimed: 0,
+          deferred: 1,
+          acknowledged: 2,
+        },
+        failureCounts: {
+          binding_missing: 0,
+          malformed_payload: 0,
+          provenance_mismatch: 0,
+          store_io_transient: 1,
+          version_mismatch: 0,
+        },
+        oldestDueAgeMs: 500,
+        nextRetryAt: TIMESTAMP,
+      }),
+    ).toMatchObject({
+      counts: { pending: 1, acknowledged: 2 },
+    });
+  });
+
+  it("negotiates protocol v3 and rejects old envelopes for every terminal method", () => {
+    for (const [method, params] of [
+      [
+        "runtime.terminal.claimDue",
+        {
+          consumerId: "ari-runtime-chat-v1",
+          workerOwnerId: "terminal-worker-1",
+        },
+      ],
+      ["runtime.terminal.ack", tuple],
+      [
+        "runtime.terminal.defer",
+        { ...tuple, failureCode: "binding_missing" },
+      ],
+      [
+        "runtime.terminal.consumerStatus",
+        { consumerId: "ari-runtime-chat-v1" },
+      ],
+    ] as const) {
+      expect(
+        rpcRequestSchema.safeParse({
+          protocolVersion: 3,
+          requestId: `request-${method}`,
+          method,
+          params,
+        }).success,
+      ).toBe(true);
+      expect(
+        rpcRequestSchema.safeParse({
+          protocolVersion: 2,
+          requestId: `request-old-${method}`,
+          method,
+          params,
+        }).success,
+      ).toBe(false);
+    }
   });
 });
 
@@ -310,6 +926,7 @@ function runtimeStartParams(): RuntimeSessionStartParams {
   return {
     sessionId: "runtime-session-1",
     runtimeKind: "codex-cli",
+    resultConsumer: "none",
     projectId: "project-1",
     threadId: "thread-1",
     runId: "run-1",
@@ -330,6 +947,24 @@ function runtimeStartParams(): RuntimeSessionStartParams {
     effectiveSandbox: "read-only",
     promptHash: HASH_B,
     promptByteCount: 42,
+  };
+}
+
+function outboxEvent() {
+  return {
+    sequence: 1,
+    eventId: "event-1",
+    aggregateType: "runtime-session",
+    aggregateId: "runtime-session-1",
+    aggregateVersion: 4,
+    eventType: "runtime.session.completed",
+    payload: {
+      sessionId: "runtime-session-1",
+      state: "completed",
+      generation: 1,
+      exitCode: 0,
+    },
+    createdAt: TIMESTAMP,
   };
 }
 

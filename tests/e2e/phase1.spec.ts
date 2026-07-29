@@ -127,11 +127,16 @@ test("Thread body search, rename, move, archive, restore and delete remain in on
   await page.getByRole("dialog", { name: "대화 이동" }).getByRole("button", { name: "이동" }).click();
   await expect(page.locator(".project-picker")).toContainText(targetName);
 
-  await page.getByRole("button", { name: "대화 메뉴" }).click();
+  const threadMenu = page.getByRole("button", { name: "대화 메뉴" });
+  await expect(threadMenu).toHaveAttribute("aria-expanded", "false");
+  await threadMenu.click();
   await page.getByRole("menuitem", { name: "대화 보관" }).click();
-  await page.getByRole("button", { name: "대화 메뉴" }).click();
+  await expect(threadMenu).toHaveAttribute("aria-expanded", "false");
+  await threadMenu.click();
   await page.getByRole("menuitem", { name: "대화 복원" }).click();
-  await page.getByRole("button", { name: "대화 메뉴" }).click();
+  await expect(threadMenu).toHaveAttribute("aria-expanded", "false");
+  await threadMenu.click();
+  await expect(threadMenu).toHaveAttribute("aria-expanded", "true");
   await page.getByRole("menuitem", { name: "대화 삭제" }).click();
   await page.getByRole("dialog", { name: "대화 삭제 확인" }).getByRole("button", { name: "삭제" }).click();
   await expect(page.getByRole("heading", { name: renamed })).toHaveCount(0);
@@ -166,7 +171,7 @@ test("Temporary Chat is omitted from search/export and can be explicitly closed"
 test("Work plan can be revised, approved and separately rejected", async ({ page }, testInfo) => {
   desktopOnly(testInfo.project.name);
   await page.goto("/");
-  await page.getByRole("button", { name: "Work" }).click();
+  await page.getByTitle("Work 모드").click();
   await page.locator("textarea").fill("검증 가능한 세 단계 업무 계획을 만들어줘");
   await page.getByRole("button", { name: "메시지 보내기" }).click();
   await expect(page.getByRole("heading", { name: "실행 계획을 준비했습니다" })).toBeVisible({ timeout: 60_000 });
@@ -179,6 +184,8 @@ test("Work plan can be revised, approved and separately rejected", async ({ page
 
   await page.getByRole("button", { name: "승인하고 실행" }).click();
   await expect(page.getByRole("heading", { name: "업무를 완료했습니다" })).toBeVisible({ timeout: 60_000 });
+  const revisedTaskTitles = await page.locator(".work-card .task-item strong").allTextContents();
+  expect(new Set(revisedTaskTitles).size).toBe(revisedTaskTitles.length);
 
   await page.getByRole("button", { name: "새 작업" }).click();
   await page.locator("textarea").fill("이번 계획은 별도로 거절할 수 있게 준비해줘");
@@ -189,6 +196,82 @@ test("Work plan can be revised, approved and separately rejected", async ({ page
   await reject.getByLabel("피드백").fill("요구사항이 변경되어 이번 실행을 취소합니다");
   await reject.getByRole("button", { name: "계획 거절" }).click();
   await expect(page.getByRole("heading", { name: "업무가 취소되었습니다" })).toBeVisible();
+});
+
+test("a new project delegates research to the Research Agent and restores its history", async ({ page, request }, testInfo) => {
+  desktopOnly(testInfo.project.name);
+  const name = `Cesium research ${Date.now()}`;
+  await page.goto("/");
+  const createdResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/projects") && response.request().method() === "POST",
+  );
+  await page.getByRole("button", { name: "프로젝트 추가" }).click();
+  await page.getByRole("dialog", { name: "새 프로젝트" }).getByLabel("프로젝트 이름").fill(name);
+  await page.getByRole("button", { name: "프로젝트 만들기" }).click();
+  const created = await (await createdResponse).json() as { project: { id: string } };
+
+  const workspaces = await (await request.get(`/api/workspaces?projectId=${created.project.id}`)).json() as {
+    workspaces: Array<{ kind: string; status: string }>;
+  };
+  expect(workspaces.workspaces).toEqual([
+    expect.objectContaining({ kind: "managed", status: "ready" }),
+  ]);
+
+  await page.getByTitle("Work 모드").click();
+  await page.locator("textarea").fill(
+    "CesiumJS 2026 Release Notes 사전 리서치를 수행해줘. 실시간 Web 조회가 없다면 확인했다고 주장하지 말고 공식 출처 후보와 검증 절차를 제시해줘.",
+  );
+  await page.getByRole("button", { name: "메시지 보내기" }).click();
+  await expect(page.getByRole("heading", { name: "실행 계획을 준비했습니다" })).toBeVisible({ timeout: 60_000 });
+  const workCard = page.locator(".work-card");
+  await expect(workCard.getByText("정보 정리", { exact: true })).toBeVisible();
+  await expect(workCard.getByText("Research Agent", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "승인하고 실행" }).click();
+  await expect(page.getByRole("heading", { name: "업무를 완료했습니다" })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("Research Agent", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Agent 실행 결과 보기" }).click();
+  const inspector = page.locator(".run-inspector");
+  await expect(inspector.getByText("Main Agent", { exact: true })).toBeVisible();
+  await expect(inspector.getByText("하위 Agent", { exact: true })).toBeVisible();
+  await expect(inspector.getByText("Research Agent", { exact: true }).first()).toBeVisible();
+  await expect(inspector.getByText("demo", { exact: true }).first()).toBeVisible();
+  await expect(inspector.getByText("ari-demo-v1", { exact: true }).first()).toBeVisible();
+  await inspector.locator(".agent-execution-card").filter({ hasText: "정보 정리" }).locator("summary").click();
+  await expect(inspector.getByText(/데모 조사 결과/)).toBeVisible();
+  await expect(inspector.getByText("품질 검증", { exact: true })).toBeVisible();
+  await expect(inspector.getByText("검증 통과", { exact: true })).toBeVisible();
+  await expect(inspector.getByText("최종 결과", { exact: true })).toBeVisible();
+
+  const bootstrap = await (await request.get("/api/bootstrap")).json() as {
+    runs: Array<{
+      projectId: string;
+      status: string;
+      tasks?: Array<{
+        role: string;
+        agent?: string;
+        provider?: string;
+        model?: string;
+        status: string;
+      }>;
+    }>;
+  };
+  const run = bootstrap.runs
+    .filter((candidate) => candidate.projectId === created.project.id)
+    .at(-1);
+  expect(run).toMatchObject({ status: "completed" });
+  expect(run?.tasks).toContainEqual(expect.objectContaining({
+    role: "researcher",
+    agent: "Research Agent",
+    provider: "demo",
+    model: "ari-demo-v1",
+    status: "completed",
+  }));
+
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "업무를 완료했습니다" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("Research Agent", { exact: true }).first()).toBeVisible();
 });
 
 test("Settings persist visual preferences and import requires preview approval", async ({ page, request }, testInfo) => {

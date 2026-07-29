@@ -2,7 +2,7 @@
 
 Ari는 개인 PC에서 실행하는 로컬 우선(local-first) 개인 업무 에이전트입니다. 브라우저에서 프로젝트를 만들고, `Chat`으로 빠르게 대화하거나 `Work`로 목표를 맡기면 Main Agent가 계획을 세우고 하위 Agent를 조정해 진행 상황과 결과물을 보여주는 것을 목표로 합니다.
 
-> 현재 버전은 **단일 사용자용 MVP**입니다. 기존 대화·설정 metadata는 로컬 JSON 저장소에 유지하면서, 선택적 Ari Agent Host가 SQLite WAL의 lease·durable queue·outbox를 별도 process에서 소유합니다. 실제 LLM/CLI 실행 전환과 강한 OS 수준 sandbox는 아직 후속 단계입니다. 인터넷이나 사내 LAN에 그대로 공개하지 마세요.
+> 현재 버전은 **단일 사용자용 MVP**입니다. 기존 대화·설정 metadata는 로컬 JSON 저장소에 유지하면서, 선택적 Ari Agent Host가 SQLite WAL의 lease·durable queue·outbox와 opt-in Codex/terminal/Forge 실행을 별도 process에서 소유합니다. 실제 외부 Forge acceptance와 범용 Provider parity, 강한 OS 수준 sandbox는 아직 후속 단계입니다. 인터넷이나 사내 LAN에 그대로 공개하지 마세요.
 
 ## Chat과 Work
 
@@ -33,6 +33,9 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
 - 상단 `Files`에서 lazy tree와 검색을 사용하고 Markdown/JSON/text/code/image/PDF를 여러 preview tab으로 열어 정렬·닫기·세션 복원할 수 있습니다.
 - 파일 API는 traversal, Windows drive/UNC/device/ADS와 symlink/junction root escape를 차단합니다. 브라우저 업로드·이름 변경·삭제는 아직 비활성화되어 있습니다.
 - token/cost는 측정 출처를 함께 기록하며 telemetry가 없으면 0이 아니라 `측정 불가`로 표시합니다.
+- Settings의 `Git 저장소`에서 GitHub/GitLab Access Token을 서버 PC의
+  Windows DPAPI 저장소에 등록할 수 있습니다. 완료 Work에서는 exact R2
+  payload와 SHA-256을 검토·승인한 뒤 Draft PR/MR을 요청합니다.
 
 구현 범위와 검증 evidence는 [AC-01 완료 보고서](docs/agent-cloud/ac01-final-report.md)를 참고하세요.
 
@@ -41,7 +44,9 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
 - Next.js와 분리된 `Ari Agent Host` process와 protocol/schema version 협상을 추가했습니다.
 - Agent Host RPC는 `127.0.0.1`에만 bind하고 32-byte 이상의 session token으로 인증합니다.
 - SQLite WAL schema v1이 sole-writer scheduler lease/epoch, durable queue, state+outbox transaction과 idempotency key/payload hash를 저장합니다.
-- JSON v3 migration은 운영 데이터를 직접 건드리지 않고 dry-run/checksum/commit/rollback을 수행할 수 있습니다.
+- 현재 Ari JSON v4 migration은 운영 데이터를 직접 건드리지 않고
+  dry-run/checksum/commit/rollback을 수행할 수 있습니다. v3 source는 v4
+  compatibility migration을 먼저 통과합니다.
 - `/api/agent-host/health`와 `/api/health`는 token, DB 경로와 환경변수를 제외한 safe status만 제공합니다.
 - 사용자 API Provider의 encrypted credential wizard, model discovery와 Web Gateway hot activation, immutable Chat/Work 직접 dispatch는 compatibility 경로로 구현되어 있습니다. Provider Controller와 credential 소유권을 별도 Agent Host로 완전히 이전하는 작업, 지속형 CLI/PTY 실행은 AC-02B 이후 정식 전환 범위입니다.
 
@@ -152,13 +157,25 @@ npm run build
 npm start
 ```
 
-AC-02A Agent Host와 Web Gateway를 임시 RPC token으로 함께 실행하려면 Windows PowerShell에서 다음 명령을 사용합니다. token은 현재 launcher와 두 자식 process에만 존재하며 source나 `.env.local`에 기록하지 않습니다.
+Agent Host와 Web Gateway, Codex Runtime, Coder용 로컬 Git worktree를 임시 RPC token으로 함께 실행하려면 Windows PowerShell에서 다음 명령을 사용합니다. token은 현재 launcher와 두 자식 process에만 존재하며 source나 `.env.local`에 기록하지 않습니다.
 
 ```powershell
 npm run dev:agent-cloud
 ```
 
-기본 주소는 Web `http://127.0.0.1:3100`, Agent Host `http://127.0.0.1:3210`입니다. Agent Host DB는 사용자 profile의 `%LOCALAPPDATA%\Ari\agent-host\ari-agent-host.db`에 생성됩니다. Web Gateway를 종료하면 launcher가 자신이 시작한 Host도 종료합니다. Host를 독립적으로 유지하는 Windows startup/service 등록은 후속 opt-in 운영 단계입니다.
+기본 주소는 Web `http://127.0.0.1:3100`, Agent Host `http://127.0.0.1:3210`입니다. Agent Host DB는 사용자 profile의 `%LOCALAPPDATA%\Ari\agent-host\ari-agent-host.db`에 생성됩니다. 이 명령은 원격 Forge 쓰기와 대화형 terminal은 켜지 않습니다. Web Gateway를 종료하면 launcher가 자신이 시작한 Host도 종료합니다. Host를 독립적으로 유지하는 Windows startup/service 등록은 후속 opt-in 운영 단계입니다.
+
+Codex Runtime, terminal, Local Git과 Forge runtime을 모두 명시적으로
+활성화하려면 다음 명령을 사용합니다.
+
+```powershell
+npm run dev:agent-cloud:full
+```
+
+Forge credential은 브라우저가 아니라 Agent Host에서만 해제됩니다. 현재
+credential-isolated Git push transport는 비활성화되어 있으므로 Draft PR/MR의
+source branch는 remote에 미리 존재해야 합니다. merge, deploy, delete는
+지원하지 않습니다.
 
 ### 3. 검증 명령
 

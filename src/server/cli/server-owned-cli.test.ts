@@ -81,6 +81,40 @@ describe("server-owned Windows CLI resolution", () => {
     expect(shimResult).toMatchObject({ code: 0, stderr: "" });
     expect(JSON.parse(shimResult.stdout)).toEqual(argv);
   });
+
+  it.skipIf(process.platform !== "win32")("passes private input through stdin instead of argv", async () => {
+    const directory = await temporaryDirectory("ari-cli-stdin-");
+    const shim = path.join(directory, "codex.cmd");
+    const packageRoot = path.join(directory, "node_modules", "@openai", "codex");
+    await mkdir(packageRoot, { recursive: true });
+    await writeFile(shim, "@echo off\r\nexit /b 99\r\n");
+    await writeFile(path.join(packageRoot, "package.json"), JSON.stringify({
+      name: "@openai/codex",
+      bin: { codex: "bin/codex.js" },
+    }));
+    await mkdir(path.join(packageRoot, "bin"));
+    await writeFile(
+      path.join(packageRoot, "bin", "codex.js"),
+      [
+        'let input = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (chunk) => { input += chunk; });',
+        'process.stdin.on("end", () => process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), input })));',
+      ].join("\n"),
+    );
+    const privatePrompt = "private prompt that must not be argv";
+    const result = await capture(spawnServerOwnedCli("codex-cli", shim, ["exec", "-"], {
+      env: process.env,
+      environment: process.env,
+      stdin: privatePrompt,
+    }));
+
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    const received = JSON.parse(result.stdout) as { argv: string[]; input: string };
+    expect(received.argv).toEqual(["exec", "-"]);
+    expect(received.argv.join(" ")).not.toContain(privatePrompt);
+    expect(received.input).toBe(privatePrompt);
+  });
 });
 
 async function temporaryDirectory(prefix: string): Promise<string> {

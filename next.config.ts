@@ -20,6 +20,10 @@ const nextConfig: NextConfig = {
   outputFileTracingExcludes: {
     "/*": [
       "./.env*",
+      "./*.md",
+      "./*.json",
+      "./*.mjs",
+      "./*.ts",
       "./data/**/*",
       "./storage/**/*",
       "./src/**/*",

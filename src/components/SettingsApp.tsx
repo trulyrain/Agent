@@ -16,10 +16,11 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SelectableModelCatalogEntry } from "@/core/types";
+import type { Ac05WorkspaceSummary } from "@/core/ac05-readiness";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import { RegistrySettings } from "./RegistrySettings";
 
-type Settings = {
+export type Settings = {
   theme: "system" | "light" | "dark";
   language: "ko-KR" | "en-US";
   timezone: string;
@@ -29,6 +30,7 @@ type Settings = {
   dataControls: { temporaryChatRetentionHours: number };
   localTools?: { systemInfo: "ask" | "auto" | "full" | "deny" };
   modelSelection?: { providerId?: string; model?: string; reasoningEffort?: ReasoningEffort };
+  ui?: { lastActiveProjectId?: string };
 };
 type ReasoningEffort = "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 type Diagnostics = {
@@ -93,28 +95,52 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function SettingsApp({
   embedded = false,
+  initialData,
   onSaved,
   onDirtyChange,
+  activeProjectId,
+  onOpenProjectSettings,
 }: {
   embedded?: boolean;
+  initialData?: {
+    settings: Settings;
+    modelCatalog: SelectableModelCatalogEntry[];
+    registry: PublicRegistrySnapshot;
+    workspaces: Ac05WorkspaceSummary[];
+  };
   onSaved?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  activeProjectId?: string;
+  onOpenProjectSettings?: (projectId?: string) => void;
 } = {}) {
   const [activeSection, setActiveSection] = useState<SettingsSection>("provider-agent");
-  const [settings, setSettings] = useState<Settings>();
-  const [settingsBaseline, setSettingsBaseline] = useState<string>();
+  const [settings, setSettings] = useState<Settings | undefined>(
+    initialData?.settings,
+  );
+  const [settingsBaseline, setSettingsBaseline] = useState<string | undefined>(
+    initialData ? JSON.stringify(initialData.settings) : undefined,
+  );
   const [registryDirty, setRegistryDirty] = useState(false);
-  const [modelCatalog, setModelCatalog] = useState<SelectableModelCatalogEntry[]>([]);
-  const [registry, setRegistry] = useState<PublicRegistrySnapshot>();
+  const [modelCatalog, setModelCatalog] = useState<SelectableModelCatalogEntry[]>(
+    initialData?.modelCatalog ?? [],
+  );
+  const [registry, setRegistry] = useState<PublicRegistrySnapshot | undefined>(
+    initialData?.registry,
+  );
+  const [workspaces, setWorkspaces] = useState<Ac05WorkspaceSummary[]>(
+    initialData?.workspaces ?? [],
+  );
   const [message, setMessage] = useState<string>();
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialData);
   const [loadError, setLoadError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagnostics, setDiagnostics] = useState<Diagnostics>();
   const [importSession, setImportSession] = useState<{ token: string; preview: ImportPreview }>();
   const [importing, setImporting] = useState(false);
-  const persistedAppearance = useRef<Settings | undefined>(undefined);
+  const persistedAppearance = useRef<Settings | undefined>(
+    initialData?.settings,
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -124,6 +150,7 @@ export function SettingsApp({
         settings: Settings;
         modelCatalog: SelectableModelCatalogEntry[];
         registry: PublicRegistrySnapshot;
+        workspaces: Ac05WorkspaceSummary[];
         diagnostics: Diagnostics;
       }>("/api/settings", { cache: "no-store" });
       setSettings(next.settings);
@@ -131,6 +158,7 @@ export function SettingsApp({
       persistedAppearance.current = next.settings;
       setModelCatalog(next.modelCatalog);
       setRegistry(next.registry);
+      setWorkspaces(next.workspaces);
       setDiagnostics(next.diagnostics);
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : "설정을 불러오지 못했습니다.");
@@ -363,6 +391,9 @@ export function SettingsApp({
                 {registry ? (
                   <RegistrySettings
                     registry={registry}
+                    workspaces={workspaces}
+                    activeProjectId={activeProjectId}
+                    onOpenProjectSettings={onOpenProjectSettings}
                     onRegistry={updateRegistry}
                     onMessage={setMessage}
                     onDiagnose={diagnose}
@@ -569,7 +600,7 @@ export function SettingsApp({
                   <DiagnosticGroup title="저장소">
                     <Diagnostic label="데이터" value={diagnostics?.storage.data ?? "서버 관리"} />
                     <Diagnostic label="Workspace" value={diagnostics?.storage.workspaces ?? "서버 관리"} />
-                    <Diagnostic label="Schema" value={`v${diagnostics?.storage.schemaVersion ?? 3}`} />
+                    <Diagnostic label="Schema" value={`v${diagnostics?.storage.schemaVersion ?? 4}`} />
                   </DiagnosticGroup>
                   <DiagnosticGroup title="보안">
                     <Diagnostic label="브라우저 접속 범위" value={diagnostics?.security.loopbackOnly ? "동일 PC · Loopback only" : "지원되지 않는 원격 접속"} attention={!diagnostics?.security.loopbackOnly} />

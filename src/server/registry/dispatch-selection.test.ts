@@ -3,22 +3,253 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ProviderGateway } from "../providers";
+import { DemoProvider, ProviderGateway } from "../providers";
 import { AriRuntime } from "../runtime";
 import { MemorySecretStore } from "../secrets/store";
 import { AriJsonStore } from "../store";
 import { RegistryService } from "./service";
+import { LocalWorkspaceBackend } from "../workspaces/backend";
 
 const directories: string[] = [];
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const directory of directories.splice(0)) {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
 describe("registered model dispatch selection", () => {
+  it("binds a registered Codex Research Agent to an exact managed Host Runtime", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-host-work-selection-"));
+    const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), "ari-host-workspace-"));
+    directories.push(directory, workspaceRoot);
+    const store = new AriJsonStore({
+      dataDir: directory,
+      registryEnvironment: { ARI_DEMO_MODE: "false" },
+    });
+    await store.initialize();
+    const service = new RegistryService(store);
+    const runtimeProfile = await service.createRuntime({
+      displayName: "Registered Codex Host Runtime",
+      kind: "codex-cli",
+      enabled: true,
+      supportedRoles: ["researcher"],
+      capabilities: ["chat", "tools", "workspace-read"],
+      workspaceMode: "scoped-folder",
+      inputProtocol: "stdin",
+      outputProtocol: "jsonl",
+    });
+    const model = await service.createModel({
+      ownerType: "runtime",
+      ownerId: runtimeProfile.id,
+      modelId: "gpt-5.6-terra",
+      enabled: true,
+      capabilities: ["chat", "tools"],
+      reasoningEfforts: ["low", "medium"],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.runtimeProfiles.find((item) => item.id === runtimeProfile.id)!.availability = "ready";
+      registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
+    });
+    const agent = await service.createAgent({
+      displayName: "Host Research Agent",
+      roles: ["researcher"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [runtimeProfile.id],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat", "tools"],
+      fallbackPolicy: "none",
+      defaultReasoning: "medium",
+      toolAllowlist: ["web-search"],
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    });
+    const [project] = await store.listProjects();
+    const workspace = await new LocalWorkspaceBackend(store, { workspaceRoot })
+      .bindProject({ projectId: project!.id, kind: "managed" });
+    const ari = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([]),
+      secrets: new MemorySecretStore(),
+      hostWorkRuntimeEnabled: true,
+    });
+    await ari.initialize();
+
+    await expect(ari.resolveAgentModelSelection("researcher", {
+      mode: "work",
+      sensitivity: "public",
+      projectId: project!.id,
+    })).resolves.toMatchObject({
+      agentDefinitionId: agent.id,
+      providerId: runtimeProfile.id,
+      model: "gpt-5.6-terra",
+      toolAllowlist: ["web-search"],
+      runtimeExecution: {
+        runtimeKind: "codex-cli",
+        runtimeProfileId: runtimeProfile.id,
+        runtimeProfileRevision: runtimeProfile.revision,
+        modelProfileId: model.id,
+        modelProfileRevision: model.revision,
+        workspaceBindingId: workspace.id,
+        workspaceBindingRevision: workspace.revision,
+        permissionPolicyId: "policy:default:ask",
+        permissionPolicyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+        agentDefinitionId: agent.id,
+        toolGrant: ["web-search"],
+      },
+    });
+  });
+
+  it("selects Coder materialization only with an explicit grant and both workspace roles", async () => {
+    vi.stubEnv("ARI_WINDOWS_RUNTIME_LAUNCH", "1");
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-coder-work-selection-"),
+    );
+    const workspaceRoot = await mkdtemp(
+      path.join(os.tmpdir(), "ari-coder-workspace-"),
+    );
+    const sourceRoot = await mkdtemp(
+      path.join(os.tmpdir(), "ari-coder-source-"),
+    );
+    directories.push(directory, workspaceRoot, sourceRoot);
+    const store = new AriJsonStore({
+      dataDir: directory,
+      registryEnvironment: { ARI_DEMO_MODE: "false" },
+    });
+    await store.initialize();
+    const service = new RegistryService(store);
+    const runtimeProfile = await service.createRuntime({
+      displayName: "Coder Codex Runtime",
+      kind: "codex-cli",
+      enabled: true,
+      supportedRoles: ["coder"],
+      capabilities: ["chat", "workspace-read"],
+      workspaceMode: "scoped-folder",
+      inputProtocol: "stdin",
+      outputProtocol: "jsonl",
+    });
+    const model = await service.createModel({
+      ownerType: "runtime",
+      ownerId: runtimeProfile.id,
+      modelId: "gpt-5.6-terra",
+      enabled: true,
+      capabilities: ["chat"],
+      reasoningEfforts: ["medium"],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.runtimeProfiles.find(
+        (item) => item.id === runtimeProfile.id,
+      )!.availability = "ready";
+      registry.modelProfiles.find(
+        (item) => item.id === model.id,
+      )!.availability = "verified";
+    });
+    const agent = await service.createAgent({
+      displayName: "Host Coder Agent",
+      roles: ["coder"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [runtimeProfile.id],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "none",
+      defaultReasoning: "medium",
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "git-worktree",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    });
+    const [project] = await store.listProjects();
+    const backend = new LocalWorkspaceBackend(store, {
+      workspaceRoot,
+    });
+    const managed = await backend.bindProject({
+      projectId: project!.id,
+      kind: "managed",
+    });
+    const source = await backend.bindProject({
+      projectId: project!.id,
+      kind: "linked-folder",
+      linkedRoot: sourceRoot,
+    });
+    const ari = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([]),
+      secrets: new MemorySecretStore(),
+    });
+    await ari.initialize();
+
+    await expect(
+      ari.resolveAgentModelSelection("coder", {
+        mode: "work",
+        sensitivity: "public",
+        projectId: project!.id,
+      }),
+    ).resolves.toMatchObject({
+      agentDefinitionId: agent.id,
+      runtimeExecution: {
+        workspaceBindingId: managed.id,
+        worktree: {
+          sourceWorkspaceBindingId: source.id,
+          sourceWorkspaceBindingRevision: source.revision,
+          sourceRepositoryRelativePath: "",
+        },
+      },
+    });
+  });
+
+  it("resolves the built-in Research Agent to the exact Demo adapter model", async () => {
+    vi.stubEnv("ARI_DEMO_MODE", "true");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-demo-research-agent-"));
+    directories.push(directory);
+    const runtime = new AriRuntime({
+      store: new AriJsonStore({
+        dataDir: directory,
+        registryEnvironment: { ARI_DEMO_MODE: "true" },
+      }),
+      gateway: new ProviderGateway([new DemoProvider({ enabled: true })]),
+      secrets: new MemorySecretStore(),
+    });
+    await runtime.initialize();
+
+    expect(await runtime.selectableModelCatalog()).toEqual([
+      expect.objectContaining({
+        id: "demo",
+        models: [expect.objectContaining({ id: "ari-demo-v1", modes: ["chat", "work"] })],
+      }),
+    ]);
+    const registry = await runtime.store.registrySnapshot();
+    expect(registry.modelProfiles).toContainEqual(expect.objectContaining({
+      providerConnectionId: "provider:system:demo",
+      modelId: "ari-demo-v1",
+      enabled: true,
+    }));
+
+    await expect(runtime.resolveAgentModelSelection("researcher", {
+      mode: "work",
+      sensitivity: "internal",
+    })).resolves.toMatchObject({
+      agentDisplayName: "Research Agent",
+      providerId: "demo",
+      model: "ari-demo-v1",
+    });
+    await expect(runtime.resolveAgentModelSelection("verifier", {
+      mode: "work",
+      sensitivity: "internal",
+    })).resolves.toMatchObject({
+      agentDisplayName: "Verification Agent",
+      providerId: "demo",
+      model: "ari-demo-v1",
+    });
+  });
+
   it("hot-activates a user model and preserves exact provider/model/reasoning provenance", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-dispatch-selection-"));
     directories.push(directory);
@@ -106,6 +337,48 @@ describe("registered model dispatch selection", () => {
     });
     expect(await runtime.defaultModelSelection({ mode: "chat", sensitivity: "internal" }))
       .toMatchObject({ providerId: provider.id, model: "gpt-5-fixture" });
+    await expect(runtime.resolveAgentForModelSelection("main", {
+      providerId: provider.id,
+      model: "gpt-5-fixture",
+      reasoningEffort: "high",
+    }, {
+      mode: "work",
+      sensitivity: "public",
+    })).resolves.toMatchObject({
+      agentDefinitionId: agent.id,
+      agentDefinitionRevision: agent.revision,
+      agentDisplayName: "Main fixture",
+      providerId: provider.id,
+      model: "gpt-5-fixture",
+      reasoningEffort: "high",
+    });
+    await expect(runtime.resolveAgentForModelSelection("main", {
+      providerId: provider.id,
+      model: "gpt-not-allowed",
+      reasoningEffort: "high",
+    }, {
+      mode: "work",
+      sensitivity: "public",
+    })).resolves.toBeUndefined();
+    await expect(store.resolveExecutionSnapshot({
+      role: "planner",
+      sensitivity: "public",
+      policy: "balanced",
+      requiredCapabilities: ["json"],
+      requestedProviderId: provider.id,
+      requestedModel: "gpt-5-fixture",
+      requestedReasoning: "high",
+      resolvedProviderId: provider.id,
+      resolvedModel: "gpt-5-fixture",
+      resolvedReasoning: "high",
+      agentDefinitionId: agent.id,
+      agentDefinitionRevision: agent.revision,
+    })).resolves.toMatchObject({
+      agentDefinitionId: agent.id,
+      agentDefinitionRevision: agent.revision,
+      resolvedProviderId: provider.id,
+      resolvedModel: "gpt-5-fixture",
+    });
     await expect(runtime.assertSelectableModel(
       provider.id,
       "gpt-5-fixture",

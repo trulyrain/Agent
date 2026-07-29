@@ -20,6 +20,7 @@ export interface ResolveServerOwnedCliOptions {
 export interface SpawnServerOwnedCliOptions extends ResolveServerOwnedCliOptions {
   cwd?: string;
   env: NodeJS.ProcessEnv;
+  stdin?: string | Uint8Array;
 }
 
 /**
@@ -97,7 +98,7 @@ export function spawnServerOwnedCli(
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    child.stdin.end();
+    child.stdin.end(options.stdin);
     return child;
   }
 
@@ -108,7 +109,7 @@ export function spawnServerOwnedCli(
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  child.stdin.end();
+  child.stdin.end(options.stdin);
   return child;
 }
 

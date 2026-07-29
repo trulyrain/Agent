@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type {
   ModelResponse,
   ProviderReadiness,
+  RuntimeChatExecutionBinding,
   UsageEntry,
   WorkRunStatus,
 } from "@/core/types";
@@ -23,6 +24,7 @@ import {
   DEFAULT_ARI_SETTINGS,
   StoreConflictError,
   StoreCorruptError,
+  StoreValidationError,
 } from "./store";
 import { prepareImport } from "./data-transfer";
 
@@ -63,10 +65,48 @@ describe("AriJsonStore", () => {
     expect(await store.listMessages(thread.id)).toHaveLength(1);
     expect((await store.getThread(thread.id))?.lastMessageAt).toBeDefined();
     const snapshot = await store.snapshot();
-    expect(snapshot.version).toBe(3);
+    expect(snapshot.version).toBe(4);
     expect(snapshot.providerConnections.length).toBeGreaterThan(0);
     expect(snapshot.runtimeProfiles.length).toBeGreaterThan(0);
     expect(snapshot.agentDefinitions.length).toBeGreaterThan(0);
+  });
+
+  it("round-trips frozen Work task Agent and model provenance across restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    const run = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Preserve the assigned specialist",
+      status: "awaiting_approval",
+    });
+    const created = await store.createRunTask({
+      runId: run.id,
+      title: "Research",
+      description: "Collect official sources",
+      role: "researcher",
+      agent: "Research Agent",
+      agentDefinitionId: "agent:user:research-fixture",
+      agentDefinitionRevision: 4,
+      provider: "provider:user:fixture",
+      model: "fixture-research-model",
+      reasoningEffort: "high",
+      status: "pending",
+    });
+
+    const restarted = new AriJsonStore({ dataDir: path.dirname(store.filePath) });
+    await restarted.initialize();
+
+    expect((await restarted.listRunTasks(run.id)).find((task) => task.id === created.id))
+      .toMatchObject({
+        agent: "Research Agent",
+        agentDefinitionId: "agent:user:research-fixture",
+        agentDefinitionRevision: 4,
+        provider: "provider:user:fixture",
+        model: "fixture-research-model",
+        reasoningEffort: "high",
+      });
   });
 
   it("serializes concurrent writes without losing messages", async () => {
@@ -111,14 +151,15 @@ describe("AriJsonStore", () => {
     expect(await readFile(store.filePath, "utf8")).toBe(corrupt);
   });
 
-  it("migrates a v1 file through v3 with a backup and preserves it across restart", async () => {
+  it("migrates a v1 file through v4 with a backup and preserves it across restart", async () => {
     const { directory, filePath, source } = await createLegacyV1Store();
     const store = new AriJsonStore({ dataDir: directory });
 
     await store.initialize();
 
     const migrated = await store.snapshot();
-    expect(migrated.version).toBe(3);
+    expect(migrated.version).toBe(4);
+    expect(migrated.forgeConnections).toEqual([]);
     expect(migrated.projects[0]).toMatchObject({ status: "active" });
     expect(migrated.threads[0]).toMatchObject({ temporary: false, status: "active" });
     expect(migrated.settings).toMatchObject({
@@ -131,7 +172,7 @@ describe("AriJsonStore", () => {
 
     const restarted = new AriJsonStore({ dataDir: directory });
     await restarted.initialize();
-    expect((await restarted.snapshot()).version).toBe(3);
+    expect((await restarted.snapshot()).version).toBe(4);
     expect(restarted.lastMigrationBackupPath).toBeUndefined();
     expect(await readFile(filePath, "utf8")).not.toBe(source);
   });
@@ -151,7 +192,7 @@ describe("AriJsonStore", () => {
     await store.initialize();
 
     const migrated = await store.snapshot();
-    expect(migrated.version).toBe(3);
+    expect(migrated.version).toBe(4);
     expect(migrated.runs[0].executionSnapshot).toMatchObject({
       schemaVersion: 1,
       resolutionStatus: "legacy-unresolved",
@@ -263,6 +304,8 @@ describe("AriJsonStore", () => {
       outputTokens: 4,
       totalTokens: 14,
       estimatedCostUsd: 0.01,
+      source: "provider_reported",
+      costSource: "provider_reported",
       threadId: thread.id,
       runId: run.id,
       taskId: task.id,
@@ -471,6 +514,674 @@ describe("AriJsonStore", () => {
     });
     expect((await store.snapshot()).runEvents).toHaveLength(eventCount);
   });
+
+  it("marks orphaned pending Chat responses as interrupted after restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "chat" });
+    const pending = await store.appendMessage({
+      threadId: thread.id,
+      role: "assistant",
+      content: "",
+      status: "pending",
+      metadata: { startedAt: new Date().toISOString() },
+    });
+
+    await expect(store.normalizeInterruptedMessages()).resolves.toEqual([pending.id]);
+    expect(await store.getMessage(pending.id)).toMatchObject({
+      status: "failed",
+      content: "서버 재시작으로 응답 생성이 중단되었습니다.",
+      metadata: {
+        interrupted: true,
+        restartPreviousStatus: "pending",
+      },
+    });
+    await expect(store.normalizeInterruptedMessages()).resolves.toEqual([]);
+  });
+
+  it("atomically begins one Runtime Chat pair and replays it across restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const binding = runtimeChatBinding();
+    const input = {
+      threadId: thread.id,
+      responseId: "response-runtime-begin-1",
+      userContent: "Runtime Chat을 시작해줘.",
+      binding,
+    };
+
+    const starts = await Promise.all(
+      Array.from({ length: 10 }, () => store.beginRuntimeChat(input)),
+    );
+    expect(starts.filter((result) => !result.replayed)).toHaveLength(1);
+    expect(new Set(starts.map((result) => result.userMessage.id)).size).toBe(1);
+    expect(
+      new Set(starts.map((result) => result.assistantMessage.id)).size,
+    ).toBe(1);
+    expect(await store.listMessages(thread.id)).toHaveLength(2);
+    expect(starts[0].assistantMessage).toMatchObject({
+      role: "assistant",
+      status: "pending",
+      runtimeChat: {
+        schemaVersion: 1,
+        responseId: input.responseId,
+        messageKind: "response",
+        execution: {
+          runtimeSessionId: binding.runtimeSessionId,
+          generation: binding.generation,
+        },
+      },
+    });
+    await expect(store.normalizeInterruptedMessages()).resolves.toEqual([]);
+    expect((await store.getMessage(starts[0].assistantMessage.id))?.status).toBe(
+      "pending",
+    );
+
+    const restarted = new AriJsonStore({
+      dataDir: path.dirname(store.filePath),
+    });
+    await restarted.initialize();
+    const replay = await restarted.beginRuntimeChat(input);
+    expect(replay).toMatchObject({
+      replayed: true,
+      userMessage: { id: starts[0].userMessage.id },
+      assistantMessage: { id: starts[0].assistantMessage.id, status: "pending" },
+    });
+    expect((await restarted.snapshot()).version).toBe(4);
+  });
+
+  it("atomically claims one legacy Chat response and blocks Runtime mixing", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+
+    const starts = await Promise.allSettled(
+      Array.from({ length: 10 }, (_, index) =>
+        store.beginChat({
+          threadId: thread.id,
+          userContent: `legacy request ${index}`,
+          responseId: `legacy-response-${index}`,
+          assistantMetadata: { startedAt: new Date().toISOString() },
+        }),
+      ),
+    );
+    expect(
+      starts.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(await store.listMessages(thread.id)).toHaveLength(2);
+    await expect(
+      store.beginRuntimeChat({
+        threadId: thread.id,
+        responseId: "runtime-after-legacy-claim",
+        userContent: "must not mix",
+        binding: runtimeChatBinding({
+          runtimeSessionId: "runtime-after-legacy-claim",
+        }),
+      }),
+    ).rejects.toThrow("already has an active response");
+    expect(await store.listMessages(thread.id)).toHaveLength(2);
+  });
+
+  it("settles a legacy Chat response once with status and response identity CAS", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const started = await store.beginChat({
+      threadId: thread.id,
+      userContent: "settle once",
+      responseId: "legacy-response-cas-1",
+    });
+
+    await expect(
+      store.settleChatResponse({
+        messageId: started.assistantMessage.id,
+        responseId: "legacy-response-other",
+        status: "failed",
+        content: "must not win",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect(await store.getMessage(started.assistantMessage.id)).toMatchObject({
+      status: "pending",
+      content: "",
+    });
+
+    const completed = await store.settleChatResponse({
+      messageId: started.assistantMessage.id,
+      responseId: "legacy-response-cas-1",
+      status: "completed",
+      content: "completed first",
+      provider: "codex",
+      model: "gpt-safe",
+    });
+    expect(completed).toMatchObject({
+      status: "completed",
+      content: "completed first",
+    });
+    await expect(
+      store.settleChatResponse({
+        messageId: started.assistantMessage.id,
+        responseId: "legacy-response-cas-1",
+        status: "failed",
+        content: "late cancellation",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect(await store.getMessage(started.assistantMessage.id)).toMatchObject({
+      status: "completed",
+      content: "completed first",
+    });
+  });
+
+  it("rejects Runtime Chat response, payload, binding, and session-generation collisions", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const binding = runtimeChatBinding();
+    const input = {
+      threadId: thread.id,
+      responseId: "response-runtime-collision-1",
+      userContent: "original payload",
+      binding,
+    };
+    const started = await store.beginRuntimeChat(input);
+
+    await expect(
+      store.beginRuntimeChat({ ...input, userContent: "changed payload" }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.beginRuntimeChat({
+        ...input,
+        binding: { ...binding, modelProfileRevision: 99 },
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.beginRuntimeChat({
+        ...input,
+        responseId: "response-runtime-collision-2",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.beginRuntimeChat({
+        ...input,
+        responseId: "response-runtime-collision-3",
+        binding: {
+          ...binding,
+          runtimeSessionId: "runtime-chat-session-2",
+          generation: 2,
+        },
+      }),
+    ).rejects.toThrow("already has an active response");
+    await expect(
+      store.beginRuntimeChat({
+        ...input,
+        binding: {
+          ...binding,
+          schemaVersion: 2,
+        } as unknown as RuntimeChatExecutionBinding,
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.updateMessage(started.assistantMessage.id, {
+        content: "generic update must not win",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.updateMessage(started.userMessage.id, {
+        role: "assistant",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.appendMessage({
+        threadId: thread.id,
+        role: "assistant",
+        content: "forged",
+        runtimeChat: started.assistantMessage.runtimeChat,
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    await expect(
+      store.appendUsage({
+        provider: "codex",
+        model: "gpt-5.6-terra",
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        runtimeChat: {},
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    expect(await store.listMessages(thread.id)).toHaveLength(2);
+  });
+
+  it("reconciles a completed Runtime Chat and CLI usage exactly once across replay and restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const binding = runtimeChatBinding({
+      runtimeSessionId: "runtime-terminal-1",
+    });
+    const started = await store.beginRuntimeChat({
+      threadId: thread.id,
+      responseId: "response-runtime-terminal-1",
+      userContent: "완료 결과를 기록해줘.",
+      binding,
+    });
+    const terminal = {
+      schemaVersion: 1 as const,
+      binding,
+      outboxEventId: "outbox-runtime-terminal-1",
+      terminalSessionVersion: 7,
+      terminal: {
+        schemaVersion: 1 as const,
+        state: "completed" as const,
+        sanitizedFinalText: "검증된 최종 응답입니다.",
+        usage: {
+          source: "cli_reported" as const,
+          inputTokens: 120,
+          outputTokens: 30,
+          totalTokens: 150,
+          cachedInputTokens: 20,
+        },
+      },
+    };
+
+    const reconciled = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        store.reconcileRuntimeChatTerminal(terminal),
+      ),
+    );
+    expect(reconciled.filter((result) => !result.replayed)).toHaveLength(1);
+    expect(new Set(reconciled.map((result) => result.assistantMessage.id))).toEqual(
+      new Set([started.assistantMessage.id]),
+    );
+    const snapshot = await store.snapshot();
+    expect(snapshot.messages).toHaveLength(2);
+    expect(snapshot.usageEntries).toHaveLength(1);
+    expect(snapshot.messages.find((message) => message.role === "assistant")).toMatchObject({
+      status: "completed",
+      content: "검증된 최종 응답입니다.",
+      runtimeChat: {
+        terminal: {
+          schemaVersion: 1,
+          outboxEventId: terminal.outboxEventId,
+          terminalSessionVersion: 7,
+          state: "completed",
+          usageRecorded: true,
+        },
+      },
+    });
+    expect(snapshot.usageEntries[0]).toMatchObject({
+      provider: binding.providerId,
+      model: binding.resolvedModel,
+      source: "cli_reported",
+      costSource: "unavailable",
+      inputTokens: 120,
+      outputTokens: 30,
+      totalTokens: 150,
+      runtimeChat: {
+        responseId: "response-runtime-terminal-1",
+        runtimeSessionId: binding.runtimeSessionId,
+        generation: binding.generation,
+        assistantMessageId: started.assistantMessage.id,
+      },
+    });
+
+    const restarted = new AriJsonStore({
+      dataDir: path.dirname(store.filePath),
+    });
+    await restarted.initialize();
+    await expect(
+      restarted.reconcileRuntimeChatTerminal(terminal),
+    ).resolves.toMatchObject({
+      replayed: true,
+      assistantMessage: { id: started.assistantMessage.id },
+      usage: { id: snapshot.usageEntries[0].id },
+    });
+    expect((await restarted.snapshot()).usageEntries).toHaveLength(1);
+
+    await expect(
+      restarted.reconcileRuntimeChatTerminal({
+        ...terminal,
+        outboxEventId: "outbox-runtime-terminal-other",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      restarted.reconcileRuntimeChatTerminal({
+        ...terminal,
+        terminalSessionVersion: 8,
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      restarted.reconcileRuntimeChatTerminal({
+        ...terminal,
+        binding: { ...binding, modelProfileRevision: 99 },
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      restarted.reconcileRuntimeChatTerminal({
+        ...terminal,
+        binding: {
+          ...binding,
+          runtimeSessionId: "runtime-terminal-other",
+        },
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+
+    const secondThread = await restarted.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const secondBinding = runtimeChatBinding({
+      runtimeSessionId: "runtime-terminal-2",
+    });
+    await restarted.beginRuntimeChat({
+      threadId: secondThread.id,
+      responseId: "response-runtime-terminal-2",
+      userContent: "event reuse",
+      binding: secondBinding,
+    });
+    await expect(
+      restarted.reconcileRuntimeChatTerminal({
+        ...terminal,
+        binding: secondBinding,
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+  });
+
+  it("records unavailable attempts without inventing measured Usage", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    for (const [index, usage] of [
+      { source: "unavailable" as const },
+      { source: "cli_reported" as const, totalTokens: 42 },
+    ].entries()) {
+      const thread = await store.createThread({
+        projectId: project.id,
+        mode: "chat",
+      });
+      const binding = runtimeChatBinding({
+        runtimeSessionId: `runtime-usage-${index}`,
+      });
+      await store.beginRuntimeChat({
+        threadId: thread.id,
+        responseId: `response-runtime-usage-${index}`,
+        userContent: `usage ${index}`,
+        binding,
+      });
+      await expect(
+        store.reconcileRuntimeChatTerminal({
+          schemaVersion: 1,
+          binding,
+          outboxEventId: `outbox-runtime-usage-${index}`,
+          terminalSessionVersion: 2,
+          terminal: {
+            schemaVersion: 1,
+            state: "completed",
+            sanitizedFinalText: `usage result ${index}`,
+            usage,
+          },
+        }),
+      ).resolves.toMatchObject({
+        replayed: false,
+        assistantMessage: {
+          runtimeChat: { terminal: { usageRecorded: true } },
+        },
+        usage: {
+          source: "unavailable",
+        },
+      });
+    }
+    const entries = (await store.snapshot()).usageEntries;
+    expect(entries).toHaveLength(2);
+    expect(entries.every((entry) => entry.source === "unavailable")).toBe(true);
+    expect(
+      entries.every(
+        (entry) =>
+          entry.inputTokens === undefined &&
+          entry.outputTokens === undefined &&
+          entry.totalTokens === undefined &&
+          entry.estimatedCostUsd === undefined,
+      ),
+    ).toBe(true);
+    expect(summarizeUsage(entries)).toMatchObject({
+      requests: 2,
+      measuredRequests: 0,
+      unavailableRequests: 2,
+      totalTokens: 0,
+    });
+  });
+
+  it.each([
+    ["failed", "응답을 생성하지 못했습니다."],
+    ["cancelled", "응답 생성을 중지했습니다."],
+    ["interrupted", "서버 재시작으로 응답 생성이 중단되었습니다."],
+  ] as const)("stores a safe %s Runtime Chat terminal", async (state, safeText) => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    const binding = runtimeChatBinding({
+      runtimeSessionId: `runtime-safe-${state}`,
+    });
+    await store.beginRuntimeChat({
+      threadId: thread.id,
+      responseId: `response-runtime-safe-${state}`,
+      userContent: `safe ${state}`,
+      binding,
+    });
+    const result = await store.reconcileRuntimeChatTerminal({
+      schemaVersion: 1,
+      binding,
+      outboxEventId: `outbox-runtime-safe-${state}`,
+      terminalSessionVersion: 3,
+      terminal:
+        state === "failed"
+          ? {
+              schemaVersion: 1,
+              state,
+              failureCode: "f".repeat(160),
+              usage: { source: "unavailable" },
+            }
+          : {
+              schemaVersion: 1,
+              state,
+              usage: { source: "unavailable" },
+            },
+    });
+    expect(result.assistantMessage).toMatchObject({
+      status: "failed",
+      content: safeText,
+      error: safeText,
+      runtimeChat: { terminal: { state } },
+    });
+    expect(JSON.stringify(result)).not.toContain("raw provider failure");
+  });
+
+  it("protects active Runtime Chat bindings and anonymizes terminal Usage on thread deletion", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const target = await store.createProject({ name: "Runtime target" });
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      temporary: true,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    });
+    const binding = runtimeChatBinding({
+      runtimeSessionId: "runtime-delete-1",
+    });
+    const started = await store.beginRuntimeChat({
+      threadId: thread.id,
+      responseId: "response-runtime-delete-1",
+      userContent: "삭제 보호",
+      binding,
+    });
+
+    await expect(
+      store.updateThread(thread.id, { status: "archived" }),
+    ).resolves.toMatchObject({ status: "archived" });
+    expect(
+      (await store.getMessage(started.assistantMessage.id))?.runtimeChat,
+    ).toEqual(started.assistantMessage.runtimeChat);
+    await store.updateThread(thread.id, { status: "active" });
+    await expect(
+      store.updateThread(thread.id, { projectId: target.id }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(store.deleteThread(thread.id)).rejects.toBeInstanceOf(
+      StoreConflictError,
+    );
+    await expect(
+      store.deleteMessage(started.assistantMessage.id),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.purgeExpiredTemporaryThreads("2026-07-18T00:00:00.000Z"),
+    ).resolves.toEqual([]);
+
+    await store.reconcileRuntimeChatTerminal({
+      schemaVersion: 1,
+      binding,
+      outboxEventId: "outbox-runtime-delete-1",
+      terminalSessionVersion: 4,
+      terminal: {
+        schemaVersion: 1,
+        state: "completed",
+        sanitizedFinalText: "삭제 전 완료",
+        usage: {
+          source: "cli_reported",
+          inputTokens: 4,
+          outputTokens: 2,
+          totalTokens: 6,
+        },
+      },
+    });
+    await store.deleteThread(thread.id);
+    const snapshot = await store.snapshot();
+    expect(snapshot.messages.some((message) => message.threadId === thread.id)).toBe(
+      false,
+    );
+    expect(snapshot.usageEntries).toHaveLength(1);
+    expect(snapshot.usageEntries[0]).not.toHaveProperty("threadId");
+    expect(snapshot.usageEntries[0]).not.toHaveProperty("runtimeChat");
+  });
+
+  it("does not recreate stale Host bindings when a completed Runtime Chat is exported and imported", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      title: "Portable runtime history",
+    });
+    const binding = runtimeChatBinding({
+      runtimeSessionId: "runtime-export-1",
+    });
+    await store.beginRuntimeChat({
+      threadId: thread.id,
+      responseId: "response-runtime-export-1",
+      userContent: "내보내기",
+      binding,
+    });
+    await store.reconcileRuntimeChatTerminal({
+      schemaVersion: 1,
+      binding,
+      outboxEventId: "outbox-runtime-export-1",
+      terminalSessionVersion: 5,
+      terminal: {
+        schemaVersion: 1,
+        state: "completed",
+        sanitizedFinalText: "내보낼 결과",
+        usage: { source: "unavailable" },
+      },
+    });
+
+    const bundle = await store.exportThread(thread.id);
+    const imported = await store.importBundle(prepareImport(bundle).bundle);
+    const snapshot = await store.snapshot();
+    const importedThreadIds = new Set(
+      snapshot.threads
+        .filter((candidate) => candidate.projectId === imported.project.id)
+        .map((candidate) => candidate.id),
+    );
+    const importedMessages = snapshot.messages.filter((message) =>
+      importedThreadIds.has(message.threadId),
+    );
+    expect(importedMessages).toHaveLength(2);
+    expect(importedMessages.every((message) => message.runtimeChat === undefined)).toBe(
+      true,
+    );
+  });
+
+  it("fails closed on an unknown Runtime Chat binding schema after restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+    });
+    await store.beginRuntimeChat({
+      threadId: thread.id,
+      responseId: "response-runtime-corrupt-1",
+      userContent: "corrupt test",
+      binding: runtimeChatBinding({
+        runtimeSessionId: "runtime-corrupt-1",
+      }),
+    });
+    const raw = JSON.parse(await readFile(store.filePath, "utf8")) as {
+      messages: Array<{ role: string; runtimeChat?: { schemaVersion: number } }>;
+    };
+    raw.messages.find((message) => message.role === "assistant")!.runtimeChat!.schemaVersion =
+      2;
+    await writeFile(store.filePath, JSON.stringify(raw), "utf8");
+    const source = await readFile(store.filePath, "utf8");
+
+    const restarted = new AriJsonStore({
+      dataDir: path.dirname(store.filePath),
+    });
+    await expect(restarted.initialize()).rejects.toBeInstanceOf(
+      StoreCorruptError,
+    );
+    expect(await readFile(store.filePath, "utf8")).toBe(source);
+  });
+
+  it("fails closed on unsupported persisted Usage fields after restart", async () => {
+    const store = await createStore();
+    await store.appendUsage({
+      provider: "codex",
+      model: "gpt-safe",
+      source: "unavailable",
+      costSource: "unavailable",
+    });
+    const raw = JSON.parse(await readFile(store.filePath, "utf8")) as {
+      usageEntries: Array<Record<string, unknown>>;
+    };
+    raw.usageEntries[0].prompt = "must-not-load";
+    await writeFile(store.filePath, JSON.stringify(raw), "utf8");
+    const source = await readFile(store.filePath, "utf8");
+
+    const restarted = new AriJsonStore({
+      dataDir: path.dirname(store.filePath),
+    });
+    await expect(restarted.initialize()).rejects.toBeInstanceOf(
+      StoreCorruptError,
+    );
+    expect(await readFile(store.filePath, "utf8")).toBe(source);
+  });
 });
 
 describe("AriRuntime reliability", () => {
@@ -555,9 +1266,45 @@ describe("AriRuntime reliability", () => {
       totalTokens: 215,
     });
     expect(summary.estimatedCostUsd).toBeCloseTo(0.03);
+    expect(summary.costSources).toEqual([
+      "configured_estimate",
+      "unavailable",
+    ]);
+    expect(summary.estimates).toEqual([
+      {
+        kind: "cost",
+        method: "test_configured_rate",
+        confidence: "medium",
+        requests: 2,
+      },
+      {
+        kind: "tokens",
+        method: "test_character_heuristic",
+        confidence: "low",
+        requests: 3,
+      },
+    ]);
     expect(summary.byProvider).toEqual([
-      { provider: "local", requests: 1, measuredRequests: 1, costMeasuredRequests: 0, totalTokens: 60, estimatedCostUsd: 0 },
-      { provider: "openai", requests: 2, measuredRequests: 2, costMeasuredRequests: 2, totalTokens: 155, estimatedCostUsd: 0.03 },
+      {
+        provider: "local",
+        requests: 1,
+        measuredRequests: 1,
+        unavailableRequests: 0,
+        costMeasuredRequests: 0,
+        costUnavailableRequests: 1,
+        totalTokens: 60,
+        estimatedCostUsd: 0,
+      },
+      {
+        provider: "openai",
+        requests: 2,
+        measuredRequests: 2,
+        unavailableRequests: 0,
+        costMeasuredRequests: 2,
+        costUnavailableRequests: 0,
+        totalTokens: 155,
+        estimatedCostUsd: 0.03,
+      },
     ]);
   });
 
@@ -572,6 +1319,101 @@ describe("AriRuntime reliability", () => {
       costUnavailableRequests: 1,
       totalTokens: 0,
       sources: ["unavailable"],
+    });
+  });
+
+  it("fails malformed Usage provenance closed in summaries", () => {
+    const malformed = usageEntry("malformed", 10, 4, 0);
+    malformed.source = "cli_reported";
+    delete malformed.totalTokens;
+    malformed.agentRole = { unsafe: true } as never;
+
+    expect(summarizeUsage([malformed])).toMatchObject({
+      requests: 1,
+      measuredRequests: 0,
+      unavailableRequests: 1,
+      sources: ["unavailable"],
+      byAgent: [
+        {
+          agentRole: "unknown",
+          requests: 1,
+          measuredRequests: 0,
+        },
+      ],
+    });
+  });
+
+  it("rejects invalid new Usage provenance while preserving actual reported zero", async () => {
+    const store = await createStore();
+    await expect(
+      store.appendUsage({
+        provider: "codex",
+        model: "reported-zero",
+        source: "unavailable",
+        costSource: "unavailable",
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    await expect(
+      store.appendUsage({
+        provider: "codex",
+        model: "partial",
+        source: "cli_reported",
+        costSource: "unavailable",
+        inputTokens: 1,
+        outputTokens: 1,
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    await expect(
+      store.appendUsage({
+        provider: "codex",
+        model: "unqualified-estimate",
+        source: "estimated",
+        costSource: "configured_estimate",
+        inputTokens: 1,
+        outputTokens: 1,
+        totalTokens: 2,
+        estimatedCostUsd: 0,
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    await expect(
+      store.appendUsage({
+        provider: "codex",
+        model: "forged-envelope",
+        source: "cli_reported",
+        costSource: "unavailable",
+        inputTokens: 1,
+        outputTokens: 1,
+        totalTokens: 2,
+        id: "caller-controlled-id",
+        createdAt: "2000-01-01T00:00:00.000Z",
+        prompt: "must-not-persist",
+      } as never),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+    expect(await store.listUsage()).toHaveLength(0);
+
+    const reportedZero = await store.appendUsage({
+      provider: "codex",
+      model: "reported-zero",
+      source: "cli_reported",
+      costSource: "unavailable",
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    });
+    expect(reportedZero).toMatchObject({
+      source: "cli_reported",
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    });
+    expect(summarizeUsage([reportedZero])).toMatchObject({
+      measuredRequests: 1,
+      unavailableRequests: 0,
+      totalTokens: 0,
+      sources: ["cli_reported"],
     });
   });
 });
@@ -622,10 +1464,50 @@ function usageEntry(
     inputTokens,
     outputTokens,
     totalTokens: inputTokens + outputTokens,
-    estimatedCostUsd,
+    ...(estimatedCostUsd > 0 ? { estimatedCostUsd } : {}),
     source: "estimated",
+    usageEstimate: {
+      method: "test_character_heuristic",
+      confidence: "low",
+    },
     costSource: estimatedCostUsd > 0 ? "configured_estimate" : "unavailable",
+    ...(estimatedCostUsd > 0
+      ? {
+          costEstimate: {
+            method: "test_configured_rate",
+            confidence: "medium" as const,
+          },
+        }
+      : {}),
     createdAt: new Date().toISOString(),
+  };
+}
+
+function runtimeChatBinding(
+  overrides: Partial<
+    Extract<RuntimeChatExecutionBinding, { schemaVersion: 1 }>
+  > = {},
+): Extract<RuntimeChatExecutionBinding, { schemaVersion: 1 }> {
+  return {
+    schemaVersion: 1,
+    runtimeSessionId: "runtime-chat-session-1",
+    generation: 1,
+    runtimeKind: "codex-cli",
+    runtimeProfileId: "runtime-profile-codex",
+    runtimeProfileRevision: 2,
+    modelProfileId: "model-profile-terra",
+    modelProfileRevision: 3,
+    workspaceBindingId: "workspace-binding-runtime",
+    permissionPolicyId: "permission-policy-read-only",
+    permissionPolicyHash: "a".repeat(64),
+    providerId: "codex",
+    requestedModel: "gpt-5.6-terra",
+    resolvedModel: "gpt-5.6-terra",
+    requestedReasoning: "high",
+    resolvedReasoning: "high",
+    promptHash: "b".repeat(64),
+    promptByteCount: 128,
+    ...overrides,
   };
 }
 

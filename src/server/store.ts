@@ -3,6 +3,19 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 
+import {
+  acquireOfflineMaintenanceLock,
+  authorizeOfflineMaintenanceReplacement,
+  cancelOfflineMaintenanceReplacement,
+  commitOfflineMaintenanceReplacement,
+  releaseOfflineMaintenanceLock,
+  type OfflineMaintenanceLock,
+  type OfflineMaintenanceReplacementClaim,
+} from "@/offline-maintenance-lock";
+import {
+  runtimeSessionRecordSchema,
+  type RuntimeSessionRecordDto,
+} from "@/agent-host/protocol";
 import type {
   AriSettings,
   AriStoreData,
@@ -11,17 +24,29 @@ import type {
   ProviderStatus,
   RunEvent,
   RunTask,
+  RuntimeChatCancellationIntent,
+  RuntimeChatExecutionBinding,
+  RuntimeChatMessageBinding,
+  RuntimeChatReportedUsage,
+  RuntimeChatUsageBinding,
   Sensitivity,
   Thread,
+  UsageAttemptInput,
   UsageEntry,
   WorkRun,
 } from "@/core/types";
-import type { RegistryCollections, WorkspaceBinding } from "@/core/registry";
+import type {
+  ChatAgentSessionV2,
+  RegistryCollections,
+  WorkspaceBinding,
+} from "@/core/registry";
 import {
+  chatAgentSessionV2Schema,
   createUnresolvedExecutionSnapshot,
   executionSnapshotSchema,
-  registryCollectionsSchema,
 } from "@/core/registry";
+import { createReadOnlyChatRuntimePolicy } from "./agent-host/runtime-policy";
+import { runtimeSessionMatchesBinding } from "./agent-host/runtime-session-provenance";
 import {
   exportProject,
   exportThread,
@@ -36,6 +61,40 @@ import {
   resolveExecutionSnapshot as resolveRegistryExecutionSnapshot,
   type ExecutionResolutionInput,
 } from "./registry/resolution";
+import {
+  RUNTIME_CHAT_FAILURE_CODE,
+  RUNTIME_CHAT_HASH,
+  RUNTIME_CHAT_IDENTIFIER,
+  RUNTIME_CHAT_REASONING,
+  StoreConflictError,
+  StoreCorruptError,
+  USAGE_CREATE_KEYS,
+  authorizedAgentSessionMatchesBinding,
+  completeRuntimeUsage,
+  hasExactKeys,
+  hasOnlyKeys,
+  isNonNegativeFiniteNumber,
+  isPositiveSafeInteger,
+  isRecord,
+  isRuntimeTokenCount,
+  isUsageAgentRole,
+  isUsageIdentity,
+  isValidEstimateMetadata,
+  isValidRuntimeChatExecutionBinding,
+  isValidRuntimeChatReportedUsage,
+  requiredArray,
+  requiredRecord,
+  runtimeCancellationIntentId,
+  runtimeCancellationPolicyProofHash,
+  runtimeChatMessages,
+  runtimeProviderId,
+  runtimeUsageEntryMatches,
+  sameRuntimeChatExecution,
+  validateAriStoreData,
+  validateSettings,
+} from "./store-validator";
+
+export { StoreConflictError, StoreCorruptError };
 
 type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity">> &
   Pick<Project, "name">;
@@ -63,8 +122,21 @@ export type AriSettingsUpdate = Partial<{
   ui: Partial<NonNullable<AriSettings["ui"]>>;
 }>;
 type MessageCreate = Pick<Message, "threadId" | "role" | "content"> &
-  Partial<Omit<Message, "id" | "threadId" | "role" | "content" | "createdAt" | "updatedAt">>;
-type MessageUpdate = Partial<Omit<Message, "id" | "threadId" | "createdAt">>;
+  Partial<
+    Omit<
+      Message,
+      | "id"
+      | "threadId"
+      | "role"
+      | "content"
+      | "runtimeChat"
+      | "createdAt"
+      | "updatedAt"
+    >
+  >;
+type MessageUpdate = Partial<
+  Omit<Message, "id" | "threadId" | "runtimeChat" | "createdAt">
+>;
 type RunCreate = Pick<WorkRun, "projectId" | "threadId" | "objective"> &
   Partial<Omit<WorkRun, "id" | "projectId" | "threadId" | "objective" | "createdAt" | "updatedAt">>;
 type RunUpdate = Partial<Omit<WorkRun, "id" | "projectId" | "threadId" | "createdAt">>;
@@ -74,14 +146,175 @@ type RunTaskCreate = Pick<RunTask, "runId" | "title" | "description" | "role"> &
 type RunTaskUpdate = Partial<Omit<RunTask, "id" | "runId" | "createdAt">>;
 type RunEventCreate = Pick<RunEvent, "runId" | "type"> &
   Partial<Omit<RunEvent, "id" | "runId" | "type" | "createdAt">>;
-type UsageCreate = Omit<UsageEntry, "id" | "createdAt">;
+type UsageCreate = UsageAttemptInput;
 type ProviderStatusInput = Omit<ProviderStatus, "checkedAt"> & { checkedAt?: string };
+
+export interface BeginRuntimeChatInput {
+  threadId: string;
+  responseId: string;
+  userContent: string;
+  binding: RuntimeChatExecutionBinding;
+}
+
+export interface BeginAuthorizedRuntimeChatInput {
+  threadId: string;
+  responseId: string;
+  userContent: string;
+  authorization: {
+    agentDefinitionId: string;
+    agentDefinitionRevision: number;
+    runtimeProfileId: string;
+    runtimeProfileRevision: number;
+    modelProfileId: string;
+    modelProfileRevision: number;
+    workspaceBindingId: string;
+    workspaceBindingRevision: number;
+  };
+  execution: {
+    runtimeSessionId: string;
+    generation: number;
+    requestedReasoning: RuntimeChatExecutionBinding["requestedReasoning"];
+    resolvedReasoning: RuntimeChatExecutionBinding["resolvedReasoning"];
+    promptHash: string;
+    promptByteCount: number;
+  };
+}
+
+export interface BeginChatInput {
+  threadId: string;
+  userContent: string;
+  responseId?: string;
+  assistantMetadata?: Message["metadata"];
+}
+
+export interface BeginChatResult {
+  userMessage: Message;
+  assistantMessage: Message;
+}
+
+export interface SettleChatResponseInput {
+  messageId: string;
+  responseId?: string;
+  status: "completed" | "failed";
+  content: string;
+  provider?: string;
+  model?: string;
+  error?: string;
+  metadata?: Message["metadata"];
+}
+
+export interface BeginRuntimeChatResult {
+  userMessage: Message;
+  assistantMessage: Message;
+  replayed: boolean;
+}
+
+export interface BeginAuthorizedRuntimeChatResult
+  extends BeginRuntimeChatResult {
+  agentSession: ChatAgentSessionV2;
+  binding: Extract<RuntimeChatExecutionBinding, { schemaVersion: 2 }>;
+}
+
+export interface RollbackAuthorizedRuntimeChatInput {
+  threadId: string;
+  responseId: string;
+  binding: Extract<RuntimeChatExecutionBinding, { schemaVersion: 2 }>;
+}
+
+export interface RollbackAuthorizedRuntimeChatResult {
+  rolledBack: boolean;
+}
+
+export type RuntimeChatTerminal =
+  | {
+      schemaVersion: 1;
+      state: "completed";
+      sanitizedFinalText: string;
+      usage: RuntimeChatReportedUsage;
+    }
+  | {
+      schemaVersion: 1;
+      state: "failed";
+      failureCode: string;
+      usage: RuntimeChatReportedUsage;
+    }
+  | {
+      schemaVersion: 1;
+      state: "cancelled" | "interrupted";
+      usage: RuntimeChatReportedUsage;
+    };
+
+export interface ReconcileRuntimeChatTerminalInput {
+  schemaVersion: 1;
+  binding: RuntimeChatExecutionBinding;
+  outboxEventId: string;
+  terminalSessionVersion: number;
+  terminal: RuntimeChatTerminal;
+}
+
+export interface ReconcileRuntimeChatTerminalResult {
+  assistantMessage: Message;
+  usage?: UsageEntry;
+  replayed: boolean;
+}
+
+export interface RuntimeCancellationPolicySelection {
+  currentAgentDefinitionId: string;
+  currentAgentDefinitionRevision: number;
+}
+
+export interface RuntimeCancellationReservationResult {
+  intent: RuntimeChatCancellationIntent;
+  binding: RuntimeChatExecutionBinding;
+  threadId: string;
+  projectId: string;
+  responseId: string;
+  replayed: boolean;
+}
+
+export interface RuntimeCancellationIntentMutationInput {
+  intentId: string;
+  runtimeSessionId: string;
+  generation: number;
+  policyProofHash: string;
+}
+
+export interface RuntimeCancellationIntentMutationResult {
+  intent?: RuntimeChatCancellationIntent;
+  replayed: boolean;
+  rolledBack?: boolean;
+}
+
+export interface PendingRuntimeCancellation {
+  intent: RuntimeChatCancellationIntent;
+  binding: RuntimeChatExecutionBinding;
+  threadId: string;
+  projectId: string;
+  responseId: string;
+}
+
+export interface RuntimeCancellationRecoveryCursor {
+  reservedAt: string;
+  intentId: string;
+}
 
 export interface StoreOptions {
   dataDir?: string;
   filePath?: string;
   defaultProjectName?: string;
   registryEnvironment?: Readonly<Record<string, string | undefined>>;
+}
+
+interface StoreMutationOptions {
+  compatibilityBackup?: {
+    label: string;
+    when: (data: AriStoreData) => boolean;
+  };
+  runtimeCancellationIntentId?: string;
+  runtimeCancellationTerminal?: {
+    runtimeSessionId: string;
+    generation: number;
+  };
 }
 
 export const DEFAULT_ARI_SETTINGS: AriSettings = {
@@ -130,7 +363,7 @@ const RESTART_ACTIVE_TASK_STATUSES = new Set<RunTask["status"]>([
 ]);
 
 const EMPTY_DATA: AriStoreData = {
-  version: 3,
+  version: 4,
   projects: [],
   threads: [],
   messages: [],
@@ -140,6 +373,7 @@ const EMPTY_DATA: AriStoreData = {
   usageEntries: [],
   providerStatuses: [],
   providerConnections: [],
+  forgeConnections: [],
   modelProfiles: [],
   runtimeProfiles: [],
   agentDefinitions: [],
@@ -152,6 +386,7 @@ const EMPTY_DATA: AriStoreData = {
 export class AriJsonStore {
   readonly filePath: string;
   lastMigrationBackupPath?: string;
+  lastCompatibilityBackupPath?: string;
   private readonly dataDir: string;
   private readonly defaultProjectName: string;
   private readonly registryEnvironment: Readonly<Record<string, string | undefined>>;
@@ -170,16 +405,23 @@ export class AriJsonStore {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.serial(async () => {
+    await this.serial(() => this.withWriteLock(async (lock) => {
       if (this.initialized) return;
       await mkdir(path.dirname(this.filePath), { recursive: true });
       try {
         const loaded = await this.loadFromDisk();
+        const cancellationGuards =
+          activeRuntimeCancellationGuards(loaded.data);
         const registryMigrationRequired = hasLegacyConnectionPolicies(loaded.data);
         const registryChanged = reconcileRegistryCollections(
           loaded.data,
           createRegistrySeed(this.registryEnvironment),
         );
+        assertRuntimeCancellationGuards(
+          loaded.data,
+          cancellationGuards,
+        );
+        validateAriStoreData(loaded.data);
         if (loaded.migrated || registryMigrationRequired) {
           const sourceLabel = loaded.migrated
             ? `v${loaded.sourceVersion}`
@@ -189,7 +431,7 @@ export class AriJsonStore {
           this.lastMigrationBackupPath = backupPath;
         }
         if (loaded.migrated || registryChanged) {
-          await this.writeAtomic(loaded.data);
+          await this.writeAtomic(loaded.data, lock);
         }
       } catch (error) {
         if (!isMissingFile(error)) throw error;
@@ -214,10 +456,10 @@ export class AriJsonStore {
           createRegistrySeed(this.registryEnvironment, now),
           now,
         );
-        await this.writeAtomic(seeded);
+        await this.writeAtomic(seeded, lock);
       }
       this.initialized = true;
-    });
+    }));
   }
 
   async snapshot(): Promise<AriStoreData> {
@@ -304,6 +546,35 @@ export class AriJsonStore {
     });
   }
 
+  async normalizeInterruptedMessages(): Promise<string[]> {
+    return this.mutate((data) => {
+      const now = isoNow();
+      const interruptedMessageIds: string[] = [];
+      for (const message of data.messages) {
+        if (
+          message.role !== "assistant" ||
+          (message.status !== "pending" && message.status !== "streaming") ||
+          message.runtimeChat?.messageKind === "response"
+        ) {
+          continue;
+        }
+        const previousStatus = message.status;
+        message.status = "failed";
+        message.content = "서버 재시작으로 응답 생성이 중단되었습니다.";
+        message.error = "서버 재시작으로 응답 생성이 중단되었습니다.";
+        message.updatedAt = now;
+        message.metadata = {
+          ...(message.metadata ?? {}),
+          interrupted: true,
+          interruptedAt: now,
+          restartPreviousStatus: previousStatus,
+        };
+        interruptedMessageIds.push(message.id);
+      }
+      return interruptedMessageIds;
+    });
+  }
+
   async createProject(input: ProjectCreate): Promise<Project> {
     const now = isoNow();
     const project: Project = {
@@ -360,6 +631,18 @@ export class AriJsonStore {
       if (data.projects.filter((project) => project.status === "active" && project.id !== id).length === 0) {
         throw new StoreConflictError("At least one active project must remain.");
       }
+      if (
+        data.agentSessions.some(
+          (session) =>
+            session.schemaVersion === 2 &&
+            session.executionProjectId === id &&
+            session.projectId !== id,
+        )
+      ) {
+        throw new StoreConflictError(
+          "A project that owns moved Runtime Chat provenance cannot be deleted while that conversation exists.",
+        );
+      }
       const threadIds = new Set(
         data.threads.filter((thread) => thread.projectId === id).map((thread) => thread.id),
       );
@@ -372,12 +655,22 @@ export class AriJsonStore {
         data.runTasks.filter((task) => runIds.has(task.runId)).map((task) => task.id),
       );
       assertNoActiveRuns(data, runIds, "A project with active Work cannot be deleted.");
+      assertNoActiveRuntimeChats(
+        data,
+        threadIds,
+        "A project with an active Runtime Chat cannot be deleted.",
+      );
       data.projects.splice(index, 1);
       data.threads = data.threads.filter((thread) => thread.projectId !== id);
       data.messages = data.messages.filter((message) => !threadIds.has(message.threadId));
       data.runs = data.runs.filter((run) => !runIds.has(run.id));
       data.runTasks = data.runTasks.filter((task) => !runIds.has(task.runId));
       data.runEvents = data.runEvents.filter((event) => !runIds.has(event.runId));
+      data.agentSessions = data.agentSessions.filter((session) =>
+        session.schemaVersion === 1
+          ? session.projectId !== id && !runIds.has(session.runId)
+          : session.projectId !== id && !threadIds.has(session.threadId),
+      );
       data.workspaceBindings = data.workspaceBindings.filter((binding) => binding.projectId !== id);
       anonymizeUsage(data, threadIds, runIds, taskIds);
       return undefined;
@@ -442,6 +735,11 @@ export class AriJsonStore {
         }
         const runIds = new Set(data.runs.filter((run) => run.threadId === id).map((run) => run.id));
         assertNoActiveRuns(data, runIds, "A thread with active Work cannot be moved.");
+        assertNoActiveRuntimeChats(
+          data,
+          new Set([id]),
+          "A thread with an active Runtime Chat cannot be moved.",
+        );
         thread.projectId = patch.projectId;
         for (const run of data.runs) {
           if (run.threadId === id) {
@@ -449,10 +747,35 @@ export class AriJsonStore {
             run.updatedAt = now;
           }
         }
+        for (const session of data.agentSessions) {
+          if (
+            session.schemaVersion === 2 &&
+            session.threadId === id
+          ) {
+            session.projectId = patch.projectId;
+            session.revision += 1;
+            session.updatedAt = now;
+          }
+        }
         touchProject(data, previousProjectId, now);
       }
       if (patch.title !== undefined) thread.title = requiredText(patch.title, "Thread title");
-      if (patch.mode !== undefined) thread.mode = patch.mode;
+      if (patch.mode !== undefined && patch.mode !== thread.mode) {
+        if (
+          data.messages.some((message) => message.threadId === thread.id) ||
+          data.runs.some((run) => run.threadId === thread.id) ||
+          data.agentSessions.some(
+            (session) =>
+              session.schemaVersion === 2 &&
+              session.threadId === thread.id,
+          )
+        ) {
+          throw new StoreConflictError(
+            "Chat and Work mode cannot change after a conversation starts.",
+          );
+        }
+        thread.mode = patch.mode;
+      }
       if (patch.status !== undefined) thread.status = patch.status;
       if (patch.pinnedAt !== undefined) thread.pinnedAt = patch.pinnedAt || undefined;
       if (patch.lastMessageAt !== undefined) thread.lastMessageAt = patch.lastMessageAt;
@@ -473,6 +796,11 @@ export class AriJsonStore {
       if (index < 0) throw new StoreNotFoundError("Thread", id);
       const runIds = new Set(data.runs.filter((run) => run.threadId === id).map((run) => run.id));
       assertNoActiveRuns(data, runIds, "A thread with active Work cannot be deleted.");
+      assertNoActiveRuntimeChats(
+        data,
+        new Set([id]),
+        "A thread with an active Runtime Chat cannot be deleted.",
+      );
       data.threads.splice(index, 1);
       removeThreadCascade(data, id, runIds);
       return undefined;
@@ -489,7 +817,11 @@ export class AriJsonStore {
   async purgeExpiredTemporaryThreads(now = isoNow()): Promise<string[]> {
     return this.mutate((data) => {
       const expired = data.threads.filter(
-        (thread) => thread.temporary && Boolean(thread.expiresAt) && (thread.expiresAt ?? "") <= now,
+        (thread) =>
+          thread.temporary &&
+          Boolean(thread.expiresAt) &&
+          (thread.expiresAt ?? "") <= now &&
+          !hasActiveRuntimeChat(data, thread.id),
       );
       const expiredIds: string[] = [];
       for (const thread of expired) {
@@ -502,10 +834,999 @@ export class AriJsonStore {
     });
   }
 
+  async beginRuntimeChat(
+    input: BeginRuntimeChatInput,
+  ): Promise<BeginRuntimeChatResult> {
+    assertRuntimeChatResponseId(input.responseId);
+    if (input.binding.schemaVersion !== 1) {
+      throw new StoreConflictError(
+        "Authorized Runtime Chat v2 must use beginAuthorizedRuntimeChat.",
+      );
+    }
+    assertRuntimeChatExecutionBinding(input.binding, "input");
+    if (
+      typeof input.userContent !== "string" ||
+      !input.userContent.trim() ||
+      Buffer.byteLength(input.userContent, "utf8") > 4 * 1024 * 1024
+    ) {
+      throw new StoreValidationError("Runtime Chat user content is invalid.");
+    }
+
+    return this.mutate((data) => beginRuntimeChatMutation(data, input));
+  }
+
+  /**
+   * Production-only preparation boundary for Host-owned Chat execution.
+   *
+   * The caller selects immutable Registry revisions and supplies safe Runtime
+   * attempt facts, but it cannot choose the AgentSession ID, provider alias or
+   * permission-policy proof. Those values are derived and committed together
+   * with the pending message pair in one Store mutation.
+   */
+  async beginAuthorizedRuntimeChat(
+    input: BeginAuthorizedRuntimeChatInput,
+  ): Promise<BeginAuthorizedRuntimeChatResult> {
+    assertBeginAuthorizedRuntimeChatInput(input);
+    const request = structuredClone(input);
+
+    return this.mutate((data) => {
+      // Store mutations may wait behind another atomic write. Use the
+      // validated detached snapshot so a caller cannot change authorization
+      // or prompt provenance while this request is queued.
+      const input = request;
+      const existing = runtimeChatMessages(data, input.responseId);
+      if (existing.length) {
+        return replayedAuthorizedRuntimeChatStart(data, existing, input);
+      }
+
+      const thread = required(
+        data.threads.find((item) => item.id === input.threadId),
+        "Thread",
+        input.threadId,
+      );
+      const project = required(
+        data.projects.find((item) => item.id === thread.projectId),
+        "Project",
+        thread.projectId,
+      );
+      if (
+        project.status !== "active" ||
+        thread.mode !== "chat" ||
+        thread.status !== "active"
+      ) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat requires an active Project and Chat thread.",
+        );
+      }
+
+      const selection = resolveAuthorizedRuntimeChatSelection(
+        data,
+        project,
+        input,
+      );
+      let policy: ReturnType<typeof createReadOnlyChatRuntimePolicy>;
+      try {
+        policy = createReadOnlyChatRuntimePolicy(selection.agent);
+      } catch {
+        throw new StoreConflictError(
+          "The selected Agent permission policy is not approved for read-only Runtime Chat.",
+        );
+      }
+      const now = isoNow();
+      const agentSessionId = `agent-session:chat:${randomUUID()}`;
+      const agentSession = chatAgentSessionV2Schema.parse({
+        schemaVersion: 2,
+        id: agentSessionId,
+        revision: 1,
+        displayName: selection.agent.displayName,
+        enabled: true,
+        managedBy: "system",
+        projectId: project.id,
+        scope: "chat",
+        executionProjectId: project.id,
+        threadId: thread.id,
+        responseId: input.responseId,
+        agentFamilyId: selection.agent.familyId,
+        agentDefinitionId: selection.agent.id,
+        agentDefinitionRevision: selection.agent.revision,
+        runtimeProfileId: selection.runtime.id,
+        runtimeProfileRevision: selection.runtime.revision,
+        modelProfileId: selection.model.id,
+        modelProfileRevision: selection.model.revision,
+        workspaceBindingId: selection.workspace.id,
+        workspaceBindingRevision: selection.workspace.revision,
+        permissionPolicyId: policy.snapshot.permissionPolicyId,
+        permissionPolicySnapshot: structuredClone(policy.snapshot),
+        permissionPolicyHash: policy.permissionPolicyHash,
+        state: "created",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const binding = authorizedRuntimeChatBinding(
+        input,
+        agentSession,
+        runtimeProviderId(selection.runtime.id),
+        selection.model.modelId,
+      );
+      assertRuntimeChatExecutionBinding(binding, "input");
+
+      if (
+        data.agentSessions.some((session) => session.id === agentSession.id)
+      ) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat Agent session already exists.",
+        );
+      }
+      const started = beginRuntimeChatMutation(data, {
+        threadId: input.threadId,
+        responseId: input.responseId,
+        userContent: input.userContent,
+        binding,
+      });
+      if (started.replayed) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat start replay is ambiguous.",
+        );
+      }
+      data.agentSessions.push(agentSession);
+      return {
+        ...started,
+        agentSession,
+        binding,
+      };
+    }, {
+      compatibilityBackup: {
+        label: "pre-chat-agent-session-v2",
+        when: (data) =>
+          !data.agentSessions.some(
+            (session) => session.schemaVersion === 2,
+          ),
+      },
+    });
+  }
+
+  /**
+   * Removes a prepared v2 start only while Host ownership has not begun.
+   * Ambiguous transport outcomes must not call this method: a later Host
+   * terminal event remains authoritative once start may have been accepted.
+   */
+  async rollbackAuthorizedRuntimeChatStart(
+    input: RollbackAuthorizedRuntimeChatInput,
+  ): Promise<RollbackAuthorizedRuntimeChatResult> {
+    if (
+      !isRecord(input) ||
+      !hasExactKeys(input, AUTHORIZED_RUNTIME_CHAT_ROLLBACK_KEYS)
+    ) {
+      throw new StoreValidationError(
+        "Authorized Runtime Chat rollback input is invalid.",
+      );
+    }
+    assertRuntimeChatResponseId(input.responseId);
+    assertRuntimeChatExecutionBinding(input.binding, "input");
+    if (
+      input.binding.schemaVersion !== 2 ||
+      !RUNTIME_CHAT_IDENTIFIER.test(input.threadId)
+    ) {
+      throw new StoreValidationError(
+        "Authorized Runtime Chat rollback input is invalid.",
+      );
+    }
+    const request = structuredClone(input);
+
+    return this.mutate((data) => {
+      const input = request;
+      const messages = runtimeChatMessages(data, input.responseId);
+      const sessions = data.agentSessions.filter(
+        (session): session is ChatAgentSessionV2 =>
+          session.schemaVersion === 2 &&
+          session.id === input.binding.agentSessionId,
+      );
+      if (!messages.length && !sessions.length) {
+        return { rolledBack: false };
+      }
+      if (messages.length !== 2 || sessions.length !== 1) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat rollback ownership is ambiguous.",
+        );
+      }
+      const pair = replayedRuntimeChatStart(messages, {
+        threadId: input.threadId,
+        responseId: input.responseId,
+        userContent:
+          messages.find((message) => message.role === "user")?.content ?? "",
+        binding: input.binding,
+      });
+      const session = sessions[0];
+      if (
+        !authorizedAgentSessionMatchesBinding(
+          session,
+          input.binding,
+          input.threadId,
+          input.responseId,
+        ) ||
+        session.state !== "created" ||
+        session.revision !== 1 ||
+        session.startedAt !== undefined ||
+        session.completedAt !== undefined ||
+        pair.userMessage.status !== "completed" ||
+        pair.assistantMessage.status !== "pending" ||
+        pair.assistantMessage.runtimeChat?.terminal !== undefined ||
+        data.usageEntries.some(
+          (entry) => entry.runtimeChat?.responseId === input.responseId,
+        )
+      ) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat can no longer be rolled back.",
+        );
+      }
+      const messageIds = new Set([
+        pair.userMessage.id,
+        pair.assistantMessage.id,
+      ]);
+      data.messages = data.messages.filter(
+        (message) => !messageIds.has(message.id),
+      );
+      data.agentSessions = data.agentSessions.filter(
+        (item) => item.id !== session.id,
+      );
+      const now = isoNow();
+      const thread = required(
+        data.threads.find((item) => item.id === input.threadId),
+        "Thread",
+        input.threadId,
+      );
+      const latest = data.messages
+        .filter((message) => message.threadId === thread.id)
+        .sort((left, right) =>
+          right.createdAt.localeCompare(left.createdAt),
+        )[0];
+      thread.lastMessageAt = latest?.createdAt;
+      thread.updatedAt = now;
+      touchProject(data, thread.projectId, now);
+      return { rolledBack: true };
+    });
+  }
+
+  /**
+   * Atomically proves the current Ari policy/conversation join and reserves
+   * one Host cancellation. The policy callback receives the exact Store
+   * snapshot held by this mutation, so Registry or message drift cannot occur
+   * between validation and the durable reservation. This relies on Ari's
+   * existing single-Web-writer contract; the JSON compatibility Store is not
+   * a cross-process consensus system.
+   */
+  async reserveRuntimeCancellation(
+    input: {
+      session: RuntimeSessionRecordDto;
+      expectedThreadId?: string;
+      expectedResponseId?: string;
+    },
+    assertPolicy: (
+      snapshot: AriStoreData,
+      binding: RuntimeChatExecutionBinding,
+    ) => RuntimeCancellationPolicySelection,
+  ): Promise<RuntimeCancellationReservationResult> {
+    const session = runtimeSessionRecordSchema.parse(
+      structuredClone(input.session),
+    );
+    const expectedThreadId = input.expectedThreadId;
+    const expectedResponseId = input.expectedResponseId;
+    if (
+      (expectedThreadId !== undefined &&
+        !RUNTIME_CHAT_IDENTIFIER.test(expectedThreadId)) ||
+      (expectedResponseId !== undefined &&
+        !RUNTIME_CHAT_IDENTIFIER.test(expectedResponseId))
+    ) {
+      throw new StoreValidationError(
+        "Runtime cancellation reservation scope is invalid.",
+      );
+    }
+
+    return this.mutate((data) => {
+      const matches = data.messages.filter(
+        (message) =>
+          message.role === "assistant" &&
+          message.runtimeChat?.messageKind === "response" &&
+          message.runtimeChat.execution.runtimeSessionId ===
+            session.sessionId &&
+          message.runtimeChat.execution.generation === session.generation,
+      );
+      if (matches.length !== 1) {
+        throw new StoreConflictError(
+          "Runtime session is not uniquely bound to this Ari conversation.",
+        );
+      }
+      const assistant = matches[0];
+      const runtimeChat = assistant.runtimeChat;
+      if (!runtimeChat || runtimeChat.messageKind !== "response") {
+        throw new StoreConflictError(
+          "Runtime cancellation response binding is invalid.",
+        );
+      }
+      const thread = required(
+        data.threads.find((item) => item.id === assistant.threadId),
+        "Thread",
+        assistant.threadId,
+      );
+      if (
+        (expectedThreadId !== undefined &&
+          thread.id !== expectedThreadId) ||
+        (expectedResponseId !== undefined &&
+          runtimeChat.responseId !== expectedResponseId) ||
+        !runtimeSessionMatchesBinding(session, runtimeChat.execution, {
+          projectId: thread.projectId,
+          threadId: thread.id,
+        })
+      ) {
+        throw new StoreConflictError(
+          "Runtime cancellation provenance does not match the Ari conversation.",
+        );
+      }
+
+      const existing = runtimeChat.cancellation;
+      if (existing) {
+        if (
+          existing.runtimeSessionId !== session.sessionId ||
+          existing.generation !== session.generation ||
+          existing.assistantMessageId !== assistant.id ||
+          existing.agentSessionId !== session.agentSessionId
+        ) {
+          throw new StoreConflictError(
+            "Runtime cancellation reservation ownership is ambiguous.",
+          );
+        }
+        return {
+          intent: existing,
+          binding: runtimeChat.execution,
+          threadId: thread.id,
+          projectId: thread.projectId,
+          responseId: runtimeChat.responseId,
+          replayed: true,
+        };
+      }
+      if (!session.agentSessionId) {
+        throw new StoreConflictError(
+          "Runtime cancellation Agent session provenance is missing.",
+        );
+      }
+      if (
+        assistant.status !== "pending" &&
+        assistant.status !== "streaming"
+      ) {
+        throw new StoreConflictError(
+          "Runtime cancellation requires an active Ari response.",
+        );
+      }
+
+      // The callback sees a detached value but executes while the Store's
+      // serial mutation is held. It cannot mutate the value that will commit.
+      const selection = assertPolicy(
+        structuredClone(data),
+        structuredClone(runtimeChat.execution),
+      );
+      if (
+        selection.currentAgentDefinitionId !==
+          data.agentSessions.find(
+            (item) => item.id === session.agentSessionId,
+          )?.agentDefinitionId ||
+        selection.currentAgentDefinitionRevision !==
+          data.agentSessions.find(
+            (item) => item.id === session.agentSessionId,
+          )?.agentDefinitionRevision
+      ) {
+        throw new StoreConflictError(
+          "Runtime cancellation captured Agent revision changed before reservation.",
+        );
+      }
+      const reservedAt = isoNow();
+      const intentBase = {
+        schemaVersion: 1 as const,
+        intentId: runtimeCancellationIntentId(
+          session.sessionId,
+          session.generation,
+        ),
+        runtimeSessionId: session.sessionId,
+        generation: session.generation,
+        expectedHostSessionVersion: session.version,
+        agentSessionId: session.agentSessionId,
+        assistantMessageId: assistant.id,
+        currentAgentDefinitionId:
+          selection.currentAgentDefinitionId,
+        currentAgentDefinitionRevision:
+          selection.currentAgentDefinitionRevision,
+        state: "reserved" as const,
+        reservedAt,
+      };
+      const intent: RuntimeChatCancellationIntent = {
+        ...intentBase,
+        policyProofHash: runtimeCancellationPolicyProofHash(
+          data,
+          assistant,
+          intentBase,
+        ),
+      };
+      assistant.runtimeChat = {
+        ...runtimeChat,
+        cancellation: intent,
+      };
+      assistant.updatedAt = reservedAt;
+      return {
+        intent,
+        binding: runtimeChat.execution,
+        threadId: thread.id,
+        projectId: thread.projectId,
+        responseId: runtimeChat.responseId,
+        replayed: false,
+      };
+    });
+  }
+
+  /**
+   * Records that the next side effect may have reached Agent Host. From this
+   * point an ambiguous transport error must retain the policy freeze and retry
+   * the same Host idempotency key.
+   */
+  async markRuntimeCancellationDispatched(
+    input: RuntimeCancellationIntentMutationInput,
+  ): Promise<RuntimeCancellationIntentMutationResult> {
+    assertRuntimeCancellationIntentMutationInput(input);
+    const request = structuredClone(input);
+    return this.mutate((data) => {
+      const { assistant, intent } = requiredRuntimeCancellationIntent(
+        data,
+        request,
+      );
+      if (intent.state === "applied" || intent.state === "dispatched") {
+        return { intent, replayed: true };
+      }
+      const dispatchedAt = isoNow();
+      const dispatched: RuntimeChatCancellationIntent = {
+        ...intent,
+        state: "dispatched",
+        dispatchedAt,
+      };
+      assistant.runtimeChat = {
+        ...assistant.runtimeChat!,
+        cancellation: dispatched,
+      };
+      assistant.updatedAt = dispatchedAt;
+      return { intent: dispatched, replayed: false };
+    }, {
+      runtimeCancellationIntentId: request.intentId,
+    });
+  }
+
+  /**
+   * Completes the Ari half only after the exact Host result has been rejoined
+   * to the reserved conversation. Replays are no-ops.
+   */
+  async finalizeRuntimeCancellation(
+    input: RuntimeCancellationIntentMutationInput & {
+      hostSession: RuntimeSessionRecordDto;
+    },
+  ): Promise<RuntimeCancellationIntentMutationResult> {
+    assertRuntimeCancellationIntentMutationInput(input);
+    const hostSession = runtimeSessionRecordSchema.parse(
+      structuredClone(input.hostSession),
+    );
+    const request = structuredClone(input);
+    return this.mutate((data) => {
+      const { assistant, intent } = requiredRuntimeCancellationIntent(
+        data,
+        request,
+      );
+      const runtimeChat = assistant.runtimeChat!;
+      const thread = required(
+        data.threads.find((item) => item.id === assistant.threadId),
+        "Thread",
+        assistant.threadId,
+      );
+      if (
+        hostSession.version < intent.expectedHostSessionVersion ||
+        (
+          hostSession.state !== "cancelling" &&
+          hostSession.state !== "cancelled" &&
+          hostSession.state !== "completed" &&
+          hostSession.state !== "failed" &&
+          hostSession.state !== "interrupted"
+        ) ||
+        !runtimeSessionMatchesBinding(hostSession, runtimeChat.execution, {
+          projectId: thread.projectId,
+          threadId: thread.id,
+        })
+      ) {
+        throw new StoreConflictError(
+          "Agent Host cancellation result does not match the reserved conversation.",
+        );
+      }
+      if (intent.state === "applied") {
+        return { intent, replayed: true };
+      }
+      if (intent.state !== "dispatched") {
+        throw new StoreConflictError(
+          "Runtime cancellation was not durably marked as dispatched.",
+        );
+      }
+      const appliedAt = isoNow();
+      const applied: RuntimeChatCancellationIntent = {
+        ...intent,
+        state: "applied",
+        appliedAt,
+      };
+      assistant.runtimeChat = {
+        ...runtimeChat,
+        cancellation: applied,
+      };
+      assistant.updatedAt = appliedAt;
+      return { intent: applied, replayed: false };
+    }, {
+      runtimeCancellationIntentId: request.intentId,
+    });
+  }
+
+  /**
+   * Releases a reservation only before a Host call could have started.
+   * Once dispatched, even a Host conflict is ambiguous with a concurrent or
+   * replayed command and must retain the durable fence.
+   */
+  async rollbackRuntimeCancellation(
+    input: RuntimeCancellationIntentMutationInput & {
+      reason: "pre-dispatch";
+    },
+  ): Promise<RuntimeCancellationIntentMutationResult> {
+    assertRuntimeCancellationIntentMutationInput(input);
+    if (input.reason !== "pre-dispatch") {
+      throw new StoreValidationError(
+        "Runtime cancellation rollback reason is invalid.",
+      );
+    }
+    const request = structuredClone(input);
+    return this.mutate((data) => {
+      const located = findRuntimeCancellationIntent(data, request);
+      if (!located) {
+        return { replayed: true, rolledBack: false };
+      }
+      const { assistant, intent } = located;
+      if (intent.state === "applied" || intent.state === "dispatched") {
+        throw new StoreConflictError(
+          "Runtime cancellation can no longer be rolled back safely.",
+        );
+      }
+      const runtimeChat = { ...assistant.runtimeChat! };
+      delete runtimeChat.cancellation;
+      assistant.runtimeChat = runtimeChat;
+      assistant.updatedAt = isoNow();
+      return { replayed: false, rolledBack: true };
+    }, {
+      runtimeCancellationIntentId: request.intentId,
+    });
+  }
+
+  /**
+   * Returns bounded, non-secret recovery work for Runtime cancellations whose
+   * Web-side CAS has not yet joined an exact Host or terminal result.
+   *
+   * The returned values are detached snapshots. Prompt text, absolute
+   * workspace paths, credentials and Host lease ownership are never included.
+   * The optional exclusive cursor rotates after its sort key and wraps once,
+   * allowing a bounded worker to advance past a permanently failing item.
+   */
+  async listPendingRuntimeCancellations(
+    limit = 100,
+    after?: RuntimeCancellationRecoveryCursor,
+  ): Promise<PendingRuntimeCancellation[]> {
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 1_000 ||
+      (after !== undefined &&
+        (!isRecord(after) ||
+          !hasExactKeys(after, new Set(["reservedAt", "intentId"])) ||
+          typeof after.reservedAt !== "string" ||
+          after.reservedAt.length < 20 ||
+          after.reservedAt.length > 40 ||
+          !Number.isFinite(Date.parse(after.reservedAt)) ||
+          typeof after.intentId !== "string" ||
+          !RUNTIME_CHAT_IDENTIFIER.test(after.intentId)))
+    ) {
+      throw new StoreValidationError(
+        "Runtime cancellation recovery page is invalid.",
+      );
+    }
+    const data = await this.snapshot();
+    const pending = data.messages
+      .flatMap((assistant): PendingRuntimeCancellation[] => {
+        const runtimeChat = assistant.runtimeChat;
+        const intent = runtimeChat?.cancellation;
+        if (
+          assistant.role !== "assistant" ||
+          runtimeChat?.messageKind !== "response" ||
+          !intent ||
+          intent.state === "applied"
+        ) {
+          return [];
+        }
+        const thread = data.threads.find(
+          (item) => item.id === assistant.threadId,
+        );
+        if (!thread) {
+          throw new StoreCorruptError(
+            "Runtime cancellation recovery scope is missing.",
+          );
+        }
+        return [{
+          intent: structuredClone(intent),
+          binding: structuredClone(runtimeChat.execution),
+          threadId: thread.id,
+          projectId: thread.projectId,
+          responseId: runtimeChat.responseId,
+        }];
+      })
+      .sort(
+        (left, right) =>
+          left.intent.reservedAt.localeCompare(right.intent.reservedAt) ||
+          left.intent.intentId.localeCompare(right.intent.intentId),
+        );
+    if (!after || pending.length === 0) {
+      return pending.slice(0, limit);
+    }
+
+    const startIndex = pending.findIndex(
+      (item) =>
+        item.intent.reservedAt.localeCompare(after.reservedAt) > 0 ||
+        (item.intent.reservedAt === after.reservedAt &&
+          item.intent.intentId.localeCompare(after.intentId) > 0),
+    );
+    const wrappedStart = startIndex === -1 ? 0 : startIndex;
+    return [
+      ...pending.slice(wrappedStart),
+      ...pending.slice(0, wrappedStart),
+    ].slice(0, limit);
+  }
+
+  async beginChat(input: BeginChatInput): Promise<BeginChatResult> {
+    if (
+      typeof input.userContent !== "string" ||
+      !input.userContent.trim() ||
+      Buffer.byteLength(input.userContent, "utf8") > 4 * 1024 * 1024 ||
+      (input.responseId !== undefined &&
+        !RUNTIME_CHAT_IDENTIFIER.test(input.responseId))
+    ) {
+      throw new StoreValidationError("Chat request is invalid.");
+    }
+    return this.mutate((data) => {
+      const thread = required(
+        data.threads.find((item) => item.id === input.threadId),
+        "Thread",
+        input.threadId,
+      );
+      if (thread.mode !== "chat" || thread.status !== "active") {
+        throw new StoreConflictError(
+          "Chat can only start in an active Chat thread.",
+        );
+      }
+      if (
+        data.messages.some(
+          (message) =>
+            message.threadId === thread.id &&
+            message.role === "assistant" &&
+            (message.status === "pending" ||
+              message.status === "streaming"),
+        )
+      ) {
+        throw new StoreConflictError(
+          "This Chat thread already has an active response.",
+        );
+      }
+      const now = isoNow();
+      const userMessage: Message = {
+        id: randomUUID(),
+        threadId: thread.id,
+        role: "user",
+        content: input.userContent,
+        status: "completed",
+        createdAt: now,
+        updatedAt: now,
+      };
+      const assistantMessage: Message = {
+        id: randomUUID(),
+        threadId: thread.id,
+        role: "assistant",
+        content: "",
+        status: "pending",
+        ...((input.assistantMetadata || input.responseId)
+          ? {
+              metadata: {
+                ...(input.assistantMetadata ?? {}),
+                ...(input.responseId
+                  ? { responseId: input.responseId }
+                  : {}),
+              },
+            }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      data.messages.push(userMessage, assistantMessage);
+      thread.updatedAt = now;
+      thread.lastMessageAt = now;
+      touchProject(data, thread.projectId, now);
+      return { userMessage, assistantMessage };
+    });
+  }
+
+  async reconcileRuntimeChatTerminal(
+    input: ReconcileRuntimeChatTerminalInput,
+  ): Promise<ReconcileRuntimeChatTerminalResult> {
+    if (
+      input.schemaVersion !== 1 ||
+      (input.binding.schemaVersion !== 1 &&
+        input.binding.schemaVersion !== 2) ||
+      input.terminal.schemaVersion !== 1
+    ) {
+      throw new StoreConflictError(
+        "Runtime Chat reconciliation version does not match.",
+      );
+    }
+    if (
+      !RUNTIME_CHAT_IDENTIFIER.test(input.outboxEventId) ||
+      !isPositiveSafeInteger(input.terminalSessionVersion)
+    ) {
+      throw new StoreValidationError(
+        "Runtime Chat terminal event binding is invalid.",
+      );
+    }
+    assertRuntimeChatExecutionBinding(input.binding, "input");
+    assertRuntimeChatTerminalInput(input.terminal);
+
+    return this.mutate((data) => {
+      const eventOwner = data.messages.find(
+        (message) =>
+          message.runtimeChat?.messageKind === "response" &&
+          message.runtimeChat.terminal?.outboxEventId === input.outboxEventId,
+      );
+      if (
+        eventOwner?.runtimeChat &&
+        (eventOwner.runtimeChat.execution.runtimeSessionId !==
+          input.binding.runtimeSessionId ||
+          eventOwner.runtimeChat.execution.generation !==
+            input.binding.generation)
+      ) {
+        throw new StoreConflictError(
+          "Runtime Chat terminal event is already bound to another session.",
+        );
+      }
+      const matchingResponses = data.messages.filter(
+        (message) =>
+          message.runtimeChat?.messageKind === "response" &&
+          message.runtimeChat.execution.runtimeSessionId ===
+            input.binding.runtimeSessionId &&
+          message.runtimeChat.execution.generation ===
+            input.binding.generation,
+      );
+      if (!matchingResponses.length) {
+        throw new StoreNotFoundError(
+          "Runtime Chat session",
+          `${input.binding.runtimeSessionId}:${input.binding.generation}`,
+        );
+      }
+      if (matchingResponses.length !== 1) {
+        throw new StoreConflictError(
+          "Runtime Chat session generation binding is ambiguous.",
+        );
+      }
+      const responseId = matchingResponses[0].runtimeChat!.responseId;
+      const messages = runtimeChatMessages(data, responseId);
+      const pair = replayedRuntimeChatStart(messages, {
+        threadId: messages[0]?.threadId ?? "",
+        responseId,
+        userContent:
+          messages.find((message) => message.role === "user")?.content ?? "",
+        binding: input.binding,
+      });
+      const assistant = pair.assistantMessage;
+      const runtimeChat = assistant.runtimeChat;
+      if (!runtimeChat || runtimeChat.messageKind !== "response") {
+        throw new StoreConflictError(
+          "Runtime Chat response binding does not match.",
+        );
+      }
+      if (
+        runtimeChat.cancellation &&
+        input.terminalSessionVersion <
+          runtimeChat.cancellation.expectedHostSessionVersion
+      ) {
+        throw new StoreConflictError(
+          "Runtime Chat terminal version precedes the dispatched cancellation.",
+        );
+      }
+      const authorizedSession =
+        input.binding.schemaVersion === 2
+          ? requiredAuthorizedAgentSession(
+              data,
+              input.binding,
+              assistant.threadId,
+              responseId,
+            )
+          : undefined;
+
+      const existingUsage = runtimeChatUsage(
+        data,
+        responseId,
+        assistant.id,
+      );
+      if (runtimeChat.terminal) {
+        if (
+          !sameRuntimeChatTerminal(
+            assistant,
+            runtimeChat.terminal,
+            existingUsage,
+            input.terminal,
+            input.outboxEventId,
+            input.terminalSessionVersion,
+          )
+        ) {
+          throw new StoreConflictError(
+            "Runtime Chat terminal replay does not match.",
+          );
+        }
+        if (
+          authorizedSession &&
+          (authorizedSession.state !== input.terminal.state ||
+            authorizedSession.completedAt === undefined)
+        ) {
+          throw new StoreConflictError(
+            "Authorized Runtime Chat Agent session terminal replay does not match.",
+          );
+        }
+        const terminalObservedAt = isoNow();
+        const cancellation = runtimeCancellationAppliedAtTerminal(
+          runtimeChat.cancellation,
+          terminalObservedAt,
+        );
+        if (
+          cancellation &&
+          cancellation !== runtimeChat.cancellation
+        ) {
+          assistant.runtimeChat = {
+            ...runtimeChat,
+            cancellation,
+          };
+          assistant.updatedAt = terminalObservedAt;
+        }
+        return {
+          assistantMessage: assistant,
+          ...(existingUsage ? { usage: existingUsage } : {}),
+          replayed: true,
+        };
+      }
+      if (
+        assistant.status !== "pending" &&
+        assistant.status !== "streaming"
+      ) {
+        throw new StoreConflictError(
+          "Runtime Chat response is not pending reconciliation.",
+        );
+      }
+      if (
+        authorizedSession &&
+        authorizedSession.state !== "created" &&
+        authorizedSession.state !== "running" &&
+        authorizedSession.state !== "waiting"
+      ) {
+        throw new StoreConflictError(
+          "Authorized Runtime Chat Agent session is not active.",
+        );
+      }
+
+      const now = isoNow();
+      const usage = completeRuntimeUsage(input.terminal.usage);
+      const usageRuntimeChat: RuntimeChatUsageBinding = {
+        schemaVersion: 1,
+        responseId,
+        runtimeSessionId: input.binding.runtimeSessionId,
+        generation: input.binding.generation,
+        assistantMessageId: assistant.id,
+      };
+      const usageEntry: UsageEntry = {
+        id: randomUUID(),
+        provider: input.binding.providerId,
+        model: input.binding.resolvedModel,
+        threadId: assistant.threadId,
+        ...(usage
+          ? {
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              totalTokens: usage.totalTokens,
+            }
+          : {}),
+        source: usage ? "cli_reported" : "unavailable",
+        costSource: "unavailable",
+        runtimeChat: usageRuntimeChat,
+        createdAt: now,
+      };
+      data.usageEntries.push(usageEntry);
+
+      const terminalRecord = {
+        schemaVersion: 1 as const,
+        outboxEventId: input.outboxEventId,
+        terminalSessionVersion: input.terminalSessionVersion,
+        state: input.terminal.state,
+        usage: structuredClone(input.terminal.usage),
+        usageRecorded: true as const,
+        ...(input.terminal.state === "failed"
+          ? { failureCode: input.terminal.failureCode }
+          : {}),
+      };
+      assistant.runtimeChat = {
+        ...runtimeChat,
+        ...(runtimeChat.cancellation
+          ? {
+              cancellation: runtimeCancellationAppliedAtTerminal(
+                runtimeChat.cancellation,
+                now,
+              ),
+            }
+          : {}),
+        terminal: terminalRecord,
+      };
+      assistant.updatedAt = now;
+      assistant.provider = input.binding.providerId;
+      assistant.model = input.binding.resolvedModel;
+      applyRuntimeTerminalMessage(assistant, input.terminal);
+      if (authorizedSession) {
+        authorizedSession.state = input.terminal.state;
+        authorizedSession.completedAt = now;
+        authorizedSession.updatedAt = now;
+        authorizedSession.revision += 1;
+      }
+      const thread = required(
+        data.threads.find((item) => item.id === assistant.threadId),
+        "Thread",
+        assistant.threadId,
+      );
+      thread.updatedAt = now;
+      thread.lastMessageAt = now;
+      touchProject(data, thread.projectId, now);
+
+      return {
+        assistantMessage: assistant,
+        usage: usageEntry,
+        replayed: false,
+      };
+    }, {
+      runtimeCancellationTerminal: {
+        runtimeSessionId: input.binding.runtimeSessionId,
+        generation: input.binding.generation,
+      },
+    });
+  }
+
   async appendMessage(input: MessageCreate): Promise<Message> {
+    if (Object.hasOwn(input, "runtimeChat")) {
+      throw new StoreValidationError(
+        "Runtime Chat bindings can only be created by beginRuntimeChat.",
+      );
+    }
     const now = isoNow();
     return this.mutate((data) => {
       const thread = required(data.threads.find((item) => item.id === input.threadId), "Thread", input.threadId);
+      if (
+        input.role === "assistant" &&
+        (input.status === "pending" ||
+          input.status === "streaming") &&
+        data.messages.some(
+          (message) =>
+            message.threadId === thread.id &&
+            message.role === "assistant" &&
+            (message.status === "pending" ||
+              message.status === "streaming"),
+        )
+      ) {
+        throw new StoreConflictError(
+          "This Chat thread already has an active response.",
+        );
+      }
       const message: Message = {
         id: randomUUID(),
         threadId: input.threadId,
@@ -543,13 +1864,86 @@ export class AriJsonStore {
   async updateMessage(id: string, patch: MessageUpdate): Promise<Message> {
     return this.mutate((data) => {
       const message = required(data.messages.find((item) => item.id === id), "Message", id);
+      if (message.runtimeChat) {
+        throw new StoreConflictError(
+          "A Runtime Chat message can only be changed by its dedicated runtime contract.",
+        );
+      }
       Object.assign(message, patch, { updatedAt: isoNow() });
       return message;
     });
   }
 
+  async settleChatResponse(
+    input: SettleChatResponseInput,
+  ): Promise<Message> {
+    if (
+      input.responseId !== undefined &&
+      !RUNTIME_CHAT_IDENTIFIER.test(input.responseId)
+    ) {
+      throw new StoreValidationError("Chat response identity is invalid.");
+    }
+    return this.mutate((data) => {
+      const message = required(
+        data.messages.find((item) => item.id === input.messageId),
+        "Message",
+        input.messageId,
+      );
+      if (
+        message.metadata &&
+        Object.hasOwn(message.metadata, "responseId") &&
+        (typeof message.metadata.responseId !== "string" ||
+          !RUNTIME_CHAT_IDENTIFIER.test(message.metadata.responseId))
+      ) {
+        throw new StoreConflictError(
+          "Chat response identity is not valid for settlement.",
+        );
+      }
+      const storedResponseId = legacyChatResponseId(message);
+      if (
+        message.role !== "assistant" ||
+        message.runtimeChat ||
+        (message.status !== "pending" && message.status !== "streaming") ||
+        storedResponseId !== input.responseId
+      ) {
+        throw new StoreConflictError(
+          "Chat response state or identity changed before settlement.",
+        );
+      }
+      const now = isoNow();
+      message.content = input.content;
+      message.status = input.status;
+      message.provider = input.provider;
+      message.model = input.model;
+      message.error = input.error;
+      message.metadata = input.metadata
+        ? structuredClone(input.metadata)
+        : undefined;
+      message.updatedAt = now;
+      const thread = required(
+        data.threads.find((item) => item.id === message.threadId),
+        "Thread",
+        message.threadId,
+      );
+      thread.updatedAt = now;
+      thread.lastMessageAt = now;
+      touchProject(data, thread.projectId, now);
+      return message;
+    });
+  }
+
   async deleteMessage(id: string): Promise<void> {
-    await this.removeById("Message", id, (data) => data.messages);
+    await this.mutate((data) => {
+      const index = data.messages.findIndex((message) => message.id === id);
+      if (index < 0) throw new StoreNotFoundError("Message", id);
+      if (data.messages[index].runtimeChat) {
+        throw new StoreConflictError(
+          "A Runtime Chat message cannot be deleted independently.",
+        );
+      }
+      data.messages.splice(index, 1);
+      return undefined;
+    });
   }
 
   async createRun(input: RunCreate): Promise<WorkRun> {
@@ -639,8 +2033,17 @@ export class AriJsonStore {
       attempt: input.attempt ?? 0,
       ...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
       ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.agentDefinitionId
+        ? { agentDefinitionId: input.agentDefinitionId }
+        : {}),
+      ...(input.agentDefinitionRevision !== undefined
+        ? { agentDefinitionRevision: input.agentDefinitionRevision }
+        : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.model ? { model: input.model } : {}),
+      ...(input.reasoningEffort
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
       ...(input.result ? { result: input.result } : {}),
       ...(input.error ? { error: input.error } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
@@ -686,7 +2089,19 @@ export class AriJsonStore {
   }
 
   async appendUsage(input: UsageCreate): Promise<UsageEntry> {
-    const entry: UsageEntry = { id: randomUUID(), createdAt: isoNow(), ...input };
+    if (!isRecord(input)) {
+      throw new StoreValidationError("Usage input must be an object.");
+    }
+    if (Object.hasOwn(input, "runtimeChat")) {
+      throw new StoreValidationError(
+        "Runtime Chat usage can only be created by terminal reconciliation.",
+      );
+    }
+    if (!hasOnlyKeys(input, USAGE_CREATE_KEYS)) {
+      throw new StoreValidationError("Usage input contains unsupported fields.");
+    }
+    assertUsageCreate(input);
+    const entry: UsageEntry = { ...input, id: randomUUID(), createdAt: isoNow() };
     return this.mutate((data) => {
       data.usageEntries.push(entry);
       return entry;
@@ -708,6 +2123,7 @@ export class AriJsonStore {
     const data = await this.snapshot();
     return structuredClone({
       providerConnections: data.providerConnections,
+      forgeConnections: data.forgeConnections,
       modelProfiles: data.modelProfiles,
       runtimeProfiles: data.runtimeProfiles,
       agentDefinitions: data.agentDefinitions,
@@ -737,8 +2153,13 @@ export class AriJsonStore {
       const current = data.workspaceBindings.filter(
         (item) => item.projectId === project.id && item.enabled,
       );
-      if (current.length && !input.replace) {
-        throw new StoreConflictError("This project already has an active workspace binding.");
+      const sameKind = current.filter(
+        (item) => item.kind === input.binding.kind,
+      );
+      if (sameKind.length && !input.replace) {
+        throw new StoreConflictError(
+          `This project already has an active '${input.binding.kind}' workspace binding.`,
+        );
       }
       const projectRunIds = new Set(
         data.runs.filter((run) => run.projectId === project.id).map((run) => run.id),
@@ -748,7 +2169,16 @@ export class AriJsonStore {
         projectRunIds,
         "A project with active Work cannot change its workspace binding.",
       );
-      for (const existing of current) {
+      assertNoActiveRuntimeChats(
+        data,
+        new Set(
+          data.threads
+            .filter((thread) => thread.projectId === project.id)
+            .map((thread) => thread.id),
+        ),
+        "A project with an active Runtime Chat cannot change its workspace binding.",
+      );
+      for (const existing of sameKind) {
         const fromRevision = existing.revision;
         existing.enabled = false;
         existing.revision += 1;
@@ -831,29 +2261,61 @@ export class AriJsonStore {
     });
   }
 
-  private async mutate<T>(mutation: (data: AriStoreData) => T | Promise<T>): Promise<T> {
+  private async mutate<T>(
+    mutation: (data: AriStoreData) => T | Promise<T>,
+    options: StoreMutationOptions = {},
+  ): Promise<T> {
     await this.initialize();
-    return this.serial(async () => {
-      const data = await this.readCurrentData();
+    return this.serial(() => this.withWriteLock(async (lock) => {
+      const loaded = await this.loadFromDisk();
+      if (loaded.migrated) {
+        throw new StoreCorruptError(
+          "Ari data requires migration. Reinitialize before writing it.",
+        );
+      }
+      const data = loaded.data;
+      const cancellationGuards =
+        activeRuntimeCancellationGuards(data);
+      const compatibilityBackupRequired =
+        options.compatibilityBackup?.when(data) ?? false;
       const result = await mutation(data);
-      validateData(data);
-      await this.writeAtomic(data);
+      assertRuntimeCancellationGuards(
+        data,
+        cancellationGuards,
+        options.runtimeCancellationIntentId,
+        options.runtimeCancellationTerminal,
+      );
+      validateAriStoreData(data);
+      if (compatibilityBackupRequired && options.compatibilityBackup) {
+        const backupPath =
+          `${this.filePath}.${options.compatibilityBackup.label}-backup-` +
+          `${backupTimestamp()}-${randomUUID()}.json`;
+        await writeFile(backupPath, loaded.source, {
+          encoding: "utf8",
+          flag: "wx",
+        });
+        this.lastCompatibilityBackupPath = backupPath;
+      }
+      await this.writeAtomic(data, lock);
       return structuredClone(result);
-    });
+    }));
+  }
+
+  private async withWriteLock<T>(
+    operation: (lock: OfflineMaintenanceLock) => Promise<T>,
+  ): Promise<T> {
+    const lock = acquireOfflineMaintenanceLock(this.filePath);
+    try {
+      return await operation(lock);
+    } finally {
+      releaseOfflineMaintenanceLock(lock);
+    }
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.queue.then(operation, operation);
     this.queue = next.then(() => undefined, () => undefined);
     return next;
-  }
-
-  private async readCurrentData(): Promise<AriStoreData> {
-    const loaded = await this.loadFromDisk();
-    if (loaded.migrated) {
-      throw new StoreCorruptError("Ari data requires migration. Reinitialize before writing it.");
-    }
-    return loaded.data;
   }
 
   private async loadFromDisk(): Promise<LoadedStoreData> {
@@ -865,16 +2327,51 @@ export class AriJsonStore {
       throw new StoreCorruptError(`Ari data at '${this.filePath}' is not valid JSON.`, cause);
     }
     const migrated = migrateStoreData(parsed);
-    validateData(migrated.data);
+    validateAriStoreData(migrated.data);
     return { ...migrated, source };
   }
 
-  private async writeAtomic(data: AriStoreData): Promise<void> {
+  private async writeAtomic(
+    data: AriStoreData,
+    lock?: OfflineMaintenanceLock,
+  ): Promise<void> {
     const tempPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+    let replacementClaim: OfflineMaintenanceReplacementClaim | undefined;
     try {
+      if (lock) {
+        replacementClaim = authorizeOfflineMaintenanceReplacement(
+          lock,
+          this.filePath,
+          tempPath,
+        );
+      }
       await renameWithRetry(tempPath, this.filePath);
+      if (replacementClaim) {
+        const claimToCommit = replacementClaim;
+        // commit is deliberately one-shot even when its final validation
+        // fails, so it must never be cancelled or reused afterward.
+        replacementClaim = undefined;
+        commitOfflineMaintenanceReplacement(
+          claimToCommit,
+          this.filePath,
+        );
+      }
     } catch (cause) {
+      if (replacementClaim) {
+        try {
+          cancelOfflineMaintenanceReplacement(
+            replacementClaim,
+            this.filePath,
+          );
+          replacementClaim = undefined;
+        } catch (cancelCause) {
+          throw new Error(
+            `Could not safely cancel Ari data replacement for '${this.filePath}'.`,
+            { cause: cancelCause },
+          );
+        }
+      }
       await unlink(tempPath).catch(() => undefined);
       throw new Error(`Could not atomically replace Ari data file '${this.filePath}'.`, { cause });
     }
@@ -888,12 +2385,6 @@ export class StoreNotFoundError extends Error {
   }
 }
 
-export class StoreConflictError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "StoreConflictError";
-  }
-}
 
 export class StoreValidationError extends Error {
   constructor(message: string) {
@@ -902,19 +2393,13 @@ export class StoreValidationError extends Error {
   }
 }
 
-export class StoreCorruptError extends Error {
-  constructor(message: string, cause?: unknown) {
-    super(message, { cause });
-    this.name = "StoreCorruptError";
-  }
-}
 
 export const store = new AriJsonStore();
 
 interface MigratedStoreData {
   data: AriStoreData;
   migrated: boolean;
-  sourceVersion: 1 | 2 | 3;
+  sourceVersion: 1 | 2 | 3 | 4;
 }
 
 interface LoadedStoreData extends MigratedStoreData {
@@ -923,8 +2408,19 @@ interface LoadedStoreData extends MigratedStoreData {
 
 function migrateStoreData(value: unknown): MigratedStoreData {
   if (!isRecord(value)) throw new StoreCorruptError("Unsupported or missing Ari data version.");
+  if (value.version === 4) {
+    return { data: value as unknown as AriStoreData, migrated: false, sourceVersion: 4 };
+  }
   if (value.version === 3) {
-    return { data: value as unknown as AriStoreData, migrated: false, sourceVersion: 3 };
+    return {
+      data: {
+        ...value,
+        version: 4,
+        forgeConnections: [],
+      } as unknown as AriStoreData,
+      migrated: true,
+      sourceVersion: 3,
+    };
   }
   if (value.version !== 1 && value.version !== 2) {
     throw new StoreCorruptError("Unsupported Ari data version.");
@@ -952,9 +2448,10 @@ function migrateStoreData(value: unknown): MigratedStoreData {
   return {
     data: {
       ...legacy,
-      version: 3,
+      version: 4,
       runs,
       providerConnections: [],
+      forgeConnections: [],
       modelProfiles: [],
       runtimeProfiles: [],
       agentDefinitions: [],
@@ -1010,252 +2507,10 @@ function migrateVersionOne(value: Record<string, unknown>): Record<string, unkno
   };
 }
 
-function validateData(value: unknown): asserts value is AriStoreData {
-  if (!isRecord(value) || value.version !== 3) {
-    throw new StoreCorruptError("Unsupported or missing Ari data version.");
-  }
-  const arrays = [
-    "projects",
-    "threads",
-    "messages",
-    "runs",
-    "runTasks",
-    "runEvents",
-    "usageEntries",
-    "providerStatuses",
-  ] as const;
-  for (const field of arrays) requiredArray(value, field);
-  const data = value as unknown as AriStoreData;
-  validateSettings(data.settings);
-  const registry = registryCollectionsSchema.safeParse(data);
-  if (!registry.success) {
-    throw new StoreCorruptError(`Ari registry data is invalid: ${registry.error.issues[0]?.message ?? "unknown error"}`);
-  }
-
-  const projectIds = new Set<string>();
-  let activeProjectCount = 0;
-  for (const item of data.projects) {
-    const project = requiredRecord(item, "project");
-    assertId(project.id, "project");
-    if (projectIds.has(project.id as string)) throw new StoreCorruptError("Duplicate project ID.");
-    projectIds.add(project.id as string);
-    if (project.status !== "active" && project.status !== "archived") {
-      throw new StoreCorruptError("Project status is invalid.");
-    }
-    if (project.status === "active") activeProjectCount += 1;
-  }
-  if (data.projects.length > 0 && activeProjectCount === 0) {
-    throw new StoreCorruptError("At least one active project is required.");
-  }
-
-  const threadIds = new Set<string>();
-  for (const item of data.threads) {
-    const thread = requiredRecord(item, "thread");
-    assertId(thread.id, "thread");
-    assertId(thread.projectId, "thread project");
-    if (!projectIds.has(thread.projectId as string)) throw new StoreCorruptError("Thread project is missing.");
-    if (threadIds.has(thread.id as string)) throw new StoreCorruptError("Duplicate thread ID.");
-    threadIds.add(thread.id as string);
-    if (thread.status !== "active" && thread.status !== "archived") {
-      throw new StoreCorruptError("Thread status is invalid.");
-    }
-    if (typeof thread.temporary !== "boolean") {
-      throw new StoreCorruptError("Thread temporary flag is invalid.");
-    }
-    if (thread.expiresAt !== undefined && typeof thread.expiresAt !== "string") {
-      throw new StoreCorruptError("Thread expiry is invalid.");
-    }
-  }
-
-  for (const item of data.messages) {
-    const message = requiredRecord(item, "message");
-    assertId(message.threadId, "message thread");
-    if (!threadIds.has(message.threadId as string)) throw new StoreCorruptError("Message thread is missing.");
-  }
-
-  const runIds = new Set<string>();
-  for (const item of data.runs) {
-    const run = requiredRecord(item, "run");
-    assertId(run.id, "run");
-    assertId(run.threadId, "run thread");
-    assertId(run.projectId, "run project");
-    if (!threadIds.has(run.threadId as string) || !projectIds.has(run.projectId as string)) {
-      throw new StoreCorruptError("Run reference is missing.");
-    }
-    const thread = data.threads.find((candidate) => candidate.id === run.threadId);
-    if (!thread || thread.projectId !== run.projectId) {
-      throw new StoreCorruptError("Run project and thread do not match.");
-    }
-    if (runIds.has(run.id as string)) throw new StoreCorruptError("Duplicate run ID.");
-    if (!executionSnapshotSchema.safeParse(run.executionSnapshot).success) {
-      throw new StoreCorruptError("Run execution snapshot is invalid.");
-    }
-    runIds.add(run.id as string);
-  }
-
-  const taskIds = new Set<string>();
-  for (const item of data.runTasks) {
-    const task = requiredRecord(item, "run task");
-    assertId(task.id, "run task");
-    assertId(task.runId, "run task run");
-    if (!runIds.has(task.runId as string)) throw new StoreCorruptError("Run task run is missing.");
-    if (taskIds.has(task.id as string)) throw new StoreCorruptError("Duplicate run task ID.");
-    taskIds.add(task.id as string);
-  }
-
-  for (const item of data.runEvents) {
-    const event = requiredRecord(item, "run event");
-    assertId(event.runId, "run event run");
-    if (!runIds.has(event.runId as string)) throw new StoreCorruptError("Run event run is missing.");
-  }
-
-  for (const item of data.usageEntries) {
-    const entry = requiredRecord(item, "usage entry");
-    if (entry.threadId !== undefined && (!isText(entry.threadId) || !threadIds.has(entry.threadId))) {
-      throw new StoreCorruptError("Usage thread reference is missing.");
-    }
-    if (entry.runId !== undefined && (!isText(entry.runId) || !runIds.has(entry.runId))) {
-      throw new StoreCorruptError("Usage run reference is missing.");
-    }
-    if (entry.taskId !== undefined && (!isText(entry.taskId) || !taskIds.has(entry.taskId))) {
-      throw new StoreCorruptError("Usage task reference is missing.");
-    }
-  }
-
-  validateRegistryReferences(data, { projectIds, runIds, taskIds });
-}
-
-function validateRegistryReferences(
-  data: AriStoreData,
-  references: {
-    projectIds: ReadonlySet<string>;
-    runIds: ReadonlySet<string>;
-    taskIds: ReadonlySet<string>;
-  },
-): void {
-  assertUniqueRegistryIds(data.providerConnections, "provider connection");
-  assertUniqueRegistryIds(data.modelProfiles, "model profile");
-  assertUniqueRegistryIds(data.runtimeProfiles, "runtime profile");
-  assertUniqueRegistryIds(data.agentDefinitions, "agent definition");
-  assertUniqueRegistryIds(data.agentSessions, "agent session");
-  assertUniqueRegistryIds(data.workspaceBindings, "workspace binding");
-  assertUniqueRegistryIds(data.registryEvents, "registry event");
-
-  const providerIds = new Set(data.providerConnections.map((item) => item.id));
-  const modelIds = new Set(data.modelProfiles.map((item) => item.id));
-  const runtimeIds = new Set(data.runtimeProfiles.map((item) => item.id));
-  const agentIds = new Set(data.agentDefinitions.map((item) => item.id));
-
-  for (const model of data.modelProfiles) {
-    if (model.providerConnectionId && !providerIds.has(model.providerConnectionId)) {
-      throw new StoreCorruptError("Model profile provider connection is missing.");
-    }
-    if (model.runtimeProfileId && !runtimeIds.has(model.runtimeProfileId)) {
-      throw new StoreCorruptError("Model profile runtime is missing.");
-    }
-  }
-  for (const agent of data.agentDefinitions) {
-    if (agent.runtimeSelector.allowedRuntimeIds.some((id) => !runtimeIds.has(id))) {
-      throw new StoreCorruptError("Agent definition runtime selector is invalid.");
-    }
-    if (agent.modelSelector.allowedModelIds.some((id) => !modelIds.has(id))) {
-      throw new StoreCorruptError("Agent definition model selector is invalid.");
-    }
-  }
-  for (const session of data.agentSessions) {
-    if (!references.projectIds.has(session.projectId) || !references.runIds.has(session.runId)) {
-      throw new StoreCorruptError("Agent session project or run is missing.");
-    }
-    if (session.taskId && !references.taskIds.has(session.taskId)) {
-      throw new StoreCorruptError("Agent session task is missing.");
-    }
-    if (!agentIds.has(session.agentDefinitionId) || !runtimeIds.has(session.runtimeProfileId)) {
-      throw new StoreCorruptError("Agent session definition or runtime is missing.");
-    }
-    if (session.modelProfileId && !modelIds.has(session.modelProfileId)) {
-      throw new StoreCorruptError("Agent session model is missing.");
-    }
-  }
-  for (const workspace of data.workspaceBindings) {
-    if (!references.projectIds.has(workspace.projectId)) {
-      throw new StoreCorruptError("Workspace binding project is missing.");
-    }
-  }
-}
-
-function assertUniqueRegistryIds(
-  records: RegistryCollections[keyof RegistryCollections],
-  label: string,
-): void {
-  const ids = new Set<string>();
-  for (const record of records) {
-    if (ids.has(record.id)) throw new StoreCorruptError(`Duplicate ${label} ID.`);
-    ids.add(record.id);
-  }
-}
 
 
-function validateSettings(value: unknown): asserts value is AriSettings {
-  if (!isRecord(value)) throw new StoreCorruptError("Ari settings are missing.");
-  if (value.theme !== "system" && value.theme !== "light" && value.theme !== "dark") {
-    throw new StoreCorruptError("Ari theme setting is invalid.");
-  }
-  if (value.language !== "ko-KR" && value.language !== "en-US") {
-    throw new StoreCorruptError("Ari language setting is invalid.");
-  }
-  if (!isText(value.timezone)) throw new StoreCorruptError("Ari timezone setting is invalid.");
-  const accessibility = requiredRecord(value.accessibility, "accessibility settings");
-  const routing = requiredRecord(value.routing, "routing settings");
-  const usage = requiredRecord(value.usage, "usage settings");
-  const dataControls = requiredRecord(value.dataControls, "data control settings");
-  if (
-    typeof accessibility.reducedMotion !== "boolean" ||
-    typeof accessibility.highContrast !== "boolean" ||
-    !["normal", "large", "larger"].includes(String(accessibility.fontScale))
-  ) {
-    throw new StoreCorruptError("Ari accessibility settings are invalid.");
-  }
-  if (
-    !["auto", "local-first", "fast", "deep"].includes(String(routing.profile)) ||
-    typeof routing.localOnly !== "boolean"
-  ) {
-    throw new StoreCorruptError("Ari routing settings are invalid.");
-  }
-  if (!isNonNegativeFiniteNumber(usage.monthlyCostWarningUsd)) {
-    throw new StoreCorruptError("Ari usage settings are invalid.");
-  }
-  if (
-    !Number.isInteger(dataControls.temporaryChatRetentionHours) ||
-    !isNonNegativeFiniteNumber(dataControls.temporaryChatRetentionHours) ||
-    dataControls.temporaryChatRetentionHours > 24 * 365
-  ) {
-    throw new StoreCorruptError("Ari temporary chat retention is invalid.");
-  }
-  if (
-    value.localTools !== undefined &&
-    (!isRecord(value.localTools) ||
-      !["ask", "auto", "full", "deny"].includes(String(value.localTools.systemInfo)))
-  ) {
-    throw new StoreCorruptError("Ari local tool settings are invalid.");
-  }
-  if (
-    value.modelSelection !== undefined &&
-    (!isRecord(value.modelSelection) ||
-      (value.modelSelection.providerId !== undefined && !isText(value.modelSelection.providerId)) ||
-      (value.modelSelection.model !== undefined && !isText(value.modelSelection.model)) ||
-      (value.modelSelection.reasoningEffort !== undefined &&
-        !["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(String(value.modelSelection.reasoningEffort))))
-  ) {
-    throw new StoreCorruptError("Ari model selection settings are invalid.");
-  }
-  if (
-    value.ui !== undefined &&
-    (!isRecord(value.ui) ||
-      (value.ui.lastActiveProjectId !== undefined && !isText(value.ui.lastActiveProjectId)))
-  ) {
-    throw new StoreCorruptError("Ari UI settings are invalid.");
-  }
-}
+
+
 
 function mergeSettings(current: AriSettings, patch: AriSettingsUpdate): AriSettings {
   const next: AriSettings = {
@@ -1297,6 +2552,27 @@ function assertNoActiveRuns(data: AriStoreData, runIds: ReadonlySet<string>, mes
   }
 }
 
+function hasActiveRuntimeChat(data: AriStoreData, threadId: string): boolean {
+  return data.messages.some(
+    (message) =>
+      message.threadId === threadId &&
+      message.role === "assistant" &&
+      message.runtimeChat?.messageKind === "response" &&
+      (message.status === "pending" || message.status === "streaming") &&
+      message.runtimeChat.terminal === undefined,
+  );
+}
+
+function assertNoActiveRuntimeChats(
+  data: AriStoreData,
+  threadIds: ReadonlySet<string>,
+  message: string,
+): void {
+  if ([...threadIds].some((threadId) => hasActiveRuntimeChat(data, threadId))) {
+    throw new StoreConflictError(message);
+  }
+}
+
 function isTerminalRun(run: WorkRun) {
   return (
     run.status === "completed" ||
@@ -1316,6 +2592,11 @@ function removeThreadCascade(data: AriStoreData, threadId: string, runIds?: Read
   data.runs = data.runs.filter((run) => !relatedRunIds.has(run.id));
   data.runTasks = data.runTasks.filter((task) => !relatedRunIds.has(task.runId));
   data.runEvents = data.runEvents.filter((event) => !relatedRunIds.has(event.runId));
+  data.agentSessions = data.agentSessions.filter((session) =>
+    session.schemaVersion === 1
+      ? !relatedRunIds.has(session.runId)
+      : session.threadId !== threadId,
+  );
   anonymizeUsage(data, new Set([threadId]), relatedRunIds, taskIds);
 }
 
@@ -1326,11 +2607,872 @@ function anonymizeUsage(
   taskIds: ReadonlySet<string> = new Set(),
 ) {
   for (const entry of data.usageEntries) {
-    if (entry.threadId && threadIds.has(entry.threadId)) entry.threadId = undefined;
+    if (entry.threadId && threadIds.has(entry.threadId)) {
+      entry.threadId = undefined;
+      entry.runtimeChat = undefined;
+    }
     if (entry.runId && runIds.has(entry.runId)) entry.runId = undefined;
     if (entry.taskId && taskIds.has(entry.taskId)) entry.taskId = undefined;
   }
 }
+
+const AUTHORIZED_RUNTIME_CHAT_MAX_PROMPT_BYTES = 1024 * 1024;
+const AUTHORIZED_RUNTIME_CHAT_INPUT_KEYS = new Set([
+  "threadId",
+  "responseId",
+  "userContent",
+  "authorization",
+  "execution",
+]);
+const AUTHORIZED_RUNTIME_CHAT_SELECTION_KEYS = new Set([
+  "agentDefinitionId",
+  "agentDefinitionRevision",
+  "runtimeProfileId",
+  "runtimeProfileRevision",
+  "modelProfileId",
+  "modelProfileRevision",
+  "workspaceBindingId",
+  "workspaceBindingRevision",
+]);
+const AUTHORIZED_RUNTIME_CHAT_ATTEMPT_KEYS = new Set([
+  "runtimeSessionId",
+  "generation",
+  "requestedReasoning",
+  "resolvedReasoning",
+  "promptHash",
+  "promptByteCount",
+]);
+const AUTHORIZED_RUNTIME_CHAT_ROLLBACK_KEYS = new Set([
+  "threadId",
+  "responseId",
+  "binding",
+]);
+
+function beginRuntimeChatMutation(
+  data: AriStoreData,
+  input: BeginRuntimeChatInput,
+): BeginRuntimeChatResult {
+  const existing = runtimeChatMessages(data, input.responseId);
+  if (existing.length) {
+    const replay = replayedRuntimeChatStart(existing, input);
+    return { ...replay, replayed: true };
+  }
+  if (
+    data.messages.some(
+      (message) =>
+        message.runtimeChat?.messageKind === "response" &&
+        message.runtimeChat.execution.runtimeSessionId ===
+          input.binding.runtimeSessionId &&
+        message.runtimeChat.execution.generation ===
+          input.binding.generation,
+    )
+  ) {
+    throw new StoreConflictError(
+      "Runtime Chat session generation is already bound to another response.",
+    );
+  }
+
+  const thread = required(
+    data.threads.find((item) => item.id === input.threadId),
+    "Thread",
+    input.threadId,
+  );
+  if (thread.mode !== "chat" || thread.status !== "active") {
+    throw new StoreConflictError(
+      "Runtime Chat can only start in an active Chat thread.",
+    );
+  }
+  if (
+    data.messages.some(
+      (message) =>
+        message.threadId === thread.id &&
+        message.role === "assistant" &&
+        (message.status === "pending" || message.status === "streaming"),
+    )
+  ) {
+    throw new StoreConflictError(
+      "This Chat thread already has an active response.",
+    );
+  }
+
+  const now = isoNow();
+  const userMessageId = randomUUID();
+  const assistantMessageId = randomUUID();
+  const userRuntimeChat: RuntimeChatMessageBinding = {
+    schemaVersion: 1,
+    responseId: input.responseId,
+    messageKind: "request",
+    counterpartMessageId: assistantMessageId,
+    execution: structuredClone(input.binding),
+  };
+  const assistantRuntimeChat: RuntimeChatMessageBinding = {
+    schemaVersion: 1,
+    responseId: input.responseId,
+    messageKind: "response",
+    counterpartMessageId: userMessageId,
+    execution: structuredClone(input.binding),
+  };
+  const userMessage: Message = {
+    id: userMessageId,
+    threadId: thread.id,
+    role: "user",
+    content: input.userContent,
+    status: "completed",
+    runtimeChat: userRuntimeChat,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const assistantMessage: Message = {
+    id: assistantMessageId,
+    threadId: thread.id,
+    role: "assistant",
+    content: "",
+    status: "pending",
+    provider: input.binding.providerId,
+    model: input.binding.resolvedModel,
+    runtimeChat: assistantRuntimeChat,
+    createdAt: now,
+    updatedAt: now,
+  };
+  data.messages.push(userMessage, assistantMessage);
+  thread.updatedAt = now;
+  thread.lastMessageAt = now;
+  touchProject(data, thread.projectId, now);
+  return { userMessage, assistantMessage, replayed: false };
+}
+
+function replayedAuthorizedRuntimeChatStart(
+  data: AriStoreData,
+  messages: readonly Message[],
+  input: BeginAuthorizedRuntimeChatInput,
+): BeginAuthorizedRuntimeChatResult {
+  const assistant = messages.find(
+    (message) => message.runtimeChat?.messageKind === "response",
+  );
+  const binding = assistant?.runtimeChat?.execution;
+  if (!binding || binding.schemaVersion !== 2) {
+    throw new StoreConflictError(
+      "Authorized Runtime Chat replay is not bound to an authorized session.",
+    );
+  }
+  const sessions = data.agentSessions.filter(
+    (session): session is ChatAgentSessionV2 =>
+      session.schemaVersion === 2 &&
+      session.id === binding.agentSessionId,
+  );
+  if (sessions.length !== 1) {
+    throw new StoreConflictError(
+      "Authorized Runtime Chat replay Agent session is ambiguous.",
+    );
+  }
+  const agentSession = sessions[0];
+  const expected = authorizedRuntimeChatBinding(
+    input,
+    agentSession,
+    runtimeProviderId(input.authorization.runtimeProfileId),
+    binding.resolvedModel,
+  );
+  const replay = replayedRuntimeChatStart(messages, {
+    threadId: input.threadId,
+    responseId: input.responseId,
+    userContent: input.userContent,
+    binding: expected,
+  });
+  if (
+    binding.requestedModel !== binding.resolvedModel ||
+    !authorizedAgentSessionMatchesBinding(
+      agentSession,
+      binding,
+      replay.assistantMessage.threadId,
+      input.responseId,
+    )
+  ) {
+    throw new StoreConflictError(
+      "Authorized Runtime Chat replay provenance does not match.",
+    );
+  }
+  return {
+    ...replay,
+    agentSession,
+    binding,
+    replayed: true,
+  };
+}
+
+function authorizedRuntimeChatBinding(
+  input: BeginAuthorizedRuntimeChatInput,
+  agentSession: ChatAgentSessionV2,
+  providerId: string,
+  modelId: string,
+): Extract<RuntimeChatExecutionBinding, { schemaVersion: 2 }> {
+  return {
+    schemaVersion: 2,
+    runtimeSessionId: input.execution.runtimeSessionId,
+    generation: input.execution.generation,
+    runtimeKind: "codex-cli",
+    runtimeProfileId: input.authorization.runtimeProfileId,
+    runtimeProfileRevision: input.authorization.runtimeProfileRevision,
+    modelProfileId: input.authorization.modelProfileId,
+    modelProfileRevision: input.authorization.modelProfileRevision,
+    workspaceBindingId: input.authorization.workspaceBindingId,
+    workspaceBindingRevision: input.authorization.workspaceBindingRevision,
+    permissionPolicyId: agentSession.permissionPolicyId,
+    permissionPolicyHash: agentSession.permissionPolicyHash,
+    providerId,
+    requestedModel: modelId,
+    resolvedModel: modelId,
+    requestedReasoning: input.execution.requestedReasoning,
+    resolvedReasoning: input.execution.resolvedReasoning,
+    promptHash: input.execution.promptHash,
+    promptByteCount: input.execution.promptByteCount,
+    agentSessionId: agentSession.id,
+    executionProjectId: agentSession.executionProjectId,
+    agentDefinitionId: input.authorization.agentDefinitionId,
+    agentDefinitionRevision: input.authorization.agentDefinitionRevision,
+  };
+}
+
+
+function requiredAuthorizedAgentSession(
+  data: AriStoreData,
+  binding: Extract<RuntimeChatExecutionBinding, { schemaVersion: 2 }>,
+  threadId: string,
+  responseId: string,
+): ChatAgentSessionV2 {
+  const sessions = data.agentSessions.filter(
+    (session): session is ChatAgentSessionV2 =>
+      session.schemaVersion === 2 &&
+      session.id === binding.agentSessionId,
+  );
+  const session = sessions[0];
+  if (
+    sessions.length !== 1 ||
+    !session ||
+    !authorizedAgentSessionMatchesBinding(
+      session,
+      binding,
+      threadId,
+      responseId,
+    )
+  ) {
+    throw new StoreConflictError(
+      "Authorized Runtime Chat Agent session provenance does not match.",
+    );
+  }
+  return session;
+}
+
+function resolveAuthorizedRuntimeChatSelection(
+  data: AriStoreData,
+  project: Project,
+  input: BeginAuthorizedRuntimeChatInput,
+) {
+  const stale = () =>
+    new StoreConflictError(
+      "Authorized Runtime Chat Registry selection is stale or unavailable.",
+    );
+  const agent = data.agentDefinitions.find(
+    (item) =>
+      item.id === input.authorization.agentDefinitionId &&
+      item.revision === input.authorization.agentDefinitionRevision,
+  );
+  const runtime = data.runtimeProfiles.find(
+    (item) =>
+      item.id === input.authorization.runtimeProfileId &&
+      item.revision === input.authorization.runtimeProfileRevision,
+  );
+  const model = data.modelProfiles.find(
+    (item) =>
+      item.id === input.authorization.modelProfileId &&
+      item.revision === input.authorization.modelProfileRevision,
+  );
+  const workspace = data.workspaceBindings.find(
+    (item) =>
+      item.id === input.authorization.workspaceBindingId &&
+      item.revision === input.authorization.workspaceBindingRevision,
+  );
+  if (!agent || !runtime || !model || !workspace) throw stale();
+  if (
+    !agent.enabled ||
+    agent.userDisabled ||
+    !agent.isCurrent ||
+    !agent.roles.includes("main") ||
+    agent.workspaceAccess !== "read" ||
+    !runtime.enabled ||
+    runtime.userDisabled ||
+    runtime.kind !== "codex-cli" ||
+    runtime.availability !== "ready" ||
+    !runtime.supportedRoles.includes("main") ||
+    !runtime.capabilities.includes("chat") ||
+    !runtime.capabilities.includes("workspace-read") ||
+    runtime.workspaceMode !== "scoped-folder" ||
+    runtime.inputProtocol !== "stdin" ||
+    runtime.outputProtocol !== "jsonl" ||
+    !model.enabled ||
+    model.userDisabled ||
+    model.availability !== "verified" ||
+    model.runtimeProfileId !== runtime.id ||
+    !model.capabilities.includes("chat") ||
+    !workspace.enabled ||
+    workspace.userDisabled ||
+    workspace.projectId !== project.id ||
+    workspace.status !== "ready" ||
+    workspace.kind !== "managed" ||
+    workspace.managedBy !== "system"
+  ) {
+    throw stale();
+  }
+  const runtimeExplicitlyAllowed =
+    agent.runtimeSelector.allowedRuntimeIds.includes(runtime.id);
+  const runtimeKindAllowed =
+    agent.runtimeSelector.allowedKinds.includes(runtime.kind);
+  if (!runtimeExplicitlyAllowed && !runtimeKindAllowed) throw stale();
+  if (
+    (agent.modelSelector.mode === "manual" &&
+      !agent.modelSelector.allowedModelIds.includes(model.id)) ||
+    (agent.modelSelector.mode !== "manual" &&
+      agent.modelSelector.allowedModelIds.length > 0 &&
+      !agent.modelSelector.allowedModelIds.includes(model.id))
+  ) {
+    throw stale();
+  }
+  if (
+    agent.modelSelector.requiredCapabilities.some(
+      (capability) => !model.capabilities.includes(capability),
+    )
+  ) {
+    throw stale();
+  }
+  for (const effort of [
+    input.execution.requestedReasoning,
+    input.execution.resolvedReasoning,
+  ]) {
+    if (effort !== "auto" && !model.reasoningEfforts.includes(effort)) {
+      throw stale();
+    }
+  }
+  if (
+    runtime.schemaVersion !== 2 ||
+    !sensitivityWithinLimit(project.sensitivity, runtime.maxSensitivity)
+  ) {
+    throw stale();
+  }
+  return { agent, runtime, model, workspace };
+}
+
+function assertBeginAuthorizedRuntimeChatInput(
+  input: BeginAuthorizedRuntimeChatInput,
+): void {
+  if (
+    !isRecord(input) ||
+    !hasExactKeys(input, AUTHORIZED_RUNTIME_CHAT_INPUT_KEYS) ||
+    !isRecord(input.authorization) ||
+    !hasExactKeys(
+      input.authorization,
+      AUTHORIZED_RUNTIME_CHAT_SELECTION_KEYS,
+    ) ||
+    !isRecord(input.execution) ||
+    !hasExactKeys(input.execution, AUTHORIZED_RUNTIME_CHAT_ATTEMPT_KEYS) ||
+    !RUNTIME_CHAT_IDENTIFIER.test(input.threadId) ||
+    !RUNTIME_CHAT_IDENTIFIER.test(input.responseId) ||
+    typeof input.userContent !== "string" ||
+    !input.userContent.trim() ||
+    Buffer.byteLength(input.userContent, "utf8") > 4 * 1024 * 1024 ||
+    ![
+      input.authorization.agentDefinitionId,
+      input.authorization.runtimeProfileId,
+      input.authorization.modelProfileId,
+      input.authorization.workspaceBindingId,
+      input.execution.runtimeSessionId,
+    ].every(
+      (value) =>
+        typeof value === "string" && RUNTIME_CHAT_IDENTIFIER.test(value),
+    ) ||
+    ![
+      input.authorization.agentDefinitionRevision,
+      input.authorization.runtimeProfileRevision,
+      input.authorization.modelProfileRevision,
+      input.authorization.workspaceBindingRevision,
+    ].every(isPositiveSafeInteger) ||
+    input.execution.generation !== 1 ||
+    typeof input.execution.requestedReasoning !== "string" ||
+    !RUNTIME_CHAT_REASONING.has(input.execution.requestedReasoning) ||
+    typeof input.execution.resolvedReasoning !== "string" ||
+    !RUNTIME_CHAT_REASONING.has(input.execution.resolvedReasoning) ||
+    typeof input.execution.promptHash !== "string" ||
+    !RUNTIME_CHAT_HASH.test(input.execution.promptHash) ||
+    typeof input.execution.promptByteCount !== "number" ||
+    !Number.isSafeInteger(input.execution.promptByteCount) ||
+    input.execution.promptByteCount < 0 ||
+    input.execution.promptByteCount >
+      AUTHORIZED_RUNTIME_CHAT_MAX_PROMPT_BYTES
+  ) {
+    throw new StoreValidationError(
+      "Authorized Runtime Chat input is invalid.",
+    );
+  }
+}
+
+
+function sensitivityWithinLimit(
+  sensitivity: Sensitivity,
+  maximum: Sensitivity,
+): boolean {
+  const rank: Record<Sensitivity, number> = {
+    public: 0,
+    internal: 1,
+    confidential: 2,
+  };
+  return rank[sensitivity] <= rank[maximum];
+}
+
+
+function legacyChatResponseId(message: Message): string | undefined {
+  if (message.runtimeChat) return undefined;
+  const responseId = message.metadata?.responseId;
+  return typeof responseId === "string" ? responseId : undefined;
+}
+
+function replayedRuntimeChatStart(
+  messages: readonly Message[],
+  input: BeginRuntimeChatInput,
+): Pick<BeginRuntimeChatResult, "userMessage" | "assistantMessage"> {
+  if (!messages.length) {
+    throw new StoreNotFoundError("Runtime Chat response", input.responseId);
+  }
+  if (messages.length !== 2) {
+    throw new StoreConflictError("Runtime Chat response replay is ambiguous.");
+  }
+  const userMessage = messages.find(
+    (message) => message.runtimeChat?.messageKind === "request",
+  );
+  const assistantMessage = messages.find(
+    (message) => message.runtimeChat?.messageKind === "response",
+  );
+  if (
+    !userMessage?.runtimeChat ||
+    !assistantMessage?.runtimeChat ||
+    userMessage.role !== "user" ||
+    assistantMessage.role !== "assistant" ||
+    userMessage.threadId !== input.threadId ||
+    assistantMessage.threadId !== input.threadId ||
+    userMessage.content !== input.userContent ||
+    userMessage.runtimeChat.counterpartMessageId !== assistantMessage.id ||
+    assistantMessage.runtimeChat.counterpartMessageId !== userMessage.id ||
+    !sameRuntimeChatExecution(
+      userMessage.runtimeChat.execution,
+      input.binding,
+    ) ||
+    !sameRuntimeChatExecution(
+      assistantMessage.runtimeChat.execution,
+      input.binding,
+    )
+  ) {
+    throw new StoreConflictError(
+      "Runtime Chat response replay does not match its original payload.",
+    );
+  }
+  return { userMessage, assistantMessage };
+}
+
+function runtimeChatUsage(
+  data: AriStoreData,
+  responseId: string,
+  assistantMessageId: string,
+): UsageEntry | undefined {
+  const matches = data.usageEntries.filter(
+    (entry) => entry.runtimeChat?.responseId === responseId,
+  );
+  if (matches.length > 1) {
+    throw new StoreConflictError(
+      "Runtime Chat usage reconciliation is ambiguous.",
+    );
+  }
+  const usage = matches[0];
+  if (
+    usage?.runtimeChat &&
+    usage.runtimeChat.assistantMessageId !== assistantMessageId
+  ) {
+    throw new StoreConflictError(
+      "Runtime Chat usage binding does not match.",
+    );
+  }
+  return usage;
+}
+
+function applyRuntimeTerminalMessage(
+  assistant: Message,
+  terminal: RuntimeChatTerminal,
+): void {
+  if (terminal.state === "completed") {
+    assistant.status = "completed";
+    assistant.content = terminal.sanitizedFinalText;
+    assistant.error = undefined;
+    return;
+  }
+  assistant.status = "failed";
+  if (terminal.state === "cancelled") {
+    assistant.content = "응답 생성을 중지했습니다.";
+    assistant.error = "응답 생성을 중지했습니다.";
+  } else if (terminal.state === "interrupted") {
+    assistant.content = "서버 재시작으로 응답 생성이 중단되었습니다.";
+    assistant.error = "서버 재시작으로 응답 생성이 중단되었습니다.";
+  } else {
+    assistant.content = "응답을 생성하지 못했습니다.";
+    assistant.error = "응답을 생성하지 못했습니다.";
+  }
+}
+
+function sameRuntimeChatTerminal(
+  assistant: Message,
+  record: NonNullable<RuntimeChatMessageBinding["terminal"]>,
+  usage: UsageEntry | undefined,
+  terminal: RuntimeChatTerminal,
+  outboxEventId: string,
+  terminalSessionVersion: number,
+): boolean {
+  const completeUsage = completeRuntimeUsage(terminal.usage);
+  if (
+    record.schemaVersion !== 1 ||
+    record.outboxEventId !== outboxEventId ||
+    record.terminalSessionVersion !== terminalSessionVersion ||
+    record.state !== terminal.state ||
+    record.usageRecorded !== true ||
+    !sameRuntimeChatReportedUsage(record.usage, terminal.usage) ||
+    record.failureCode !==
+      (terminal.state === "failed" ? terminal.failureCode : undefined) ||
+    !usage
+  ) {
+    return false;
+  }
+  const expected = structuredClone(assistant);
+  applyRuntimeTerminalMessage(expected, terminal);
+  if (
+    assistant.status !== expected.status ||
+    assistant.content !== expected.content ||
+    assistant.error !== expected.error
+  ) {
+    return false;
+  }
+  return runtimeUsageEntryMatches(usage, completeUsage);
+}
+
+
+function sameRuntimeChatReportedUsage(
+  left: RuntimeChatReportedUsage,
+  right: RuntimeChatReportedUsage,
+): boolean {
+  return (
+    left.source === right.source &&
+    left.inputTokens === right.inputTokens &&
+    left.outputTokens === right.outputTokens &&
+    left.totalTokens === right.totalTokens &&
+    left.cachedInputTokens === right.cachedInputTokens &&
+    left.reasoningTokens === right.reasoningTokens
+  );
+}
+
+
+
+
+function runtimeCancellationAppliedAtTerminal(
+  intent: RuntimeChatCancellationIntent | undefined,
+  terminalObservedAt: string,
+): RuntimeChatCancellationIntent | undefined {
+  if (!intent || intent.state === "applied") return intent;
+  return {
+    ...intent,
+    state: "applied",
+    dispatchedAt: intent.dispatchedAt ?? terminalObservedAt,
+    appliedAt: terminalObservedAt,
+  };
+}
+
+interface RuntimeCancellationGuard {
+  intentId: string;
+  runtimeSessionId: string;
+  generation: number;
+  policyProofHash: string;
+  state: "reserved" | "dispatched";
+}
+
+function activeRuntimeCancellationGuards(
+  data: AriStoreData,
+): RuntimeCancellationGuard[] {
+  return data.messages.flatMap((message) => {
+    const intent = message.runtimeChat?.cancellation;
+    return intent && intent.state !== "applied"
+      ? [
+          {
+            intentId: intent.intentId,
+            runtimeSessionId: intent.runtimeSessionId,
+            generation: intent.generation,
+            policyProofHash: intent.policyProofHash,
+            state: intent.state,
+          },
+        ]
+      : [];
+  });
+}
+
+function assertRuntimeCancellationGuards(
+  data: AriStoreData,
+  guards: readonly RuntimeCancellationGuard[],
+  allowedIntentId?: string,
+  terminal?: {
+    runtimeSessionId: string;
+    generation: number;
+  },
+): void {
+  for (const guard of guards) {
+    if (guard.intentId === allowedIntentId) continue;
+    const terminalMatches =
+      terminal?.runtimeSessionId === guard.runtimeSessionId &&
+      terminal.generation === guard.generation;
+    const located = findRuntimeCancellationIntent(data, guard);
+    if (terminalMatches) {
+      if (!located || located.intent.state !== "applied") {
+        throw new StoreConflictError(
+          "A terminal Runtime result did not finalize its cancellation reservation.",
+        );
+      }
+      continue;
+    }
+    if (!located || located.intent.state !== guard.state) {
+      throw new StoreConflictError(
+        "A Runtime cancellation reservation is still pending.",
+      );
+    }
+    let proofHash: string;
+    try {
+      proofHash = runtimeCancellationPolicyProofHash(
+        data,
+        located.assistant,
+        located.intent,
+      );
+    } catch {
+      throw new StoreConflictError(
+        "A Runtime cancellation policy reservation cannot be changed.",
+      );
+    }
+    if (proofHash !== guard.policyProofHash) {
+      throw new StoreConflictError(
+        "A Runtime cancellation policy reservation cannot be changed.",
+      );
+    }
+  }
+}
+
+function findRuntimeCancellationIntent(
+  data: AriStoreData,
+  input: RuntimeCancellationIntentMutationInput,
+):
+  | {
+      assistant: Message;
+      intent: RuntimeChatCancellationIntent;
+    }
+  | undefined {
+  const matches = data.messages.filter((message) => {
+    const intent = message.runtimeChat?.cancellation;
+    return (
+      intent?.intentId === input.intentId &&
+      intent.runtimeSessionId === input.runtimeSessionId &&
+      intent.generation === input.generation &&
+      intent.policyProofHash === input.policyProofHash
+    );
+  });
+  if (matches.length > 1) {
+    throw new StoreConflictError(
+      "Runtime cancellation intent ownership is ambiguous.",
+    );
+  }
+  const assistant = matches[0];
+  const intent = assistant?.runtimeChat?.cancellation;
+  return assistant && intent ? { assistant, intent } : undefined;
+}
+
+function requiredRuntimeCancellationIntent(
+  data: AriStoreData,
+  input: RuntimeCancellationIntentMutationInput,
+): {
+  assistant: Message;
+  intent: RuntimeChatCancellationIntent;
+} {
+  const located = findRuntimeCancellationIntent(data, input);
+  if (!located) {
+    throw new StoreConflictError(
+      "Runtime cancellation intent does not match the durable reservation.",
+    );
+  }
+  return located;
+}
+
+function assertRuntimeCancellationIntentMutationInput(
+  input: RuntimeCancellationIntentMutationInput,
+): void {
+  if (
+    !isRecord(input) ||
+    typeof input.intentId !== "string" ||
+    !RUNTIME_CHAT_IDENTIFIER.test(input.intentId) ||
+    typeof input.runtimeSessionId !== "string" ||
+    !RUNTIME_CHAT_IDENTIFIER.test(input.runtimeSessionId) ||
+    !isPositiveSafeInteger(input.generation) ||
+    input.intentId !==
+      runtimeCancellationIntentId(
+        input.runtimeSessionId,
+        input.generation,
+      ) ||
+    typeof input.policyProofHash !== "string" ||
+    !RUNTIME_CHAT_HASH.test(input.policyProofHash)
+  ) {
+    throw new StoreValidationError(
+      "Runtime cancellation intent mutation is invalid.",
+    );
+  }
+}
+
+function assertRuntimeChatResponseId(responseId: string): void {
+  if (!RUNTIME_CHAT_IDENTIFIER.test(responseId)) {
+    throw new StoreValidationError("Runtime Chat response ID is invalid.");
+  }
+}
+
+function assertRuntimeChatExecutionBinding(
+  binding: RuntimeChatExecutionBinding,
+  source: "input",
+): void {
+  if (!isValidRuntimeChatExecutionBinding(binding)) {
+    throw new StoreValidationError(
+      `Runtime Chat ${source} execution binding is invalid.`,
+    );
+  }
+}
+
+function assertRuntimeChatTerminalInput(
+  terminal: RuntimeChatTerminal,
+): void {
+  if (!isValidRuntimeChatReportedUsage(terminal.usage)) {
+    throw new StoreValidationError("Runtime Chat usage report is invalid.");
+  }
+  const expectedKeys =
+    terminal.state === "completed"
+      ? new Set(["schemaVersion", "state", "sanitizedFinalText", "usage"])
+      : terminal.state === "failed"
+        ? new Set(["schemaVersion", "state", "failureCode", "usage"])
+        : new Set(["schemaVersion", "state", "usage"]);
+  if (
+    !hasExactKeys(terminal, expectedKeys) ||
+    (terminal.state === "completed" &&
+      (typeof terminal.sanitizedFinalText !== "string" ||
+        !terminal.sanitizedFinalText.trim() ||
+        terminal.sanitizedFinalText.includes("\0") ||
+        Buffer.byteLength(terminal.sanitizedFinalText, "utf8") >
+          4 * 1024 * 1024)) ||
+    (terminal.state === "failed" &&
+      !RUNTIME_CHAT_FAILURE_CODE.test(terminal.failureCode))
+  ) {
+    throw new StoreValidationError(
+      "Runtime Chat terminal result is invalid.",
+    );
+  }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function assertUsageCreate(input: UsageCreate): void {
+  if (
+    !isUsageIdentity(input.provider) ||
+    !isUsageIdentity(input.model) ||
+    (input.agentRole !== undefined &&
+      !isUsageAgentRole(input.agentRole))
+  ) {
+    throw new StoreValidationError("Usage provider or model is invalid.");
+  }
+
+  const tokensAreComplete =
+    isRuntimeTokenCount(input.inputTokens) &&
+    isRuntimeTokenCount(input.outputTokens) &&
+    isRuntimeTokenCount(input.totalTokens) &&
+    input.totalTokens >= input.inputTokens + input.outputTokens;
+  if (input.source === "unavailable") {
+    if (
+      input.inputTokens !== undefined ||
+      input.outputTokens !== undefined ||
+      input.totalTokens !== undefined ||
+      input.usageEstimate !== undefined
+    ) {
+      throw new StoreValidationError(
+        "Unavailable Usage cannot contain token measurements.",
+      );
+    }
+  } else if (
+    input.source === "provider_reported" ||
+    input.source === "cli_reported"
+  ) {
+    if (!tokensAreComplete || input.usageEstimate !== undefined) {
+      throw new StoreValidationError(
+        "Reported Usage requires a complete token measurement.",
+      );
+    }
+  } else if (input.source === "estimated") {
+    if (
+      !tokensAreComplete ||
+      !isValidEstimateMetadata(input.usageEstimate)
+    ) {
+      throw new StoreValidationError(
+        "Estimated Usage requires method and confidence metadata.",
+      );
+    }
+  } else {
+    throw new StoreValidationError("Usage source is required.");
+  }
+
+  if (input.costSource === "unavailable") {
+    if (
+      input.estimatedCostUsd !== undefined ||
+      input.costEstimate !== undefined
+    ) {
+      throw new StoreValidationError(
+        "Unavailable cost cannot contain a numeric estimate.",
+      );
+    }
+  } else if (input.costSource === "provider_reported") {
+    if (
+      !isNonNegativeFiniteNumber(input.estimatedCostUsd) ||
+      input.costEstimate !== undefined
+    ) {
+      throw new StoreValidationError(
+        "Provider-reported cost requires a valid numeric value.",
+      );
+    }
+  } else if (input.costSource === "configured_estimate") {
+    if (
+      !isNonNegativeFiniteNumber(input.estimatedCostUsd) ||
+      !isValidEstimateMetadata(input.costEstimate)
+    ) {
+      throw new StoreValidationError(
+        "Estimated cost requires method and confidence metadata.",
+      );
+    }
+  } else {
+    throw new StoreValidationError("Usage cost source is required.");
+  }
+}
+
+
+
+
 
 function addHours(iso: string, hours: number) {
   return new Date(new Date(iso).getTime() + hours * 60 * 60 * 1_000).toISOString();
@@ -1364,32 +3506,11 @@ function isoNow() {
   return new Date().toISOString();
 }
 
-function requiredArray(value: Record<string, unknown>, field: string): unknown[] {
-  const candidate = value[field];
-  if (!Array.isArray(candidate)) throw new StoreCorruptError(`Ari data field '${field}' must be an array.`);
-  return candidate;
-}
 
-function requiredRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new StoreCorruptError(`Ari ${label} must be an object.`);
-  return value;
-}
 
-function assertId(value: unknown, label: string): asserts value is string {
-  if (!isText(value)) throw new StoreCorruptError(`Ari ${label} ID is invalid.`);
-}
 
-function isText(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
 
-function isNonNegativeFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function isMissingFile(error: unknown) {
   return isRecord(error) && error.code === "ENOENT";

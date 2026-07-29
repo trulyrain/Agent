@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFile, mkdir, open, truncate } from "node:fs/promises";
 import path from "node:path";
 
@@ -10,6 +11,7 @@ export const FRAME_KINDS = [
   "stderr",
   "message",
   "usage",
+  "web-search",
   "terminal",
 ] as const;
 
@@ -27,6 +29,10 @@ const READ_CHUNK_BYTES = 64 * 1024;
 const MAX_PAGE_SIZE = 500;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
+const MAX_SENSITIVE_VALUE_COUNT = 64;
+const MAX_SENSITIVE_VALUE_BYTES = 1024 * 1024;
+const MAX_SENSITIVE_VALUE_TOTAL_BYTES = 2 * 1024 * 1024;
+const CHAIN_HASH_DOMAIN = Buffer.from("ari.framed-log.chain.v2\0", "utf8");
 
 export interface FramedLogCursor {
   sessionId: string;
@@ -37,12 +43,17 @@ export interface FramedLogCursor {
 export interface FramedLogFrame extends FramedLogCursor {
   kind: FramedLogKind;
   byteLength: number;
+  /**
+   * Wire v2 frames expose the chain digest through this compatibility field.
+   * A legacy v1 frame read without a durable proof exposes its payload digest.
+   */
   sha256: string;
   payload: string;
 }
 
 export interface FramedLogCheckpoint {
   sequence: number;
+  /** Wire v2 chain digest at `sequence`; never a payload-only digest. */
   hash?: string;
 }
 
@@ -65,16 +76,19 @@ export class FramedLogCapacityError extends AgentHostError {
 export type FramedLogGapReason =
   | "checkpoint-hash-mismatch"
   | "checkpoint-missing"
+  | "chain-link-mismatch"
   | "cursor-ahead"
   | "generation-gap"
   | "generation-mismatch"
   | "generation-regression"
   | "hash-mismatch"
+  | "legacy-frame-unverifiable"
   | "length-mismatch"
   | "malformed-frame"
   | "payload-too-large"
   | "sequence-gap"
-  | "session-mismatch";
+  | "session-mismatch"
+  | "wire-version-mismatch";
 
 export interface FramedLogGap {
   reason: FramedLogGapReason;
@@ -107,7 +121,8 @@ export interface FramedLogReadQuery {
   /**
    * Durable checkpoint stored in the Host database. Supplying it detects a
    * valid-looking log that lost or replaced complete frames after the
-   * checkpoint was committed.
+   * checkpoint was committed. Its hash is the wire v2 chain digest, and a
+   * legacy v1 frame makes the requested proof fail closed.
    */
   expectedCheckpoint?: FramedLogCheckpoint;
 }
@@ -127,7 +142,7 @@ export interface FramedAppendLogOptions {
   redact?: (value: string) => string;
 }
 
-interface WireFrame {
+interface WireFrameV1 {
   version: 1;
   sessionId: string;
   generation: number;
@@ -136,6 +151,26 @@ interface WireFrame {
   byteLength: number;
   sha256: string;
   payloadBase64: string;
+}
+
+interface WireFrameV2 {
+  version: 2;
+  sessionId: string;
+  generation: number;
+  sequence: number;
+  kind: FramedLogKind;
+  byteLength: number;
+  previousSha256: string | null;
+  sha256: string;
+  payloadBase64: string;
+}
+
+type WireFrame = WireFrameV1 | WireFrameV2;
+
+interface DecodedWireFrame {
+  frame: FramedLogFrame;
+  version: WireFrame["version"];
+  previousSha256?: string;
 }
 
 interface ScanCapture {
@@ -154,6 +189,8 @@ interface ScanResult {
   frameCount: number;
   validBytes: number;
   checkpointHash?: string;
+  wireVersion?: WireFrame["version"];
+  hasLegacyFrames: boolean;
   frames: FramedLogFrame[];
   hasMore: boolean;
   tornTail: boolean;
@@ -173,8 +210,10 @@ export class FramedAppendLog {
   private readonly maxSessionBytes: number;
   private readonly maxSessionFrames: number;
   private readonly sensitiveValues: string[];
-  private readonly customRedact?: (value: string) => string;
+  private customRedact?: (value: string) => string;
   private appendQueue: Promise<void> = Promise.resolve();
+  private outputStarted = false;
+  private disposed = false;
 
   private constructor(
     options: FramedAppendLogOptions,
@@ -195,7 +234,9 @@ export class FramedAppendLog {
     this.maxSessionFrames = validatedMaxSessionFrames(
       options.maxSessionFrames,
     );
-    this.sensitiveValues = [...(options.sensitiveValues ?? [])];
+    this.sensitiveValues = normalizeSensitiveValues(
+      options.sensitiveValues ?? [],
+    );
     this.customRedact = options.redact;
   }
 
@@ -203,6 +244,9 @@ export class FramedAppendLog {
     assertSessionId(options.sessionId);
     assertPositiveInteger(options.generation, "generation");
     validatedMaxPayloadBytes(options.maxPayloadBytes);
+    const sensitiveValues = normalizeSensitiveValues(
+      options.sensitiveValues ?? [],
+    );
     const maxSessionBytes = validatedMaxSessionBytes(options.maxSessionBytes);
     const maxSessionFrames = validatedMaxSessionFrames(
       options.maxSessionFrames,
@@ -218,6 +262,17 @@ export class FramedAppendLog {
     if (scan.gap) {
       throw new AgentHostIntegrityError(
         `The framed log cannot be opened for append after '${scan.gap.reason}'.`,
+      );
+    }
+    /*
+     * A v1 frame authenticates only its own payload, so no v2 chain can make
+     * that existing prefix trustworthy. Legacy files remain available for
+     * non-durable display, but append refuses them without truncating or
+     * rewriting the file. Migration must create a separate v2 log.
+     */
+    if (scan.hasLegacyFrames) {
+      throw new AgentHostIntegrityError(
+        "Legacy framed log v1 files are read-only and cannot be opened for append.",
       );
     }
     if (scan.tornTail) {
@@ -250,12 +305,10 @@ export class FramedAppendLog {
     }
     const sequence =
       latestGeneration === options.generation ? scan.lastSequence : 0;
-    const lastHash =
-      latestGeneration === options.generation ? scan.lastHash : undefined;
     return new FramedAppendLog(
-      { ...options, filePath },
+      { ...options, filePath, sensitiveValues },
       sequence,
-      lastHash,
+      scan.lastHash,
       scan.frameCount,
       scan.validBytes,
     );
@@ -269,16 +322,39 @@ export class FramedAppendLog {
     };
   }
 
+  /**
+   * Adds ephemeral values before this log instance accepts its first output.
+   * Registration is intentionally synchronous so a caller cannot race it with
+   * an append that has already entered the queue.
+   */
+  registerSensitiveValues(values: readonly string[]): void {
+    this.assertActive();
+    if (this.outputStarted) {
+      throw new AgentHostError(
+        "runtime_output_redaction_locked",
+        "Runtime output redaction values cannot be changed after output starts.",
+        409,
+      );
+    }
+    const merged = normalizeSensitiveValues(values, this.sensitiveValues);
+    this.sensitiveValues.fill("");
+    this.sensitiveValues.length = 0;
+    this.sensitiveValues.push(...merged);
+  }
+
   async append(kind: FramedLogKind, payload: string): Promise<FramedLogFrame> {
+    this.assertActive();
     if (!FRAME_KINDS.includes(kind)) {
       throw new TypeError("Unsupported framed log kind.");
     }
     if (typeof payload !== "string") {
       throw new TypeError("A framed log payload must be a string.");
     }
+    this.outputStarted = true;
 
     let result: FramedLogFrame | undefined;
     const operation = this.appendQueue.then(async () => {
+      this.assertActive();
       const customRedacted = this.customRedact
         ? this.customRedact(payload)
         : payload;
@@ -294,7 +370,15 @@ export class FramedAppendLog {
       }
 
       const sequence = this.sequence + 1;
-      const digest = sha256(safePayload);
+      const digest = chainedFrameSha256({
+        previousSha256: this.lastHash,
+        sessionId: this.sessionId,
+        generation: this.generation,
+        sequence,
+        kind,
+        byteLength: payloadBytes.byteLength,
+        payloadBytes,
+      });
       const frame: FramedLogFrame = {
         sessionId: this.sessionId,
         generation: this.generation,
@@ -304,13 +388,14 @@ export class FramedAppendLog {
         sha256: digest,
         payload: safePayload,
       };
-      const wire: WireFrame = {
-        version: 1,
+      const wire: WireFrameV2 = {
+        version: 2,
         sessionId: frame.sessionId,
         generation: frame.generation,
         sequence: frame.sequence,
         kind: frame.kind,
         byteLength: frame.byteLength,
+        previousSha256: this.lastHash ?? null,
         sha256: frame.sha256,
         payloadBase64: payloadBytes.toString("base64"),
       };
@@ -348,8 +433,10 @@ export class FramedAppendLog {
    * the exact checkpoint that is now safe to commit to the Host database.
    */
   async checkpoint(): Promise<FramedLogCheckpoint> {
+    this.assertActive();
     let checkpoint: FramedLogCheckpoint | undefined;
     const operation = this.appendQueue.then(async () => {
+      this.assertActive();
       if (this.sequence > 0) {
         await syncFile(this.filePath);
       }
@@ -378,7 +465,20 @@ export class FramedAppendLog {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.sensitiveValues.fill("");
+    this.sensitiveValues.length = 0;
+    this.customRedact = undefined;
+  }
+
+  private assertActive(): void {
+    if (!this.disposed) return;
+    throw new AgentHostError(
+      "runtime_output_disposed",
+      "The framed runtime output log is no longer available.",
+      410,
+    );
   }
 }
 
@@ -482,6 +582,7 @@ async function scanFramedLog(
         lastSequence: 0,
         frameCount: 0,
         validBytes: 0,
+        hasLegacyFrames: false,
         frames: [],
         hasMore: false,
         tornTail: false,
@@ -494,6 +595,7 @@ async function scanFramedLog(
     lastSequence: 0,
     frameCount: 0,
     validBytes: 0,
+    hasLegacyFrames: false,
     frames: [],
     hasMore: false,
     tornTail: false,
@@ -533,6 +635,31 @@ async function scanFramedLog(
           break;
         }
         const frame = decoded.frame;
+        if (capture.expectedCheckpoint && decoded.version === 1) {
+          result.gap = {
+            reason: "legacy-frame-unverifiable",
+            actualGeneration: frame.generation,
+            actualSequence: frame.sequence,
+            byteOffset: lineOffset,
+          };
+          stop = true;
+          break;
+        }
+        if (
+          result.wireVersion !== undefined &&
+          result.wireVersion !== decoded.version
+        ) {
+          result.gap = {
+            reason: "wire-version-mismatch",
+            actualGeneration: frame.generation,
+            actualSequence: frame.sequence,
+            byteOffset: lineOffset,
+          };
+          stop = true;
+          break;
+        }
+        result.wireVersion = decoded.version;
+        result.hasLegacyFrames ||= decoded.version === 1;
         if (result.sessionId && result.sessionId !== frame.sessionId) {
           result.gap = {
             reason: "session-mismatch",
@@ -581,7 +708,6 @@ async function scanFramedLog(
         if (latestGeneration !== frame.generation) {
           result.latestGeneration = frame.generation;
           result.lastSequence = 0;
-          result.lastHash = undefined;
           if (capture.generation === undefined) {
             result.frames = [];
             result.hasMore = false;
@@ -594,6 +720,21 @@ async function scanFramedLog(
             reason: "sequence-gap",
             expectedSequence,
             actualSequence: frame.sequence,
+            byteOffset: lineOffset,
+          };
+          stop = true;
+          break;
+        }
+        if (
+          decoded.version === 2 &&
+          decoded.previousSha256 !== result.lastHash
+        ) {
+          result.gap = {
+            reason: "chain-link-mismatch",
+            actualGeneration: frame.generation,
+            actualSequence: frame.sequence,
+            expectedHash: result.lastHash,
+            actualHash: decoded.previousSha256,
             byteOffset: lineOffset,
           };
           stop = true;
@@ -644,14 +785,14 @@ async function scanFramedLog(
 function decodeWireFrame(
   line: Buffer,
   byteOffset: number,
-): { frame: FramedLogFrame } | { gap: FramedLogGap } {
+): DecodedWireFrame | { gap: FramedLogGap } {
   let candidate: unknown;
   try {
     candidate = JSON.parse(line.toString("utf8"));
   } catch {
     return { gap: { reason: "malformed-frame", byteOffset } };
   }
-  if (!isWireFrame(candidate)) {
+  if (!isWireFrameV1(candidate) && !isWireFrameV2(candidate)) {
     return { gap: { reason: "malformed-frame", byteOffset } };
   }
 
@@ -681,7 +822,19 @@ function decodeWireFrame(
     };
   }
   const payload = payloadBytes.toString("utf8");
-  if (sha256(payload) !== candidate.sha256) {
+  const digest =
+    candidate.version === 1
+      ? sha256(payload)
+      : chainedFrameSha256({
+          previousSha256: candidate.previousSha256 ?? undefined,
+          sessionId: candidate.sessionId,
+          generation: candidate.generation,
+          sequence: candidate.sequence,
+          kind: candidate.kind,
+          byteLength: candidate.byteLength,
+          payloadBytes,
+        });
+  if (digest !== candidate.sha256) {
     return {
       gap: {
         reason: "hash-mismatch",
@@ -691,6 +844,10 @@ function decodeWireFrame(
     };
   }
   return {
+    version: candidate.version,
+    ...(candidate.version === 2 && candidate.previousSha256
+      ? { previousSha256: candidate.previousSha256 }
+      : {}),
     frame: {
       sessionId: candidate.sessionId,
       generation: candidate.generation,
@@ -703,11 +860,15 @@ function decodeWireFrame(
   };
 }
 
-function isWireFrame(value: unknown): value is WireFrame {
+function hasWireFrameFields(
+  value: unknown,
+): value is Omit<WireFrameV1, "version"> & {
+  version: unknown;
+  previousSha256?: unknown;
+} {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const frame = value as Partial<WireFrame>;
   return (
-    frame.version === 1 &&
     typeof frame.sessionId === "string" &&
     SAFE_SESSION_ID.test(frame.sessionId) &&
     Number.isSafeInteger(frame.generation) &&
@@ -722,6 +883,63 @@ function isWireFrame(value: unknown): value is WireFrame {
     SHA256_HEX.test(frame.sha256) &&
     typeof frame.payloadBase64 === "string"
   );
+}
+
+function isWireFrameV1(value: unknown): value is WireFrameV1 {
+  return hasWireFrameFields(value) && value.version === 1;
+}
+
+function isWireFrameV2(value: unknown): value is WireFrameV2 {
+  return (
+    hasWireFrameFields(value) &&
+    value.version === 2 &&
+    (value.previousSha256 === null ||
+      (typeof value.previousSha256 === "string" &&
+        SHA256_HEX.test(value.previousSha256)))
+  );
+}
+
+function chainedFrameSha256(input: {
+  previousSha256?: string;
+  sessionId: string;
+  generation: number;
+  sequence: number;
+  kind: FramedLogKind;
+  byteLength: number;
+  payloadBytes: Buffer;
+}): string {
+  const hash = createHash("sha256");
+  hash.update(CHAIN_HASH_DOMAIN);
+  if (input.previousSha256) {
+    hash.update(Buffer.from([1]));
+    hash.update(Buffer.from(input.previousSha256, "hex"));
+  } else {
+    hash.update(Buffer.from([0]));
+  }
+  updateLengthPrefixedHash(hash, Buffer.from(input.sessionId, "utf8"));
+  updateSafeIntegerHash(hash, input.generation);
+  updateSafeIntegerHash(hash, input.sequence);
+  updateLengthPrefixedHash(hash, Buffer.from(input.kind, "utf8"));
+  updateSafeIntegerHash(hash, input.byteLength);
+  updateLengthPrefixedHash(hash, input.payloadBytes);
+  return hash.digest("hex");
+}
+
+function updateSafeIntegerHash(
+  hash: ReturnType<typeof createHash>,
+  value: number,
+): void {
+  const encoded = Buffer.allocUnsafe(8);
+  encoded.writeBigUInt64BE(BigInt(value));
+  hash.update(encoded);
+}
+
+function updateLengthPrefixedHash(
+  hash: ReturnType<typeof createHash>,
+  value: Buffer,
+): void {
+  updateSafeIntegerHash(hash, value.byteLength);
+  hash.update(value);
 }
 
 function assertSessionId(value: string): void {
@@ -868,7 +1086,7 @@ export function redactRuntimeText(
 ): string {
   let redacted = value;
   for (const secret of sensitiveValues) {
-    if (secret && secret.length >= 4) {
+    if (secret) {
       redacted = redacted.replaceAll(secret, "[redacted]");
     }
   }
@@ -882,4 +1100,48 @@ export function redactRuntimeText(
     .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, "[redacted-key]")
     .replace(/([?&](?:api[_-]?key|key|token)=)[^&\s]+/gi, "$1[redacted]")
     .replace(/(https?:\/\/)[^/@\s]+:[^/@\s]+@/gi, "$1[redacted]@");
+}
+
+function normalizeSensitiveValues(
+  values: readonly string[],
+  existing: readonly string[] = [],
+): string[] {
+  if (
+    !Array.isArray(values) ||
+    values.length > MAX_SENSITIVE_VALUE_COUNT ||
+    existing.length > MAX_SENSITIVE_VALUE_COUNT
+  ) {
+    throw invalidSensitiveValues();
+  }
+
+  const unique = new Set<string>();
+  let totalBytes = 0;
+  for (const collection of [existing, values]) {
+    for (const value of collection) {
+      if (typeof value !== "string" || value.length < 1) {
+        throw invalidSensitiveValues();
+      }
+      if (unique.has(value)) continue;
+      const byteLength = Buffer.byteLength(value, "utf8");
+      if (
+        byteLength < 1 ||
+        byteLength > MAX_SENSITIVE_VALUE_BYTES ||
+        unique.size >= MAX_SENSITIVE_VALUE_COUNT ||
+        totalBytes + byteLength > MAX_SENSITIVE_VALUE_TOTAL_BYTES
+      ) {
+        throw invalidSensitiveValues();
+      }
+      unique.add(value);
+      totalBytes += byteLength;
+    }
+  }
+  return [...unique].sort((left, right) => right.length - left.length);
+}
+
+function invalidSensitiveValues(): AgentHostError {
+  return new AgentHostError(
+    "runtime_output_redaction_invalid",
+    "Runtime output redaction values are invalid or exceed the safety limit.",
+    400,
+  );
 }

@@ -2,6 +2,7 @@ import type {
   AgentDefinition,
   AgentSession,
   ExecutionSnapshot,
+  ForgeConnection,
   ModelProfile,
   ProviderConnection,
   RuntimeProfile,
@@ -59,6 +60,7 @@ export interface ResolvedModelSelection {
   source: "settings" | "agent" | "catalog" | "demo";
   agentDefinitionId?: string;
   agentDefinitionRevision?: number;
+  agentDisplayName?: string;
 }
 export type ChatMessageRole = "system" | "user" | "assistant" | "tool";
 
@@ -78,6 +80,26 @@ export interface ModelUsage {
 
 export type UsageSource = "provider_reported" | "cli_reported" | "estimated" | "unavailable";
 export type CostSource = "provider_reported" | "configured_estimate" | "unavailable";
+export type EstimateConfidence = "low" | "medium" | "high";
+
+export interface EstimateMetadata {
+  /** Stable, non-secret identifier for the calculation method. */
+  method: string;
+  confidence: EstimateConfidence;
+}
+
+export interface WebSearchEvidenceSource {
+  url: string;
+  domain: string;
+}
+
+export interface WebSearchEvidence {
+  kind: "web-search";
+  status: "completed";
+  sources: WebSearchEvidenceSource[];
+}
+
+export type ModelEvidence = WebSearchEvidence;
 
 export interface ModelResponse {
   id: string;
@@ -88,6 +110,29 @@ export interface ModelResponse {
   usage: ModelUsage;
   usageSource?: UsageSource;
   costSource?: CostSource;
+  usageEstimate?: EstimateMetadata;
+  costEstimate?: EstimateMetadata;
+  evidence?: ModelEvidence[];
+  /** Safe Host Runtime provenance; prompt, path and policy hashes stay server-only. */
+  runtimeSession?: {
+    sessionId: string;
+    generation: number;
+    state: "completed";
+  };
+  /** Safe Host-owned Coder result; absolute paths and file contents are excluded. */
+  worktreeResult?: {
+    attemptId: string;
+    branchName: string;
+    baseSha: string;
+    commitSha: string;
+    artifacts: Array<{
+      artifactId: string;
+      path: string;
+      contentSha256: string;
+      byteCount: number;
+      mediaType: string;
+    }>;
+  };
   raw?: unknown;
 }
 
@@ -143,6 +188,121 @@ export interface Thread {
 
 export type MessageStatus = "pending" | "streaming" | "completed" | "failed";
 
+/**
+ * Additive persistent schema inside Ari root v3.
+ * Absence means a legacy/unbound message; unknown nested versions fail closed.
+ */
+interface RuntimeChatExecutionBindingBase {
+  runtimeSessionId: string;
+  generation: number;
+  runtimeKind: "codex-cli";
+  runtimeProfileId: string;
+  runtimeProfileRevision: number;
+  modelProfileId: string;
+  modelProfileRevision: number;
+  workspaceBindingId: string;
+  permissionPolicyId: string;
+  permissionPolicyHash: string;
+  providerId: string;
+  requestedModel: string;
+  resolvedModel: string;
+  requestedReasoning: ReasoningEffort;
+  resolvedReasoning: ReasoningEffort;
+  promptHash: string;
+  promptByteCount: number;
+}
+
+/** Historical fake-runtime binding retained for v3 Store compatibility. */
+export interface LegacyRuntimeChatExecutionBinding
+  extends RuntimeChatExecutionBindingBase {
+  schemaVersion: 1;
+}
+
+/** Authorized Chat binding used by new Host-owned dispatch attempts. */
+export interface AuthorizedRuntimeChatExecutionBinding
+  extends RuntimeChatExecutionBindingBase {
+  schemaVersion: 2;
+  agentSessionId: string;
+  executionProjectId: string;
+  agentDefinitionId: string;
+  agentDefinitionRevision: number;
+  workspaceBindingRevision: number;
+}
+
+export type RuntimeChatExecutionBinding =
+  | LegacyRuntimeChatExecutionBinding
+  | AuthorizedRuntimeChatExecutionBinding;
+
+export interface RuntimeChatReportedUsage {
+  source: "cli_reported" | "unavailable";
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+}
+
+export type RuntimeChatTerminalState =
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export interface RuntimeChatTerminalRecord {
+  schemaVersion: 1;
+  outboxEventId: string;
+  terminalSessionVersion: number;
+  state: RuntimeChatTerminalState;
+  usage: RuntimeChatReportedUsage;
+  usageRecorded: true;
+  failureCode?: string;
+}
+
+/**
+ * Durable Web-control-plane half of a Runtime cancellation.
+ *
+ * The reservation intentionally stores only opaque IDs, revisions and hashes.
+ * It never contains a prompt, workspace path, credential or Host lease detail.
+ * `reserved` may be rolled back only before dispatch is durably marked;
+ * `dispatched` is retained across ambiguous Host outcomes; `applied` is the
+ * idempotent completion marker after an exact cancel result or authoritative
+ * terminal outbox event was rejoined.
+ */
+export interface RuntimeChatCancellationIntent {
+  schemaVersion: 1;
+  intentId: string;
+  runtimeSessionId: string;
+  generation: number;
+  expectedHostSessionVersion: number;
+  agentSessionId: string;
+  assistantMessageId: string;
+  currentAgentDefinitionId: string;
+  currentAgentDefinitionRevision: number;
+  policyProofHash: string;
+  state: "reserved" | "dispatched" | "applied";
+  reservedAt: IsoDateTime;
+  dispatchedAt?: IsoDateTime;
+  appliedAt?: IsoDateTime;
+}
+
+export interface RuntimeChatMessageBinding {
+  schemaVersion: 1;
+  responseId: string;
+  messageKind: "request" | "response";
+  counterpartMessageId: string;
+  execution: RuntimeChatExecutionBinding;
+  cancellation?: RuntimeChatCancellationIntent;
+  terminal?: RuntimeChatTerminalRecord;
+}
+
+export interface RuntimeChatUsageBinding {
+  schemaVersion: 1;
+  responseId: string;
+  runtimeSessionId: string;
+  generation: number;
+  assistantMessageId: string;
+}
+
 export interface Message extends ChatMessage {
   id: string;
   threadId: string;
@@ -152,6 +312,7 @@ export interface Message extends ChatMessage {
   runId?: string;
   error?: string;
   metadata?: Record<string, JsonValue>;
+  runtimeChat?: RuntimeChatMessageBinding;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
 }
@@ -167,6 +328,27 @@ export type WorkRunStatus =
   | "failed"
   | "cancelled"
   | "interrupted";
+
+export type WorkCompletionOutcome = "completed" | "needs_review" | "failed";
+export type WorkPlanOrigin = "model" | "recovered";
+export type WorkVerificationStatus = "passed" | "failed" | "unavailable" | "invalid";
+
+export interface WorkCompletionAssessment {
+  outcome: WorkCompletionOutcome;
+  planOrigin: WorkPlanOrigin;
+  verification: {
+    status: WorkVerificationStatus;
+    notes: string[];
+    agent?: string;
+    provider?: string;
+    model?: string;
+  };
+  totalTasks: number;
+  completedTasks: number;
+  failedTasks: number;
+  skippedTasks: number;
+  notes: string[];
+}
 
 export interface WorkRun {
   id: string;
@@ -211,11 +393,14 @@ export interface RunTask {
   description: string;
   role: Role;
   agent?: string;
+  agentDefinitionId?: string;
+  agentDefinitionRevision?: number;
   dependsOn: string[];
   status: RunTaskStatus;
   attempt: number;
   provider?: string;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
   result?: string;
   error?: string;
   metadata?: Record<string, JsonValue>;
@@ -249,7 +434,11 @@ export interface RunEvent {
   createdAt: IsoDateTime;
 }
 
-export interface UsageEntry extends ModelUsage {
+/**
+ * Persisted usage attempt. Token and cost values are omitted when their source
+ * is unavailable; zero is reserved for an actual reported zero.
+ */
+export interface UsageEntry extends Partial<ModelUsage> {
   id: string;
   provider: string;
   model: string;
@@ -261,8 +450,72 @@ export interface UsageEntry extends ModelUsage {
   latencyMs?: number;
   source?: UsageSource;
   costSource?: CostSource;
+  usageEstimate?: EstimateMetadata;
+  costEstimate?: EstimateMetadata;
+  runtimeChat?: RuntimeChatUsageBinding;
   createdAt: IsoDateTime;
 }
+
+type UsageAttemptBase = Omit<
+  UsageEntry,
+  | "id"
+  | "createdAt"
+  | "runtimeChat"
+  | "source"
+  | "inputTokens"
+  | "outputTokens"
+  | "totalTokens"
+  | "usageEstimate"
+  | "costSource"
+  | "estimatedCostUsd"
+  | "costEstimate"
+>;
+
+type TokenUsageAttempt =
+  | {
+      source: "unavailable";
+      inputTokens?: never;
+      outputTokens?: never;
+      totalTokens?: never;
+      usageEstimate?: never;
+    }
+  | {
+      source: "provider_reported" | "cli_reported";
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      usageEstimate?: never;
+    }
+  | {
+      source: "estimated";
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      usageEstimate: EstimateMetadata;
+    };
+
+type CostUsageAttempt =
+  | {
+      costSource: "unavailable";
+      estimatedCostUsd?: never;
+      costEstimate?: never;
+    }
+  | {
+      costSource: "provider_reported";
+      estimatedCostUsd: number;
+      costEstimate?: never;
+    }
+  | {
+      costSource: "configured_estimate";
+      estimatedCostUsd: number;
+      costEstimate: EstimateMetadata;
+    };
+
+/** Strict shape accepted by all new generic Usage writes. */
+export type UsageAttemptInput =
+  UsageAttemptBase &
+  TokenUsageAttempt &
+  CostUsageAttempt;
 
 export type ProviderHealth = "ready" | "degraded" | "unavailable" | "disabled";
 
@@ -318,7 +571,7 @@ export interface AriSettings {
 }
 
 export interface AriStoreData {
-  version: 3;
+  version: 4;
   projects: Project[];
   threads: Thread[];
   messages: Message[];
@@ -328,6 +581,7 @@ export interface AriStoreData {
   usageEntries: UsageEntry[];
   providerStatuses: ProviderStatus[];
   providerConnections: ProviderConnection[];
+  forgeConnections: ForgeConnection[];
   modelProfiles: ModelProfile[];
   runtimeProfiles: RuntimeProfile[];
   agentDefinitions: AgentDefinition[];

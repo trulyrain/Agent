@@ -42,7 +42,7 @@ const LEGACY_DISPATCH_ROLES: AgentRole[] = [
   "synthesizer",
 ];
 
-const CODEX_DISPATCH_ROLES: AgentRole[] = ["main", "coder", "verifier"];
+const CODEX_DISPATCH_ROLES: AgentRole[] = [...LEGACY_DISPATCH_ROLES];
 const REGISTRATION_ONLY_ROLES: AgentRole[] = ["custom"];
 
 export const PROVIDER_ADAPTER_MANIFESTS: readonly ProviderAdapterManifest[] = [

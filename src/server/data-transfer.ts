@@ -11,9 +11,20 @@ import type {
 } from "@/core/types";
 import {
   createUnresolvedExecutionSnapshot,
-  executionSnapshotSchema,
 } from "@/core/registry";
-import { StoreNotFoundError, StoreValidationError } from "./store";
+import {
+  toPublicMessage,
+  toPublicProject,
+  toPublicRun,
+  toPublicRunEvent,
+  toPublicRunTask,
+  toPublicThread,
+} from "./public-projection";
+import {
+  StoreConflictError,
+  StoreNotFoundError,
+  StoreValidationError,
+} from "./store";
 
 export interface AriExportBundle {
   format: "ari-export/v1";
@@ -21,11 +32,18 @@ export interface AriExportBundle {
   exportedAt: string;
   project: Project;
   threads: Thread[];
-  messages: Message[];
+  messages: PortableMessage[];
   runs: WorkRun[];
   runTasks: RunTask[];
   runEvents: RunEvent[];
 }
+
+export type PortableMessage = Omit<
+  Message,
+  "runtimeChat" | "status"
+> & {
+  status: "completed" | "failed";
+};
 
 export interface ImportPreview {
   scope: AriExportBundle["scope"];
@@ -95,21 +113,24 @@ export function prepareImport(value: unknown): { bundle: AriExportBundle; previe
 }
 
 export function materializeImport(data: AriStoreData, bundle: AriExportBundle) {
+  // Re-parse at the final mutation boundary. Callers may invoke this helper
+  // directly with a structurally typed object that bypassed prepareImport().
+  const source = parseBundle(bundle);
   const now = new Date().toISOString();
   const projectId = randomUUID();
-  const threadIds = new Map(bundle.threads.map((thread) => [thread.id, randomUUID()]));
-  const runIds = new Map(bundle.runs.map((run) => [run.id, randomUUID()]));
-  const taskIds = new Map(bundle.runTasks.map((task) => [task.id, randomUUID()]));
+  const threadIds = new Map(source.threads.map((thread) => [thread.id, randomUUID()]));
+  const runIds = new Map(source.runs.map((run) => [run.id, randomUUID()]));
+  const taskIds = new Map(source.runTasks.map((task) => [task.id, randomUUID()]));
 
   const project: Project = {
-    ...bundle.project,
+    ...source.project,
     id: projectId,
-    status: bundle.project.status === "archived" ? "archived" : "active",
-    ...(bundle.project.pinnedAt ? { pinnedAt: now } : {}),
+    status: source.project.status === "archived" ? "archived" : "active",
+    ...(source.project.pinnedAt ? { pinnedAt: now } : {}),
     createdAt: now,
     updatedAt: now,
   };
-  const threads: Thread[] = bundle.threads.map((thread) => ({
+  const threads: Thread[] = source.threads.map((thread) => ({
     ...thread,
     id: requiredMap(threadIds, thread.id, "thread"),
     projectId,
@@ -119,7 +140,7 @@ export function materializeImport(data: AriStoreData, bundle: AriExportBundle) {
     createdAt: now,
     updatedAt: now,
   }));
-  const messages: Message[] = bundle.messages.map((message) => ({
+  const messages: Message[] = source.messages.map((message) => ({
     ...message,
     id: randomUUID(),
     threadId: requiredMap(threadIds, message.threadId, "message thread"),
@@ -127,7 +148,7 @@ export function materializeImport(data: AriStoreData, bundle: AriExportBundle) {
     createdAt: now,
     updatedAt: now,
   }));
-  const runs: WorkRun[] = bundle.runs.map((run) => ({
+  const runs: WorkRun[] = source.runs.map((run) => ({
     ...run,
     id: requiredMap(runIds, run.id, "run"),
     projectId,
@@ -135,7 +156,7 @@ export function materializeImport(data: AriStoreData, bundle: AriExportBundle) {
     createdAt: now,
     updatedAt: now,
   }));
-  const runTasks: RunTask[] = bundle.runTasks.map((task) => ({
+  const runTasks: RunTask[] = source.runTasks.map((task) => ({
     ...task,
     id: requiredMap(taskIds, task.id, "run task"),
     runId: requiredMap(runIds, task.runId, "run task run"),
@@ -145,7 +166,7 @@ export function materializeImport(data: AriStoreData, bundle: AriExportBundle) {
     createdAt: now,
     updatedAt: now,
   }));
-  const runEvents: RunEvent[] = bundle.runEvents.map((event) => ({
+  const runEvents: RunEvent[] = source.runEvents.map((event) => ({
     ...event,
     id: randomUUID(),
     runId: requiredMap(runIds, event.runId, "event run"),
@@ -171,19 +192,63 @@ function buildBundle(
   const threadIds = new Set(threads.map((thread) => thread.id));
   const runs = data.runs.filter((run) => threadIds.has(run.threadId));
   const runIds = new Set(runs.map((run) => run.id));
+  const messages = data.messages.filter(
+    (message) => threadIds.has(message.threadId) && message.role !== "tool",
+  );
+  if (
+    messages.some(
+      (message) =>
+        (message.status === "pending" ||
+          message.status === "streaming" ||
+          (message.runtimeChat?.messageKind === "response" &&
+            message.runtimeChat.terminal === undefined)),
+    )
+  ) {
+    throw new StoreConflictError(
+      "An active response cannot be exported. Stop it or wait for it to finish.",
+    );
+  }
   return {
     format: "ari-export/v1",
     scope,
     exportedAt: new Date().toISOString(),
-    project: structuredClone(project),
-    threads: structuredClone(threads),
-    messages: structuredClone(
-      data.messages.filter((message) => threadIds.has(message.threadId) && message.role !== "tool"),
-    ),
-    runs: structuredClone(runs),
-    runTasks: structuredClone(data.runTasks.filter((task) => runIds.has(task.runId))),
-    runEvents: structuredClone(data.runEvents.filter((event) => runIds.has(event.runId))),
+    project: toPublicProject(project),
+    threads: threads.map(toPublicThread),
+    messages: portableMessages(messages),
+    runs: portableRuns(runs),
+    runTasks: data.runTasks
+      .filter((task) => runIds.has(task.runId))
+      .map(toPublicRunTask),
+    runEvents: data.runEvents
+      .filter((event) => runIds.has(event.runId))
+      .map(toPublicRunEvent),
   };
+}
+
+function portableMessages(messages: readonly Message[]): PortableMessage[] {
+  return messages.map((message) => {
+    if (message.status !== "completed" && message.status !== "failed") {
+      throw new StoreConflictError(
+        "An active response cannot be exported. Stop it or wait for it to finish.",
+      );
+    }
+    return {
+      ...toPublicMessage(message),
+      status: message.status,
+    };
+  });
+}
+
+function portableRuns(runs: readonly WorkRun[]): WorkRun[] {
+  return runs.map((run) => ({
+    ...toPublicRun(run),
+    executionSnapshot: createUnresolvedExecutionSnapshot({
+      provider: run.provider,
+      model: run.model,
+      reasoning: run.executionSnapshot.resolvedReasoning,
+      capturedAt: run.executionSnapshot.capturedAt,
+    }),
+  }));
 }
 
 function parseBundle(value: unknown): AriExportBundle {
@@ -277,7 +342,7 @@ function threadFrom(value: Record<string, unknown>): Thread {
   };
 }
 
-function messageFrom(value: Record<string, unknown>): Message {
+function messageFrom(value: Record<string, unknown>): PortableMessage {
   const role = value.role;
   if (role !== "system" && role !== "user" && role !== "assistant") {
     throw new StoreValidationError("Imported message role is invalid.");
@@ -285,6 +350,11 @@ function messageFrom(value: Record<string, unknown>): Message {
   const status = value.status;
   if (status !== "pending" && status !== "streaming" && status !== "completed" && status !== "failed") {
     throw new StoreValidationError("Imported message status is invalid.");
+  }
+  if (status === "pending" || status === "streaming") {
+    throw new StoreValidationError(
+      "Active response state cannot be imported as portable history.",
+    );
   }
   return {
     id: text(value.id, "message id"),
@@ -306,7 +376,6 @@ function messageFrom(value: Record<string, unknown>): Message {
 function runFrom(value: Record<string, unknown>): WorkRun {
   const status = runStatus(value.status);
   const createdAt = text(value.createdAt, "run createdAt");
-  const parsedSnapshot = executionSnapshotSchema.safeParse(value.executionSnapshot);
   return {
     id: text(value.id, "run id"),
     projectId: text(value.projectId, "run projectId"),
@@ -316,13 +385,17 @@ function runFrom(value: Record<string, unknown>): WorkRun {
     objective: text(value.objective, "run objective"),
     status,
     approvalRequired: value.approvalRequired === true,
-    executionSnapshot: parsedSnapshot.success
-      ? parsedSnapshot.data
-      : createUnresolvedExecutionSnapshot({
-          provider: typeof value.provider === "string" ? value.provider : undefined,
-          model: typeof value.model === "string" ? value.model : undefined,
-          capturedAt: createdAt,
-        }),
+    executionSnapshot: createUnresolvedExecutionSnapshot({
+      provider:
+        typeof value.provider === "string"
+          ? value.provider
+          : undefined,
+      model:
+        typeof value.model === "string"
+          ? value.model
+          : undefined,
+      capturedAt: createdAt,
+    }),
     ...(typeof value.result === "string" ? { result: value.result } : {}),
     ...(typeof value.error === "string" ? { error: value.error } : {}),
     ...(typeof value.provider === "string" ? { provider: value.provider } : {}),

@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
 test("keeps the composer inside the viewport and panels independently scrollable", async ({ page }) => {
@@ -25,6 +26,100 @@ test("keeps the composer inside the viewport and panels independently scrollable
   expect(layout.conversationOverflow).toBe("auto");
   expect(layout.projectOverflow).toBe("auto");
   expect(layout.inspectorOverflow).toBe("auto");
+});
+
+test("collapsed panels leave the tab order and the permission picker has complete keyboard behavior", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Keyboard and inert behavior is verified once on desktop.");
+  await page.goto("/");
+
+  const sidebar = page.locator(".sidebar");
+  const inspector = page.locator(".inspector");
+  await page.getByRole("button", { name: "사이드바 닫기" }).click();
+  await expect(sidebar).toHaveAttribute("aria-hidden", "true");
+  await expect(sidebar).toHaveAttribute("inert", "");
+  await page.getByRole("button", { name: "사이드바 열기" }).click();
+  await expect(sidebar).toHaveAttribute("aria-hidden", "false");
+  await expect(sidebar).not.toHaveAttribute("inert", "");
+
+  await page.getByRole("button", { name: "실행 패널 전환" }).click();
+  await expect(inspector).toHaveAttribute("aria-hidden", "true");
+  await expect(inspector).toHaveAttribute("inert", "");
+  await page.getByRole("button", { name: "실행 패널 전환" }).click();
+  await expect(inspector).toHaveAttribute("aria-hidden", "false");
+
+  const permissionTrigger = page.locator(".composer-pill:not(.model-pill)");
+  await permissionTrigger.click();
+  const permissionMenu = page.getByRole("menu", { name: "로컬 도구 승인 방식" });
+  await expect(permissionMenu).toBeVisible();
+  await expect(permissionMenu.getByRole("menuitemradio", { checked: true })).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(permissionMenu.getByRole("menuitemradio").last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(permissionMenu).toBeHidden();
+  await expect(permissionTrigger).toBeFocused();
+
+  await permissionTrigger.click();
+  await page.locator(".topbar").click();
+  await expect(permissionMenu).toBeHidden();
+});
+
+test("switching Chat and Work from an existing conversation starts an explicit new draft", async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Immutable thread mode is verified once on desktop.");
+  const bootstrapResponse = await request.get("/api/bootstrap");
+  expect(bootstrapResponse.ok()).toBeTruthy();
+  const bootstrap = await bootstrapResponse.json();
+  const now = new Date().toISOString();
+  const project = {
+    ...(bootstrap.projects[0] ?? {}),
+    id: "immutable-mode-project",
+    name: "Immutable mode project",
+    status: "active",
+    sensitivity: "internal",
+    updatedAt: now,
+  };
+  const thread = {
+    id: "immutable-chat-thread",
+    projectId: project.id,
+    title: "기존 Chat 대화",
+    mode: "chat",
+    status: "active",
+    temporary: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...bootstrap,
+        projects: [project],
+        threads: [thread],
+        messages: [{
+          id: "immutable-message",
+          threadId: thread.id,
+          role: "user",
+          content: "이 대화의 모드는 바뀌면 안 됩니다.",
+          status: "completed",
+          createdAt: now,
+        }],
+        runs: [],
+        settings: {
+          ...bootstrap.settings,
+          ui: { ...bootstrap.settings?.ui, lastActiveProjectId: project.id },
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: thread.title })).toBeVisible();
+  const work = page.getByRole("button", { name: "Work" });
+  await expect(work).toHaveAttribute("title", "현재 대화는 유지하고 Work 새 대화를 시작합니다.");
+  await work.click();
+  await expect(page.getByRole("heading", { name: "어떤 일을 맡겨볼까요?" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: thread.title })).toHaveCount(0);
+  await expect(work).toHaveClass(/active/);
 });
 
 test("opens settings and closes search without navigating", async ({ page }) => {
@@ -56,6 +151,264 @@ test("opens settings and closes search without navigating", async ({ page }) => 
   await expect(page.getByRole("dialog", { name: "대화 검색" })).toBeVisible();
   await page.getByRole("button", { name: "검색 닫기" }).click();
   await expect(page.getByRole("dialog", { name: "대화 검색" })).toBeHidden();
+});
+
+test("settings modal paints the bootstrap snapshot while diagnostics refresh in the background", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Initial settings paint is verified once on desktop.");
+  await page.route("**/api/settings", async (route) => {
+    if (route.request().method() === "GET") {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    await route.continue();
+  });
+
+  await page.goto("/");
+  const refreshed = page.waitForResponse((response) =>
+    response.request().method() === "GET"
+    && new URL(response.url()).pathname === "/api/settings",
+  );
+  await page.getByRole("button", { name: "Ari 설정 열기" }).click();
+  const dialog = page.getByRole("dialog", { name: "Ari 설정" });
+
+  await expect(dialog.getByRole("navigation", { name: "설정 섹션" })).toBeVisible({ timeout: 1_500 });
+  await expect(dialog.getByRole("tab", { name: "모델 공급자" })).toBeVisible({ timeout: 1_500 });
+  await expect(dialog.getByText("설정을 준비하고 있습니다", { exact: true })).toHaveCount(0);
+  await refreshed;
+});
+
+test("a new conversation shows progress before delayed thread creation finishes", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "First-message progress is verified once on desktop.");
+  await page.route("**/api/threads", async (route) => {
+    if (route.request().method() === "POST") {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    await route.continue();
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "새 작업" }).click();
+  await page.getByPlaceholder("Ari에게 메시지 보내기").fill("첫 메시지 진행 상태 회귀 테스트");
+  await page.getByRole("button", { name: "메시지 보내기" }).click();
+
+  const pending = page.getByRole("status").filter({ hasText: "Ari가 요청을 시작하고 있습니다" });
+  await expect(pending).toBeVisible({ timeout: 750 });
+  await expect(pending.locator("time")).toContainText("초");
+  await expect(page.getByText("데모 모드 응답입니다. 실제 모델은 호출되지 않았습니다.")).toBeVisible({ timeout: 30_000 });
+});
+
+test("stops an in-flight Chat response without leaving an error banner", async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Chat stop behavior is verified once on desktop.");
+  const bootstrapResponse = await request.get("/api/bootstrap");
+  expect(bootstrapResponse.ok()).toBeTruthy();
+  const bootstrap = await bootstrapResponse.json();
+  const now = new Date().toISOString();
+  const project = {
+    ...(bootstrap.projects[0] ?? {}),
+    id: "cancel-project",
+    name: "Cancel project",
+    status: "active",
+    sensitivity: "internal",
+    updatedAt: now,
+  };
+  const thread = {
+    id: "cancel-thread",
+    projectId: project.id,
+    title: "Cancelable response",
+    mode: "chat",
+    status: "active",
+    temporary: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const catalog = [{
+    id: "cancel-provider",
+    label: "Cancel Provider",
+    ownerType: "provider",
+    kind: "test",
+    source: "registered",
+    maxSensitivity: "confidential",
+    models: [{ id: "cancel-model", label: "Cancel Model", reasoningEfforts: ["medium"], modes: ["chat"] }],
+  }];
+  let messages: Array<Record<string, unknown>> = [];
+  let messageBody: Record<string, unknown> | undefined;
+  let releaseMessage!: () => void;
+  const messageRelease = new Promise<void>((resolve) => {
+    releaseMessage = resolve;
+  });
+
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...bootstrap,
+        projects: [project],
+        threads: [thread],
+        messages,
+        runs: [],
+        modelCatalog: catalog,
+        defaultModelSelection: {
+          providerId: catalog[0].id,
+          model: catalog[0].models[0].id,
+          reasoningEffort: "medium",
+          source: "settings",
+        },
+        settings: {
+          ...bootstrap.settings,
+          modelSelection: {
+            providerId: catalog[0].id,
+            model: catalog[0].models[0].id,
+            reasoningEffort: "medium",
+          },
+          ui: { ...bootstrap.settings?.ui, lastActiveProjectId: project.id },
+        },
+      }),
+    });
+  });
+  await page.route("**/api/threads/*/messages", async (route) => {
+    messageBody = route.request().postDataJSON() as Record<string, unknown>;
+    messages = [
+      { id: "cancel-user", threadId: thread.id, role: "user", content: messageBody.content, status: "completed", createdAt: now },
+      { id: "cancel-assistant", threadId: thread.id, role: "assistant", content: "", status: "pending", metadata: { startedAt: now }, createdAt: now },
+    ];
+    await messageRelease;
+    await route.fulfill({
+      status: 499,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "cancelled" }),
+    }).catch(() => undefined);
+  });
+  await page.route("**/api/threads/*/cancel-response", async (route) => {
+    const body = route.request().postDataJSON() as { responseId?: string };
+    expect(body.responseId).toBe(messageBody?.responseId);
+    messages = messages.map((message) => message.id === "cancel-assistant"
+      ? {
+          ...message,
+          content: "응답 생성을 중지했습니다.",
+          error: "응답 생성을 중지했습니다.",
+          status: "failed",
+          metadata: { ...(message.metadata as object), cancelled: true, cancelledAt: new Date().toISOString() },
+        }
+      : message);
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({ cancellationRequested: true, message: messages[1] }),
+    });
+    setTimeout(releaseMessage, 100);
+  });
+
+  await page.goto("/");
+  await page.getByPlaceholder("Ari에게 메시지 보내기").fill("길게 답변해줘");
+  await page.getByRole("button", { name: "메시지 보내기" }).click();
+  await expect(page.getByRole("button", { name: "응답 생성 중지" })).toBeVisible();
+  await page.getByRole("button", { name: "응답 생성 중지" }).click();
+  await expect(page.getByText("응답 생성을 중지했습니다.", { exact: true })).toBeVisible();
+  await expect(page.locator(".message-content.cancelled")).toBeVisible();
+  await expect(page.locator(".error-banner")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "응답 생성 중지" })).toHaveCount(0);
+});
+
+test("restores a pending Chat after refresh and still allows it to be stopped", async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Refresh recovery is verified once on desktop.");
+  const bootstrapResponse = await request.get("/api/bootstrap");
+  expect(bootstrapResponse.ok()).toBeTruthy();
+  const bootstrap = await bootstrapResponse.json();
+  const now = new Date().toISOString();
+  const project = {
+    ...(bootstrap.projects[0] ?? {}),
+    id: "refresh-cancel-project",
+    name: "Refresh cancel project",
+    status: "active",
+    sensitivity: "internal",
+    updatedAt: now,
+  };
+  const thread = {
+    id: "refresh-cancel-thread",
+    projectId: project.id,
+    title: "Refresh pending response",
+    mode: "chat",
+    status: "active",
+    temporary: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const catalog = [{
+    id: "refresh-cancel-provider",
+    label: "Refresh Provider",
+    ownerType: "provider",
+    kind: "test",
+    source: "registered",
+    maxSensitivity: "confidential",
+    models: [{ id: "refresh-cancel-model", label: "Refresh Model", reasoningEfforts: [], modes: ["chat"] }],
+  }];
+  let messagePosts = 0;
+  let messages: Array<Record<string, unknown>> = [
+    { id: "refresh-user", threadId: thread.id, role: "user", content: "아직 답변 중", status: "completed", createdAt: now },
+    { id: "refresh-assistant", threadId: thread.id, role: "assistant", content: "", status: "pending", metadata: { startedAt: now }, createdAt: now },
+  ];
+
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...bootstrap,
+        projects: [project],
+        threads: [thread],
+        messages,
+        runs: [],
+        modelCatalog: catalog,
+        defaultModelSelection: {
+          providerId: catalog[0].id,
+          model: catalog[0].models[0].id,
+          reasoningEffort: "auto",
+          source: "settings",
+        },
+        settings: {
+          ...bootstrap.settings,
+          modelSelection: {
+            providerId: catalog[0].id,
+            model: catalog[0].models[0].id,
+            reasoningEffort: "auto",
+          },
+          ui: { ...bootstrap.settings?.ui, lastActiveProjectId: project.id },
+        },
+      }),
+    });
+  });
+  await page.route("**/api/threads/*/messages", async (route) => {
+    messagePosts += 1;
+    await route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "duplicate" }) });
+  });
+  await page.route("**/api/threads/*/cancel-response", async (route) => {
+    messages = messages.map((message) => message.id === "refresh-assistant"
+      ? {
+          ...message,
+          content: "응답 생성을 중지했습니다.",
+          error: "응답 생성을 중지했습니다.",
+          status: "failed",
+          metadata: { ...(message.metadata as object), cancelled: true, cancelledAt: new Date().toISOString() },
+        }
+      : message);
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({ cancellationRequested: true, message: messages[1] }),
+    });
+  });
+
+  await page.goto("/");
+  await page.reload();
+  await expect(page.getByRole("button", { name: "응답 생성 중지" })).toBeVisible();
+  await page.getByPlaceholder("Ari에게 메시지 보내기").fill("중복 요청 금지");
+  await page.getByPlaceholder("Ari에게 메시지 보내기").press("Enter");
+  await expect.poll(() => messagePosts).toBe(0);
+  await page.getByRole("button", { name: "응답 생성 중지" }).click();
+  await expect(page.locator(".message-content.cancelled")).toContainText("응답 생성을 중지했습니다.");
+  await page.reload();
+  await expect(page.locator(".message-content.cancelled")).toContainText("응답 생성을 중지했습니다.");
+  await expect(page.getByRole("button", { name: "응답 생성 중지" })).toHaveCount(0);
 });
 
 test("reveals project actions on hover and keeps new conversation at the far right", async ({ page }, testInfo) => {
@@ -104,6 +457,13 @@ test("composer exposes only the server-filtered registered model catalog", async
     models: [{ id: "public-only-model", label: "Public-only Model", reasoningEfforts: [], modes: ["chat", "work"] }],
   }];
   let messageBody: Record<string, unknown> | undefined;
+  let failNextModelSave = false;
+  let modelSaveCount = 0;
+  let savedModelSelection = {
+    providerId: catalog[0].id,
+    model: catalog[0].models[0].id,
+    reasoningEffort: "medium",
+  };
 
   await page.route("**/api/bootstrap*", async (route) => {
     await route.fulfill({
@@ -115,31 +475,41 @@ test("composer exposes only the server-filtered registered model catalog", async
         // None of those entries may leak into the composer catalog.
         modelCatalog: catalog,
         defaultModelSelection: {
-          providerId: catalog[0].id,
-          model: catalog[0].models[0].id,
-          reasoningEffort: "medium",
+          ...savedModelSelection,
           source: "settings",
         },
         settings: {
           ...bootstrap.settings,
-          modelSelection: {
-            providerId: catalog[0].id,
-            model: catalog[0].models[0].id,
-            reasoningEffort: "medium",
-          },
+          modelSelection: savedModelSelection,
         },
       }),
     });
   });
   await page.route("**/api/settings", async (route) => {
     const modelSelection = (route.request().postDataJSON() as { modelSelection?: Record<string, unknown> } | null)?.modelSelection;
+    if (route.request().method() === "PATCH") {
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      if (failNextModelSave) {
+        failNextModelSave = false;
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "Model selection save rejected for E2E." }),
+        });
+        return;
+      }
+      if (modelSelection) {
+        modelSaveCount += 1;
+        savedModelSelection = modelSelection as typeof savedModelSelection;
+      }
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
         settings: {
           ...bootstrap.settings,
-          modelSelection: modelSelection ?? bootstrap.settings.modelSelection,
+          modelSelection: savedModelSelection,
         },
       }),
     });
@@ -150,22 +520,26 @@ test("composer exposes only the server-filtered registered model catalog", async
   });
 
   await page.goto("/");
-  await expect(page.locator(".model-pill")).toContainText("Registered E2E Model · 보통");
+  await page.getByPlaceholder("Ari에게 메시지 보내기").fill("등록한 모델로 전달할 요청입니다.");
+  await expect(page.locator(".model-pill")).toContainText("Registered E2E AI · Registered E2E Model · 보통");
   await page.locator(".model-pill").click();
-  const modelMenu = page.getByRole("menu", { name: "모델 설정" });
-  await expect(modelMenu.getByRole("button", { name: /Registered E2E AI/ })).toBeVisible();
-  await expect(modelMenu.getByRole("button", { name: "Registered E2E Model" })).toBeVisible();
-  await expect(modelMenu.getByText("1/2개 현재 선택 가능", { exact: true })).toBeVisible();
-  const workOnlyModel = modelMenu.getByRole("button", { name: /Work-only Model/ });
+  const modelMenu = page.getByRole("dialog", { name: "모델 설정" });
+  const registeredProvider = modelMenu.getByRole("option", { name: /Registered E2E AI/ });
+  await expect(registeredProvider).toBeVisible();
+  await expect(registeredProvider).toContainText("1/2개 사용 가능");
+  await registeredProvider.click();
+  await expect(modelMenu.getByRole("option", { name: /Registered E2E Model/ })).toBeVisible();
+  const workOnlyModel = modelMenu.getByRole("option", { name: /Work-only Model/ });
   await expect(workOnlyModel).toBeDisabled();
   await expect(workOnlyModel).toContainText("현재 Chat 모드를 지원하지 않는 모델입니다.");
   await expect(workOnlyModel).toHaveAttribute("title", "현재 Chat 모드를 지원하지 않는 모델입니다.");
 
-  const publicOnlyProvider = modelMenu.getByRole("button", { name: /Public-only Registered AI/ });
+  await modelMenu.getByRole("button", { name: "공급자 목록으로 돌아가기" }).click();
+  const publicOnlyProvider = modelMenu.getByRole("option", { name: /Public-only Registered AI/ });
   await expect(publicOnlyProvider).toBeVisible();
-  await expect(publicOnlyProvider).toContainText("등록됨 · 현재 정책에서 선택 불가");
-  await publicOnlyProvider.hover();
-  const publicOnlyModel = modelMenu.getByRole("button", { name: /Public-only Model/ });
+  await expect(publicOnlyProvider).toContainText("현재 정책에서 사용 불가");
+  await publicOnlyProvider.click();
+  const publicOnlyModel = modelMenu.getByRole("option", { name: /Public-only Model/ });
   await expect(publicOnlyModel).toBeDisabled();
   await expect(publicOnlyModel).toContainText(
     "프로젝트는 내부(internal) 데이터지만 이 공급자는 공개(public) 데이터까지만 허용됩니다.",
@@ -178,10 +552,17 @@ test("composer exposes only the server-filtered registered model catalog", async
     await expect(modelMenu.getByText(unregistered, { exact: true })).toHaveCount(0);
   }
 
-  await modelMenu.getByRole("button", { name: /Registered E2E AI/ }).hover();
-  await modelMenu.getByRole("button", { name: "낮음" }).click();
-  await expect(page.locator(".model-pill")).toContainText("Registered E2E Model · 낮음");
-  await page.getByPlaceholder("Ari에게 메시지 보내기").fill("등록한 모델로 전달할 요청입니다.");
+  await modelMenu.getByRole("button", { name: "공급자 목록으로 돌아가기" }).click();
+  await modelMenu.getByRole("option", { name: /Registered E2E AI/ }).click();
+  await modelMenu.getByRole("radio", { name: "낮음" }).click();
+  await modelMenu.getByRole("button", { name: "적용" }).click();
+  await expect(page.locator(".model-pill")).toContainText("Registered E2E AI · Registered E2E Model · 낮음", { timeout: 500 });
+  await expect(page.locator(".composer-note")).toContainText("저장 중", { timeout: 500 });
+  await expect(page.locator(".send-button")).toBeDisabled();
+  await expect(page.locator(".composer-note")).toContainText("다음 메시지부터 적용됩니다.", { timeout: 5_000 });
+  await expect(modelMenu).toBeHidden();
+  expect(modelSaveCount).toBe(1);
+  await expect(page.locator(".send-button")).toBeEnabled();
   await page.getByRole("button", { name: "메시지 보내기" }).click();
   await expect.poll(() => messageBody).toBeDefined();
   expect({
@@ -193,6 +574,126 @@ test("composer exposes only the server-filtered registered model catalog", async
     preferredModel: "registered-e2e-model",
     reasoningEffort: "low",
   });
+
+  failNextModelSave = true;
+  await page.locator(".model-pill").click();
+  await modelMenu.getByRole("option", { name: /Registered E2E AI/ }).click();
+  await modelMenu.getByRole("radio", { name: "보통" }).click();
+  await modelMenu.getByRole("button", { name: "적용" }).click();
+  await expect(page.locator(".model-pill")).toContainText("Registered E2E AI · Registered E2E Model · 보통", { timeout: 500 });
+  await expect(page.locator(".error-banner")).toContainText("Model selection save rejected for E2E.", { timeout: 5_000 });
+  await expect(modelMenu).toBeVisible();
+  await expect(modelMenu.locator(".model-picker-error")).toContainText("Model selection save rejected for E2E.");
+  await expect(page.locator(".model-pill")).toContainText("Registered E2E AI · Registered E2E Model · 낮음");
+  expect(modelSaveCount).toBe(1);
+});
+
+test("model picker stays compact, single-surface and keyboard accessible", async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== "desktop-chromium", "Responsive picker behavior is verified once on Chromium.");
+  const bootstrapResponse = await request.get("/api/bootstrap");
+  expect(bootstrapResponse.ok()).toBeTruthy();
+  const bootstrap = await bootstrapResponse.json();
+  const providerId = "provider:user:e2e-compact-picker";
+  const models = Array.from({ length: 20 }, (_, index) => ({
+    id: `compact-model-${index + 1}`,
+    label: `긴 모델 이름 ${String(index + 1).padStart(2, "0")} · Compact reasoning model`,
+    reasoningEfforts: ["low", "medium", "high"],
+    modes: ["chat", "work"],
+  }));
+  const selection = {
+    providerId,
+    model: models[0].id,
+    reasoningEffort: "medium",
+  };
+
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...bootstrap,
+        modelCatalog: [{
+          id: providerId,
+          label: "Compact E2E Provider",
+          ownerType: "provider",
+          kind: "openai-compatible",
+          source: "registered",
+          maxSensitivity: "confidential",
+          models,
+        }],
+        defaultModelSelection: { ...selection, source: "settings" },
+        settings: { ...bootstrap.settings, modelSelection: selection },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  const trigger = page.locator(".model-pill");
+
+  for (const viewport of [{ width: 768, height: 720 }, { width: 360, height: 720 }]) {
+    await page.setViewportSize(viewport);
+    await trigger.click();
+    const picker = page.getByRole("dialog", { name: "모델 설정" });
+    await expect(picker).toBeVisible();
+    const providerList = picker.getByRole("listbox", { name: "등록된 모델 공급자" });
+    await expect(providerList).toBeVisible();
+    const providerRow = providerList.getByRole("option", { name: /Compact E2E Provider/ });
+    const providerAlignment = await providerRow.evaluate((element) => {
+      const row = element.getBoundingClientRect();
+      const arrow = element.lastElementChild?.getBoundingClientRect();
+      return {
+        display: getComputedStyle(element).display,
+        trailingGap: arrow ? row.right - arrow.right : Number.POSITIVE_INFINITY,
+      };
+    });
+    expect(providerAlignment.display).toBe("grid");
+    expect(providerAlignment.trailingGap).toBeLessThanOrEqual(12);
+
+    const rootLayout = await picker.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        left: rect.left,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+        viewportWidth: document.documentElement.clientWidth,
+        viewportHeight: document.documentElement.clientHeight,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    expect(rootLayout.left).toBeGreaterThanOrEqual(0);
+    expect(rootLayout.right).toBeLessThanOrEqual(rootLayout.viewportWidth + 1);
+    expect(rootLayout.bottom).toBeLessThanOrEqual(rootLayout.viewportHeight + 1);
+    expect(rootLayout.width).toBeLessThanOrEqual(344.5);
+    expect(rootLayout.height).toBeLessThanOrEqual(420.5);
+    expect(rootLayout.overflowX).toBe(0);
+
+    await providerRow.click();
+    await expect(providerList).toHaveCount(0);
+    const modelList = picker.getByRole("listbox", { name: "Compact E2E Provider 모델" });
+    await expect(modelList).toBeVisible();
+    const modelLayout = await modelList.evaluate((element) => ({
+      clientHeight: element.clientHeight,
+      scrollHeight: element.scrollHeight,
+      hiddenProviderButtons: document.querySelectorAll("[data-model-provider-id]").length,
+    }));
+    expect(modelLayout.scrollHeight).toBeGreaterThan(modelLayout.clientHeight);
+    expect(modelLayout.hiddenProviderButtons).toBe(0);
+
+    if (viewport.width === 360) {
+      const result = await new AxeBuilder({ page }).include(".model-popover").analyze();
+      expect(result.violations.filter((violation) => ["critical", "serious"].includes(violation.impact ?? ""))).toEqual([]);
+    }
+
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden();
+    await expect(trigger).toBeFocused();
+  }
+
+  await trigger.click();
+  await page.locator(".topbar").click();
+  await expect(page.getByRole("dialog", { name: "모델 설정" })).toBeHidden();
 });
 
 test("switches across registered providers and models with exact visible execution provenance", async ({ page, request }, testInfo) => {
@@ -343,15 +844,16 @@ test("switches across registered providers and models with exact visible executi
     pill: string;
     content: string;
   }) {
-    await page.locator(".model-pill").click();
-    let menu = page.getByRole("menu", { name: "모델 설정" });
-    await menu.getByRole("button", { name: new RegExp(input.provider) }).hover();
-    await menu.getByRole("button", { name: new RegExp(input.model) }).click();
-    await expect(page.locator(".model-pill")).toContainText(input.model);
-    await page.locator(".model-pill").click();
-    menu = page.getByRole("menu", { name: "모델 설정" });
-    await menu.getByRole("button", { name: input.effort, exact: true }).click();
-    await expect(page.locator(".model-pill")).toContainText(input.pill);
+    const currentLabel = await page.locator(".model-pill").innerText();
+    if (!currentLabel.includes(input.pill)) {
+      await page.locator(".model-pill").click();
+      const menu = page.getByRole("dialog", { name: "모델 설정" });
+      await menu.getByRole("option", { name: new RegExp(input.provider) }).click();
+      await menu.getByRole("option", { name: new RegExp(input.model) }).click();
+      await menu.getByRole("radio", { name: input.effort, exact: true }).click();
+      await menu.getByRole("button", { name: "적용" }).click();
+      await expect(page.locator(".model-pill")).toContainText(input.pill);
+    }
 
     await page.getByPlaceholder("Ari에게 메시지 보내기").fill(input.content);
     await page.getByRole("button", { name: "메시지 보내기" }).click();
@@ -443,10 +945,11 @@ test("stale or empty model catalog blocks dispatch and points to Provider settin
   await expect(page.locator(".model-pill")).toContainText("모델 선택 필요");
   await expect(page.locator(".composer-note")).toHaveText("설정에서 사용 가능한 모델 공급자를 등록해야 대화를 시작할 수 있습니다.");
   await page.locator(".model-pill").click();
-  const modelMenu = page.getByRole("menu", { name: "모델 설정" });
+  const modelMenu = page.getByRole("dialog", { name: "모델 설정" });
   const emptyCatalog = modelMenu.getByRole("status");
-  await expect(emptyCatalog).toContainText("등록되어 있고 연결 점검을 통과한 모델이 없습니다.");
-  await expect(emptyCatalog.getByRole("button", { name: "모델 공급자 설정 열기" })).toBeVisible();
+  await expect(emptyCatalog).toContainText("사용할 모델이 없습니다");
+  await expect(emptyCatalog).toContainText("설정에서 공급자를 연결하고 모델을 활성화하세요.");
+  await expect(emptyCatalog.getByRole("button", { name: "공급자 설정 열기" })).toBeVisible();
   await expect(modelMenu.getByText("removed-model", { exact: true })).toHaveCount(0);
 
   await page.locator(".model-pill").click();
@@ -455,6 +958,6 @@ test("stale or empty model catalog blocks dispatch and points to Provider settin
   await expect(page.getByRole("button", { name: "모델을 선택한 뒤 메시지 보내기" })).toBeDisabled();
   await composer.press("Enter");
   await expect(page.locator(".error-banner")).toContainText("사용 가능한 모델을 선택하세요.");
-  await expect(page.getByRole("menu", { name: "모델 설정" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "모델 설정" })).toBeVisible();
   expect(messageRequests).toBe(0);
 });

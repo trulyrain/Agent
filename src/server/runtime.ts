@@ -1,6 +1,9 @@
 import type {
+  CostSource,
+  EstimateMetadata,
   ProviderReadiness,
   ProviderStatus,
+  Message,
   ReasoningEffort,
   ResolvedModelSelection,
   Role,
@@ -13,10 +16,36 @@ import type {
   UsageSource,
   WorkRun,
 } from "@/core/types";
+import type {
+  AgentDefinition,
+  ModelProfile,
+  RegistryCollections,
+  RuntimeProfile,
+} from "@/core/registry";
+import {
+  RuntimeCancellationRecoveryWorker,
+  type RuntimeCancellationRecoveryClient,
+} from "./agent-host/cancel-recovery";
+import { cancelRuntimeSessionWithPolicy } from "./agent-host/cancel-policy";
+import {
+  createAgentHostClient,
+  requireAgentHostClient,
+} from "./agent-host/client";
+import {
+  HostOwnedWorkRuntimeExecutor,
+  type WorkRuntimeExecutionInput,
+  type WorkRuntimeSelection,
+} from "./agent-host/work-runtime-executor";
+import { HostOwnedWorkRuntimeWorktreeProvisioner } from "./agent-host/work-runtime-worktree";
+import { AgentHostDurableWorkCoordinator } from "./agent-host/durable-work-coordinator";
+import { createReadOnlyWorkRuntimePolicy } from "./agent-host/runtime-policy";
 import {
   AriOrchestrator,
+  type ChatInput,
+  type ChatResult,
   createOrchestrator,
   createStorePersistence,
+  type DurableWorkCoordinator,
 } from "./orchestrator";
 import { createProviderGateway, type ProviderGateway } from "./providers";
 import { createRegistryHttpProviders } from "./providers/registry-factory";
@@ -25,17 +54,34 @@ import { isLikelyChatModel } from "./registry/model-qualification";
 import { DeterministicModelRouter } from "./router";
 import { redactText } from "./security";
 import { AriJsonStore, StoreConflictError, StoreNotFoundError, store } from "./store";
+import { LocalWorkspaceBackend } from "./workspaces/backend";
+import { loadVerifiedWorktreeArtifactEvidence } from "./workspaces/worktree-artifact-evidence";
 
 export interface EnrichedRun extends WorkRun {
   tasks: RunTask[];
   events: RunEvent[];
 }
 
+interface ActiveChatResponse {
+  controller: AbortController;
+  responseId?: string;
+}
+
+export type RuntimeChatCancellationClient =
+  RuntimeCancellationRecoveryClient;
+
+export interface ChatResponseCancellation {
+  cancellationRequested: boolean;
+  message?: Message;
+}
+
 export interface ProviderUsageSummary {
   provider: string;
   requests: number;
   measuredRequests: number;
+  unavailableRequests: number;
   costMeasuredRequests: number;
+  costUnavailableRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -45,7 +91,9 @@ export interface ModelUsageSummary {
   model: string;
   requests: number;
   measuredRequests: number;
+  unavailableRequests: number;
   costMeasuredRequests: number;
+  costUnavailableRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -54,7 +102,9 @@ export interface AgentUsageSummary {
   agentRole: string;
   requests: number;
   measuredRequests: number;
+  unavailableRequests: number;
   costMeasuredRequests: number;
+  costUnavailableRequests: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -66,6 +116,8 @@ export interface UsageSummary {
   costMeasuredRequests: number;
   costUnavailableRequests: number;
   sources: UsageSource[];
+  costSources: CostSource[];
+  estimates: UsageEstimateSummary[];
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -75,27 +127,39 @@ export interface UsageSummary {
   byAgent: AgentUsageSummary[];
 }
 
+export interface UsageEstimateSummary {
+  kind: "tokens" | "cost";
+  method: string;
+  confidence: EstimateMetadata["confidence"];
+  requests: number;
+}
+
 export interface ResolvedAgentModelSelection {
   agentDefinitionId: string;
   agentDefinitionRevision: number;
+  agentDisplayName: string;
   providerId: string;
   model: string;
   reasoningEffort: ReasoningEffort;
+  modelProfileId: string;
+  modelProfileRevision: number;
+  ownerProfileId: string;
+  ownerProfileRevision: number;
+  runtimeProfileId?: string;
+  runtimeProfileRevision?: number;
+  capabilities: string[];
+  reasoningEfforts: ReasoningEffort[];
+  maxSensitivity: Sensitivity;
+  local: boolean;
+  toolAllowlist: string[];
+  runtimeExecution?: WorkRuntimeSelection;
 }
 
 interface DispatchSelectionContext {
   mode?: RunMode;
   sensitivity?: Sensitivity;
+  projectId?: string;
 }
-
-const WORK_DISPATCH_ROLES: readonly Role[] = [
-  "planner",
-  "researcher",
-  "coder",
-  "analyst",
-  "verifier",
-  "synthesizer",
-];
 
 export class AriRuntime {
   readonly store: AriJsonStore;
@@ -103,21 +167,66 @@ export class AriRuntime {
   readonly orchestrator: AriOrchestrator;
   private readonly controllers = new Map<string, AbortController>();
   private readonly executions = new Map<string, Promise<unknown>>();
+  private readonly activeChats = new Map<string, ActiveChatResponse>();
+  private readonly preCancelledChatResponses = new Map<string, number>();
   private initialization?: Promise<void>;
   private readonly registryProviderIds = new Set<string>();
   private readonly secrets: SecretStore;
+  private readonly runtimeChatCancellationClient?: RuntimeChatCancellationClient;
+  private configuredRuntimeChatCancellationClient?: RuntimeChatCancellationClient;
+  private runtimeCancellationRecovery?: RuntimeCancellationRecoveryWorker;
+  private readonly injectedWorkRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
+  private readonly hostWorkRuntimeEnabled: boolean;
+  private configuredWorkRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
   private registrySyncQueue: Promise<void> = Promise.resolve();
 
-  constructor(options: { store?: AriJsonStore; gateway?: ProviderGateway; secrets?: SecretStore } = {}) {
+  constructor(options: {
+    store?: AriJsonStore;
+    gateway?: ProviderGateway;
+    secrets?: SecretStore;
+    runtimeChatCancellationClient?: RuntimeChatCancellationClient;
+    workRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
+    durableWorkCoordinator?: DurableWorkCoordinator;
+    /** Test/canary injection only until the Windows production controller gate closes. */
+    hostWorkRuntimeEnabled?: boolean;
+  } = {}) {
     this.store = options.store ?? store;
     this.gateway = options.gateway ?? createProviderGateway();
     this.secrets = options.secrets ?? secretStore;
+    this.runtimeChatCancellationClient =
+      options.runtimeChatCancellationClient;
+    this.injectedWorkRuntimeExecutor = options.workRuntimeExecutor;
+    this.hostWorkRuntimeEnabled = options.hostWorkRuntimeEnabled ??
+      (
+        Boolean(options.workRuntimeExecutor) ||
+        process.env.ARI_WINDOWS_RUNTIME_LAUNCH === "1"
+      );
     const router = new DeterministicModelRouter(this.gateway);
+    const configuredHost = createAgentHostClient();
+    const durableWorkCoordinator =
+      options.durableWorkCoordinator ??
+      (configuredHost
+        ? new AgentHostDurableWorkCoordinator(configuredHost)
+        : undefined);
     this.orchestrator = createOrchestrator({
       gateway: this.gateway,
       router,
       persistence: createStorePersistence(this.store),
       maxParallel: Number(process.env.ARI_MAX_PARALLEL_AGENTS) || 3,
+      resolveAgentModelSelection: (role, context) =>
+        this.resolveAgentModelSelection(role, context),
+      executeWorkRuntime: (input) => this.executeWorkRuntime({
+        ...input.context,
+        request: input.request,
+        selection: input.selection,
+      }),
+      loadWorktreeEvidence: ({ projectId, worktreeResult }) =>
+        loadVerifiedWorktreeArtifactEvidence({
+          backend: new LocalWorkspaceBackend(this.store),
+          projectId,
+          worktreeResult,
+        }),
+      durableWorkCoordinator,
     });
   }
 
@@ -127,6 +236,11 @@ export class AriRuntime {
         this.initialization = undefined;
         throw error;
       });
+    } else {
+      void this.initialization.then(
+        () => this.scheduleRuntimeCancellationRecovery(false),
+        () => undefined,
+      );
     }
     return this.initialization;
   }
@@ -304,8 +418,7 @@ export class AriRuntime {
           const modes: RunMode[] = ["chat"];
           if (
             model.capabilities.includes("json") &&
-            descriptor.capabilities.has("json") &&
-            WORK_DISPATCH_ROLES.every((role) => descriptor.roles.has(role))
+            descriptor.capabilities.has("json")
           ) {
             modes.push("work");
           }
@@ -352,7 +465,7 @@ export class AriRuntime {
             reasoningEfforts: [],
             modes: [
               "chat",
-              ...(demo.capabilities.has("json") && WORK_DISPATCH_ROLES.every((role) => demo.roles.has(role))
+              ...(demo.capabilities.has("json")
                 ? ["work" as const]
                 : []),
             ],
@@ -396,6 +509,30 @@ export class AriRuntime {
     role: Role,
     context: DispatchSelectionContext = {},
   ): Promise<ResolvedAgentModelSelection | undefined> {
+    return this.resolveAgentModelSelectionInternal(role, context);
+  }
+
+  async resolveAgentForModelSelection(
+    role: Role,
+    selection: {
+      providerId: string;
+      model: string;
+      reasoningEffort: ReasoningEffort;
+    },
+    context: DispatchSelectionContext = {},
+  ): Promise<ResolvedAgentModelSelection | undefined> {
+    return this.resolveAgentModelSelectionInternal(role, context, selection);
+  }
+
+  private async resolveAgentModelSelectionInternal(
+    role: Role,
+    context: DispatchSelectionContext,
+    exactSelection?: {
+      providerId: string;
+      model: string;
+      reasoningEffort: ReasoningEffort;
+    },
+  ): Promise<ResolvedAgentModelSelection | undefined> {
     const [registry, catalog] = await Promise.all([
       this.store.registrySnapshot(),
       this.selectableModelCatalog(),
@@ -412,6 +549,7 @@ export class AriRuntime {
     const allowedModelIds = new Set(agent.modelSelector.allowedModelIds);
     if (agent.modelSelector.mode === "manual" && !allowedModelIds.size) return undefined;
     const allowedRuntimeIds = new Set(agent.runtimeSelector.allowedRuntimeIds);
+    const allowedRuntimeKinds = new Set(agent.runtimeSelector.allowedKinds);
     const descriptors = new Map(this.gateway.descriptors().map((descriptor) => [descriptor.id, descriptor]));
     const candidates = registry.modelProfiles
       .filter((model) =>
@@ -421,13 +559,27 @@ export class AriRuntime {
         (!allowedModelIds.size || allowedModelIds.has(model.id)) &&
         (!agent.modelSelector.requiredCapabilities.length ||
           agent.modelSelector.requiredCapabilities.every((capability) => model.capabilities.includes(capability))) &&
-        (!allowedRuntimeIds.size || Boolean(model.runtimeProfileId && allowedRuntimeIds.has(model.runtimeProfileId))))
+        runtimeSelectionAllowed(
+          model.runtimeProfileId,
+          allowedRuntimeIds,
+          allowedRuntimeKinds,
+          registry.runtimeProfiles,
+        ))
       .flatMap((profile) => {
-        const providerId = profile.providerConnectionId ?? profile.runtimeProfileId;
+        const providerId = profile.providerConnectionId === "provider:system:demo"
+          ? "demo"
+          : profile.providerConnectionId ?? profile.runtimeProfileId;
         const owner = providerId ? catalog.find((item) => item.id === providerId) : undefined;
         const model = owner?.models.find((item) => item.id === profile.modelId);
         const descriptor = providerId ? descriptors.get(providerId) : undefined;
-        return providerId && owner && model && descriptor && catalogModelAllowed(owner, model, context)
+        const needsJson = role === "planner" || role === "verifier";
+        return providerId && owner && model && descriptor &&
+          (!exactSelection ||
+            (providerId === exactSelection.providerId && model.id === exactSelection.model)) &&
+          descriptor.roles.has(role) &&
+          (!needsJson || (descriptor.capabilities.has("json") &&
+            profile.capabilities.includes("json"))) &&
+          catalogModelAllowed(owner, model, { sensitivity: context.sensitivity })
           ? [{ profile, providerId, model, descriptor }]
           : [];
       })
@@ -439,17 +591,101 @@ export class AriRuntime {
         left.profile.id.localeCompare(right.profile.id));
     const selected = candidates[0];
     if (!selected) return undefined;
-    const requestedReasoning = agent.defaultReasoning;
+    const requestedReasoning = exactSelection?.reasoningEffort ?? agent.defaultReasoning;
     const reasoningEffort = requestedReasoning === "auto" || selected.model.reasoningEfforts.includes(requestedReasoning)
       ? requestedReasoning
       : "auto";
+    if (exactSelection && reasoningEffort !== exactSelection.reasoningEffort) return undefined;
+    const runtimeExecution = workRuntimeSelection({
+      registry,
+      agent,
+      modelProfile: selected.profile,
+      providerId: selected.providerId,
+      modelId: selected.model.id,
+      reasoningEffort,
+      projectId: context.projectId,
+      hostWorkRuntimeEnabled: this.hostWorkRuntimeEnabled,
+    });
+    const runtimeProfile = selected.profile.runtimeProfileId
+      ? registry.runtimeProfiles.find(
+          (item) => item.id === selected.profile.runtimeProfileId,
+        )
+      : undefined;
+    const providerConnection = selected.profile.providerConnectionId
+      ? registry.providerConnections.find(
+          (item) => item.id === selected.profile.providerConnectionId,
+        )
+      : undefined;
+    const ownerProfile = providerConnection ?? runtimeProfile;
+    if (!ownerProfile) return undefined;
+    const maxSensitivity =
+      ownerProfile.schemaVersion === 2
+        ? ownerProfile.maxSensitivity
+        : "public";
+    const capabilities = [...new Set([
+      ...selected.profile.capabilities,
+      ...selected.descriptor.capabilities,
+    ])].sort();
+    const reasoningEfforts = [...new Set<ReasoningEffort>([
+      "auto",
+      ...selected.profile.reasoningEfforts,
+      ...selected.model.reasoningEfforts,
+      reasoningEffort,
+    ])];
     return {
       agentDefinitionId: agent.id,
       agentDefinitionRevision: agent.revision,
+      agentDisplayName: agent.displayName,
       providerId: selected.providerId,
       model: selected.model.id,
       reasoningEffort,
+      modelProfileId: selected.profile.id,
+      modelProfileRevision: selected.profile.revision,
+      ownerProfileId: ownerProfile.id,
+      ownerProfileRevision: ownerProfile.revision,
+      ...(runtimeProfile
+        ? {
+            runtimeProfileId: runtimeProfile.id,
+            runtimeProfileRevision: runtimeProfile.revision,
+          }
+        : {}),
+      capabilities,
+      reasoningEfforts,
+      maxSensitivity,
+      local:
+        runtimeProfile?.kind === "local-llm" ||
+        Boolean(
+          providerConnection &&
+            providerConnection.networkPolicy === "local-only" &&
+            isLoopbackBaseUrl(providerConnection.baseUrl),
+        ),
+      toolAllowlist: [...agent.toolAllowlist],
+      ...(runtimeExecution ? { runtimeExecution } : {}),
     };
+  }
+
+  private executeWorkRuntime(input: WorkRuntimeExecutionInput) {
+    return this.resolveWorkRuntimeExecutor().execute(input);
+  }
+
+  private resolveWorkRuntimeExecutor(): HostOwnedWorkRuntimeExecutor {
+    if (this.injectedWorkRuntimeExecutor) return this.injectedWorkRuntimeExecutor;
+    if (!this.configuredWorkRuntimeExecutor) {
+      const host = requireAgentHostClient();
+      const workspaceResolver = new LocalWorkspaceBackend(
+        this.store,
+      );
+      this.configuredWorkRuntimeExecutor = new HostOwnedWorkRuntimeExecutor({
+        host,
+        workspaceResolver,
+        worktreeProvisioner:
+          new HostOwnedWorkRuntimeWorktreeProvisioner(
+            host,
+            workspaceResolver,
+          ),
+      });
+    }
+    return this.configuredWorkRuntimeExecutor;
   }
 
   async defaultModelSelection(
@@ -483,6 +719,7 @@ export class AriRuntime {
         source: "agent",
         agentDefinitionId: agent.agentDefinitionId,
         agentDefinitionRevision: agent.agentDefinitionRevision,
+        agentDisplayName: agent.agentDisplayName,
       };
     }
     const eligible = catalog.flatMap((owner) =>
@@ -568,9 +805,208 @@ export class AriRuntime {
     );
   }
 
+  async executeChat(input: ChatInput, responseId?: string): Promise<ChatResult> {
+    if (this.activeChats.has(input.threadId)) {
+      throw new StoreConflictError("이 대화에서는 이미 응답을 생성하고 있습니다.");
+    }
+    if (
+      (await this.store.listMessages(input.threadId)).some(
+        (message) =>
+          message.role === "assistant" &&
+          (message.status === "pending" ||
+            message.status === "streaming"),
+      )
+    ) {
+      throw new StoreConflictError(
+        "이 대화에는 아직 종료되지 않은 응답이 있습니다.",
+      );
+    }
+    if (this.activeChats.has(input.threadId)) {
+      throw new StoreConflictError("이 대화에서는 이미 응답을 생성하고 있습니다.");
+    }
+
+    const controller = new AbortController();
+    const active: ActiveChatResponse = { controller, responseId };
+    this.clearExpiredPreCancelledChats();
+    if (
+      responseId &&
+      this.preCancelledChatResponses.delete(chatResponseKey(input.threadId, responseId))
+    ) {
+      controller.abort();
+    }
+    this.activeChats.set(input.threadId, active);
+    const execution = this.orchestrator.chat({
+      ...input,
+      responseId,
+      signal: controller.signal,
+    });
+
+    try {
+      return await execution;
+    } finally {
+      if (this.activeChats.get(input.threadId) === active) {
+        this.activeChats.delete(input.threadId);
+      }
+    }
+  }
+
+  async cancelChatResponse(
+    threadId: string,
+    responseId?: string,
+  ): Promise<ChatResponseCancellation> {
+    await this.initialize();
+    const thread = await this.store.getThread(threadId);
+    if (!thread) throw new StoreNotFoundError("Thread", threadId);
+    if (thread.mode !== "chat") {
+      throw new StoreConflictError("Chat 대화의 응답만 이 경로에서 중지할 수 있습니다.");
+    }
+
+    this.clearExpiredPreCancelledChats();
+    const active = this.activeChats.get(threadId);
+    const matchingActive =
+      active &&
+      (!responseId || active.responseId === responseId)
+        ? active
+        : undefined;
+
+    const pendingMessages = (await this.store.listMessages(threadId))
+      .filter(
+        (message) =>
+          message.role === "assistant" &&
+          (message.status === "pending" || message.status === "streaming"),
+      )
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const matchingPending = responseId
+      ? pendingMessages.filter(
+          (message) => pendingMessageResponseId(message) === responseId,
+        )
+      : pendingMessages;
+    if (matchingPending.length > 1) {
+      throw new StoreConflictError(
+        "중지할 응답이 여러 개라 대상을 확인할 수 없습니다.",
+      );
+    }
+    if (
+      responseId &&
+      pendingMessages.length > 0 &&
+      matchingPending.length === 0
+    ) {
+      throw new StoreConflictError(
+        "요청한 응답 ID가 현재 대기 중인 응답과 일치하지 않습니다.",
+      );
+    }
+    if (active && !matchingActive && matchingPending.length > 0) {
+      throw new StoreConflictError(
+        "이 대화의 실행 소유권이 충돌하여 응답을 중지하지 않았습니다.",
+      );
+    }
+    if (active && !matchingActive) {
+      return { cancellationRequested: false };
+    }
+    const pending = matchingPending[0];
+    if (
+      matchingActive &&
+      pending &&
+      matchingActive.responseId !== pendingMessageResponseId(pending)
+    ) {
+      throw new StoreConflictError(
+        "이 대화의 실행과 대기 응답 ID가 일치하지 않아 중지하지 않았습니다.",
+      );
+    }
+    if (
+      matchingActive &&
+      pending?.runtimeChat?.messageKind === "response"
+    ) {
+      throw new StoreConflictError(
+        "이 대화에 Legacy와 Runtime 실행이 동시에 남아 있어 중지하지 않았습니다.",
+      );
+    }
+
+    if (pending?.runtimeChat?.messageKind === "response") {
+      const binding = pending.runtimeChat.execution;
+      const client =
+        this.resolveRuntimeChatCancellationClient() ??
+        requireAgentHostClient();
+      try {
+        const current = await client.getRuntimeSession({
+          sessionId: binding.runtimeSessionId,
+        });
+        const cancellation = await cancelRuntimeSessionWithPolicy({
+          session: current.session,
+          store: this.store,
+          client,
+          expectedThreadId: thread.id,
+          expectedResponseId: pending.runtimeChat.responseId,
+        });
+        return {
+          cancellationRequested: cancellation.cancellationRequested,
+        };
+      } finally {
+        // The policy helper may have committed a reserved/dispatched intent
+        // before an ambiguous Host failure. Wake after the attempt settles so
+        // recovery cannot depend on another unrelated HTTP request.
+        this.scheduleRuntimeCancellationRecovery(true);
+      }
+    }
+
+    matchingActive?.controller.abort();
+    if (!active && !pending && responseId) {
+      this.rememberPreCancelledChat(threadId, responseId);
+    }
+    if (!pending) {
+      return {
+        cancellationRequested: Boolean(matchingActive || (!active && responseId)),
+      };
+    }
+
+    const cancelledAt = new Date().toISOString();
+    const message = await this.store.settleChatResponse({
+      messageId: pending.id,
+      ...(pendingMessageResponseId(pending)
+        ? { responseId: pendingMessageResponseId(pending) }
+        : {}),
+      content: "응답 생성을 중지했습니다.",
+      status: "failed",
+      error: "응답 생성을 중지했습니다.",
+      metadata: {
+        ...(pending.metadata ?? {}),
+        cancelled: true,
+        cancelledAt,
+      },
+    });
+    return { cancellationRequested: true, message };
+  }
+
+  private clearExpiredPreCancelledChats(): void {
+    const now = Date.now();
+    for (const [responseId, expiresAt] of this.preCancelledChatResponses) {
+      if (expiresAt <= now) this.preCancelledChatResponses.delete(responseId);
+    }
+  }
+
+  private rememberPreCancelledChat(threadId: string, responseId: string): void {
+    this.clearExpiredPreCancelledChats();
+    while (this.preCancelledChatResponses.size >= 128) {
+      const oldest = this.preCancelledChatResponses.keys().next().value;
+      if (typeof oldest !== "string") break;
+      this.preCancelledChatResponses.delete(oldest);
+    }
+    this.preCancelledChatResponses.set(
+      chatResponseKey(threadId, responseId),
+      Date.now() + 30_000,
+    );
+  }
+
   async startApprovedRun(runId: string, feedback?: string): Promise<WorkRun> {
     const current = await this.store.getRun(runId);
     if (!current) throw new Error(`Work run '${runId}' was not found.`);
+    if (!isWorkApprovalSourceStatus(current.status)) {
+      throw new StoreConflictError(
+        current.metadata?.supersededByRunId
+          ? "This Work plan was superseded. Approve the latest plan revision instead."
+          : "Only a Work run awaiting approval can be started.",
+      );
+    }
     if (this.executions.has(runId)) throw new Error("This Work run is already executing.");
 
     const controller = new AbortController();
@@ -620,10 +1056,81 @@ export class AriRuntime {
   async reviseRun(runId: string, feedback: string): Promise<WorkRun> {
     const current = await this.store.getRun(runId);
     if (!current) throw new StoreNotFoundError("Work run", runId);
-    if (current.status !== "awaiting_approval") {
-      throw new StoreConflictError("Only a Work plan awaiting approval can be revised.");
+    if (!isWorkRevisionSourceStatus(current.status)) {
+      throw new StoreConflictError(
+        "Only an approval-waiting or terminal Work run can create a revision.",
+      );
     }
-    return (await this.orchestrator.reviseWork({ runId, feedback })).run;
+    const metadata = current.metadata ?? {};
+    const revisionNumber =
+      (typeof metadata.revisionNumber === "number" &&
+      Number.isSafeInteger(metadata.revisionNumber) &&
+      metadata.revisionNumber > 0
+        ? metadata.revisionNumber
+        : 1) + 1;
+    const preferredProvider =
+      typeof metadata.preferredProvider === "string"
+        ? metadata.preferredProvider
+        : current.provider;
+    const preferredModel =
+      typeof metadata.preferredModel === "string"
+        ? metadata.preferredModel
+        : current.model;
+    const reasoningEffort = isReasoningEffortValue(metadata.reasoningEffort)
+      ? metadata.reasoningEffort
+      : "auto";
+    const mainAgentSelection =
+      preferredProvider && preferredModel
+        ? await this.resolveAgentForModelSelection(
+            "main",
+            {
+              providerId: preferredProvider,
+              model: preferredModel,
+              reasoningEffort,
+            },
+            {
+              mode: "work",
+              sensitivity: current.sensitivity,
+              projectId: current.projectId,
+            },
+          )
+        : undefined;
+    if (!mainAgentSelection) {
+      throw new StoreConflictError(
+        "The revision cannot freeze an eligible Main Agent model.",
+      );
+    }
+    const result = await this.orchestrator.planWork({
+      projectId: current.projectId,
+      threadId: current.threadId,
+      objective: current.objective,
+      sensitivity: current.sensitivity,
+      requestedByMessageId: current.requestedByMessageId,
+      approvalRequired: true,
+      ...(preferredProvider ? { preferredProvider } : {}),
+      ...(preferredModel ? { preferredModel } : {}),
+      reasoningEffort,
+      agentDefinitionId: mainAgentSelection.agentDefinitionId,
+      agentDefinitionRevision: mainAgentSelection.agentDefinitionRevision,
+      agentDisplayName: mainAgentSelection.agentDisplayName,
+      mainAgentSelection,
+      parentRunId: current.id,
+      revisionNumber,
+      revisionFeedback: feedback,
+    });
+    if (current.status === "awaiting_approval") {
+      await this.orchestrator.cancelDurableWork(current.id);
+      await this.store.updateRun(current.id, {
+        status: "cancelled",
+        error: "Superseded by an approved plan revision.",
+        completedAt: new Date().toISOString(),
+        metadata: {
+          ...(current.metadata ?? {}),
+          supersededByRunId: result.run.id,
+        },
+      });
+    }
+    return result.run;
   }
 
   async cancelRun(runId: string): Promise<WorkRun> {
@@ -637,6 +1144,7 @@ export class AriRuntime {
     ) {
       return run;
     }
+    await this.orchestrator.cancelDurableWork(runId);
     const controller = this.controllers.get(runId);
     if (controller) {
       await this.store.updateRun(runId, { cancelRequestedAt: new Date().toISOString() });
@@ -660,8 +1168,55 @@ export class AriRuntime {
   private async initializeOnce(): Promise<void> {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
+    await this.store.normalizeInterruptedMessages();
     await this.store.purgeExpiredTemporaryThreads();
     await this.syncRegisteredProviders();
+    this.scheduleRuntimeCancellationRecovery(true);
+  }
+
+  private resolveRuntimeChatCancellationClient():
+    | RuntimeChatCancellationClient
+    | undefined {
+    if (this.runtimeChatCancellationClient) {
+      return this.runtimeChatCancellationClient;
+    }
+    if (!this.configuredRuntimeChatCancellationClient) {
+      this.configuredRuntimeChatCancellationClient =
+        createAgentHostClient();
+    }
+    return this.configuredRuntimeChatCancellationClient;
+  }
+
+  /**
+   * Wakes only the durable Web-side cancellation recovery worker. It never
+   * starts a Runtime or model process and is safe to call after either a
+   * successful or ambiguous cancel attempt.
+   */
+  wakeRuntimeCancellationRecovery(): void {
+    this.scheduleRuntimeCancellationRecovery(true);
+  }
+
+  private scheduleRuntimeCancellationRecovery(force: boolean): void {
+    let client: RuntimeChatCancellationClient | undefined;
+    try {
+      client = this.resolveRuntimeChatCancellationClient();
+    } catch {
+      // Recovery is best-effort and must not make unrelated Ari surfaces
+      // unavailable because the loopback Host configuration is invalid.
+      return;
+    }
+    if (!client) return;
+    if (!this.runtimeCancellationRecovery) {
+      this.runtimeCancellationRecovery =
+        new RuntimeCancellationRecoveryWorker(this.store, client);
+    }
+    if (force) {
+      this.runtimeCancellationRecovery.wake();
+      return;
+    }
+    void this.runtimeCancellationRecovery
+      .recoverDue()
+      .catch(() => undefined);
   }
 }
 
@@ -672,6 +1227,32 @@ function catalogModelAllowed(
 ): boolean {
   return (!context.mode || model.modes.includes(context.mode)) &&
     (!context.sensitivity || allowsSensitivity(owner.maxSensitivity, context.sensitivity));
+}
+
+function runtimeSelectionAllowed(
+  runtimeProfileId: string | undefined,
+  allowedRuntimeIds: ReadonlySet<string>,
+  allowedRuntimeKinds: ReadonlySet<RuntimeProfile["kind"]>,
+  runtimeProfiles: readonly RuntimeProfile[],
+): boolean {
+  if (!allowedRuntimeIds.size && !allowedRuntimeKinds.size) return true;
+  if (runtimeProfileId && allowedRuntimeIds.has(runtimeProfileId)) return true;
+  const runtimeKind = runtimeProfileId
+    ? runtimeProfiles.find((runtime) => runtime.id === runtimeProfileId)?.kind
+    : "direct-llm";
+  return Boolean(runtimeKind && allowedRuntimeKinds.has(runtimeKind));
+}
+
+function chatResponseKey(threadId: string, responseId: string): string {
+  return `${threadId}:${responseId}`;
+}
+
+function pendingMessageResponseId(message: Message): string | undefined {
+  if (message.runtimeChat?.messageKind === "response") {
+    return message.runtimeChat.responseId;
+  }
+  const value = message.metadata?.responseId;
+  return typeof value === "string" ? value : undefined;
 }
 
 function allowsSensitivity(maximum: Sensitivity, requested: Sensitivity): boolean {
@@ -707,6 +1288,7 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
   const byProvider = new Map<string, ProviderUsageSummary>();
   const byModel = new Map<string, ModelUsageSummary>();
   const byAgent = new Map<string, AgentUsageSummary>();
+  const estimateSummaries = new Map<string, UsageEstimateSummary>();
   const summary: UsageSummary = {
     requests: 0,
     measuredRequests: 0,
@@ -714,6 +1296,8 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
     costMeasuredRequests: 0,
     costUnavailableRequests: 0,
     sources: [],
+    costSources: [],
+    estimates: [],
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
@@ -724,25 +1308,71 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
   };
 
   const sources = new Set<UsageSource>();
+  const costSources = new Set<CostSource>();
   for (const entry of entries) {
-    const source = entry.source ?? "unavailable";
-    sources.add(source);
+    const declaredSource = isUsageSource(entry.source)
+      ? entry.source
+      : "unavailable";
+    const inputTokens = entry.inputTokens;
+    const outputTokens = entry.outputTokens;
+    const totalTokens = entry.totalTokens;
+    const estimatedCostUsd = entry.estimatedCostUsd;
     summary.requests += 1;
-    const measured = source !== "unavailable";
-    const costMeasured = entry.costSource
-      ? entry.costSource !== "unavailable"
-      : entry.estimatedCostUsd > 0;
+    const measured =
+      declaredSource !== "unavailable" &&
+      isUsageTokenCount(inputTokens) &&
+      isUsageTokenCount(outputTokens) &&
+      isUsageTokenCount(totalTokens) &&
+      totalTokens >= inputTokens + outputTokens &&
+      (declaredSource === "estimated"
+        ? isEstimateMetadata(entry.usageEstimate)
+        : entry.usageEstimate === undefined);
+    const source: UsageSource = measured ? declaredSource : "unavailable";
+    sources.add(source);
+    const costMeasured =
+      (entry.costSource === "provider_reported" &&
+        isNonNegativeUsageNumber(estimatedCostUsd) &&
+        entry.costEstimate === undefined) ||
+      (entry.costSource === "configured_estimate" &&
+        isNonNegativeUsageNumber(estimatedCostUsd) &&
+        isEstimateMetadata(entry.costEstimate));
+    const effectiveCostSource: CostSource = costMeasured
+      ? entry.costSource!
+      : "unavailable";
+    costSources.add(effectiveCostSource);
+    if (
+      measured &&
+      source === "estimated" &&
+      isEstimateMetadata(entry.usageEstimate)
+    ) {
+      recordUsageEstimate(
+        estimateSummaries,
+        "tokens",
+        entry.usageEstimate,
+      );
+    }
+    if (
+      costMeasured &&
+      effectiveCostSource === "configured_estimate" &&
+      isEstimateMetadata(entry.costEstimate)
+    ) {
+      recordUsageEstimate(
+        estimateSummaries,
+        "cost",
+        entry.costEstimate,
+      );
+    }
     if (measured) {
       summary.measuredRequests += 1;
-      summary.inputTokens += entry.inputTokens;
-      summary.outputTokens += entry.outputTokens;
-      summary.totalTokens += entry.totalTokens;
+      summary.inputTokens += inputTokens;
+      summary.outputTokens += outputTokens;
+      summary.totalTokens += totalTokens;
     } else {
       summary.unavailableRequests += 1;
     }
     if (costMeasured) {
       summary.costMeasuredRequests += 1;
-      summary.estimatedCostUsd += entry.estimatedCostUsd;
+      summary.estimatedCostUsd += estimatedCostUsd;
     } else {
       summary.costUnavailableRequests += 1;
     }
@@ -750,18 +1380,24 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
       provider: entry.provider,
       requests: 0,
       measuredRequests: 0,
+      unavailableRequests: 0,
       costMeasuredRequests: 0,
+      costUnavailableRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     provider.requests += 1;
     if (measured) {
       provider.measuredRequests += 1;
-      provider.totalTokens += entry.totalTokens;
+      provider.totalTokens += totalTokens;
+    } else {
+      provider.unavailableRequests += 1;
     }
     if (costMeasured) {
       provider.costMeasuredRequests += 1;
-      provider.estimatedCostUsd += entry.estimatedCostUsd;
+      provider.estimatedCostUsd += estimatedCostUsd;
+    } else {
+      provider.costUnavailableRequests += 1;
     }
     byProvider.set(entry.provider, provider);
     const modelKey = `${entry.provider}\u0000${entry.model}`;
@@ -770,37 +1406,51 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
       model: entry.model,
       requests: 0,
       measuredRequests: 0,
+      unavailableRequests: 0,
       costMeasuredRequests: 0,
+      costUnavailableRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     model.requests += 1;
     if (measured) {
       model.measuredRequests += 1;
-      model.totalTokens += entry.totalTokens;
+      model.totalTokens += totalTokens;
+    } else {
+      model.unavailableRequests += 1;
     }
     if (costMeasured) {
       model.costMeasuredRequests += 1;
-      model.estimatedCostUsd += entry.estimatedCostUsd;
+      model.estimatedCostUsd += estimatedCostUsd;
+    } else {
+      model.costUnavailableRequests += 1;
     }
     byModel.set(modelKey, model);
-    const agentRole = entry.agentRole ?? "unknown";
+    const agentRole = isUsageAgentRole(entry.agentRole)
+      ? entry.agentRole
+      : "unknown";
     const agent = byAgent.get(agentRole) ?? {
       agentRole,
       requests: 0,
       measuredRequests: 0,
+      unavailableRequests: 0,
       costMeasuredRequests: 0,
+      costUnavailableRequests: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
     };
     agent.requests += 1;
     if (measured) {
       agent.measuredRequests += 1;
-      agent.totalTokens += entry.totalTokens;
+      agent.totalTokens += totalTokens;
+    } else {
+      agent.unavailableRequests += 1;
     }
     if (costMeasured) {
       agent.costMeasuredRequests += 1;
-      agent.estimatedCostUsd += entry.estimatedCostUsd;
+      agent.estimatedCostUsd += estimatedCostUsd;
+    } else {
+      agent.costUnavailableRequests += 1;
     }
     byAgent.set(agentRole, agent);
   }
@@ -813,7 +1463,220 @@ export function summarizeUsage(entries: readonly UsageEntry[]): UsageSummary {
   );
   summary.byAgent = [...byAgent.values()].sort((left, right) => left.agentRole.localeCompare(right.agentRole));
   summary.sources = [...sources].sort();
+  summary.costSources = [...costSources].sort();
+  summary.estimates = [...estimateSummaries.values()].sort(
+    (left, right) =>
+      left.kind.localeCompare(right.kind) ||
+      left.method.localeCompare(right.method) ||
+      left.confidence.localeCompare(right.confidence),
+  );
   return summary;
+}
+
+function isNonNegativeUsageNumber(
+  value: number | undefined,
+): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function workRuntimeSelection(input: {
+  registry: RegistryCollections;
+  agent: AgentDefinition;
+  modelProfile: ModelProfile;
+  providerId: string;
+  modelId: string;
+  reasoningEffort: ReasoningEffort;
+  projectId?: string;
+  hostWorkRuntimeEnabled: boolean;
+}): WorkRuntimeSelection | undefined {
+  if (
+    !input.hostWorkRuntimeEnabled ||
+    !input.projectId ||
+    !input.modelProfile.runtimeProfileId
+  ) return undefined;
+  const runtime = input.registry.runtimeProfiles.find(
+    (item) => item.id === input.modelProfile.runtimeProfileId,
+  );
+  if (
+    !runtime ||
+    runtime.kind !== "codex-cli" ||
+    !runtime.enabled ||
+    runtime.userDisabled ||
+    runtime.availability !== "ready" ||
+    !runtime.capabilities.includes("workspace-read")
+  ) {
+    return undefined;
+  }
+  const workspace = input.registry.workspaceBindings
+    .filter((item) =>
+      item.projectId === input.projectId &&
+      item.kind === "managed" &&
+      item.managedBy === "system" &&
+      item.enabled &&
+      !item.userDisabled &&
+      item.status === "ready")
+    .sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt) ||
+      right.revision - left.revision)[0];
+  if (!workspace) return undefined;
+  const sourceRepositoryWorkspace =
+    input.agent.roles.includes("coder")
+      ? input.registry.workspaceBindings
+          .filter(
+            (item) =>
+              item.projectId === input.projectId &&
+              (item.kind === "linked-folder" ||
+                item.kind === "git-worktree") &&
+              item.enabled &&
+              !item.userDisabled &&
+              item.status === "ready",
+          )
+          .sort(
+            (left, right) =>
+              Number(right.kind === "linked-folder") -
+                Number(left.kind === "linked-folder") ||
+              right.updatedAt.localeCompare(left.updatedAt) ||
+              right.revision - left.revision,
+          )[0]
+      : undefined;
+  if (
+    input.agent.roles.includes("coder") &&
+    (input.agent.workspaceAccess !== "git-worktree" ||
+      !sourceRepositoryWorkspace)
+  ) {
+    return undefined;
+  }
+  try {
+    const policy = createReadOnlyWorkRuntimePolicy(input.agent);
+    return {
+      runtimeKind: "codex-cli",
+      runtimeProfileId: runtime.id,
+      runtimeProfileRevision: runtime.revision,
+      modelProfileId: input.modelProfile.id,
+      modelProfileRevision: input.modelProfile.revision,
+      workspaceBindingId: workspace.id,
+      workspaceBindingRevision: workspace.revision,
+      permissionPolicyId: policy.snapshot.permissionPolicyId,
+      permissionPolicyHash: policy.permissionPolicyHash,
+      agentDefinitionId: input.agent.id,
+      agentDefinitionRevision: input.agent.revision,
+      providerId: input.providerId,
+      requestedModel: input.modelId,
+      resolvedModel: input.modelId,
+      requestedReasoning: input.reasoningEffort,
+      resolvedReasoning: input.reasoningEffort,
+      toolGrant: [...policy.snapshot.toolAllowlist],
+      ...(sourceRepositoryWorkspace
+        ? {
+            worktree: {
+              sourceWorkspaceBindingId:
+                sourceRepositoryWorkspace.id,
+              sourceWorkspaceBindingRevision:
+                sourceRepositoryWorkspace.revision,
+              sourceRepositoryRelativePath: "",
+            },
+          }
+        : {}),
+      timeoutMs: input.agent.timeoutMs,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function isUsageTokenCount(value: number | undefined): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= 1_000_000_000_000_000
+  );
+}
+
+function isLoopbackBaseUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" ||
+      host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function isReasoningEffortValue(
+  value: unknown,
+): value is ReasoningEffort {
+  return value === "auto" || value === "minimal" || value === "low" ||
+    value === "medium" || value === "high" || value === "xhigh" ||
+    value === "max" || value === "ultra";
+}
+
+export function isWorkRevisionSourceStatus(
+  value: WorkRun["status"],
+): boolean {
+  return (
+    value === "awaiting_approval" ||
+    value === "completed" ||
+    value === "failed" ||
+    value === "cancelled" ||
+    value === "interrupted"
+  );
+}
+
+export function isWorkApprovalSourceStatus(
+  value: WorkRun["status"],
+): boolean {
+  return value === "awaiting_approval";
+}
+
+function isUsageSource(value: unknown): value is UsageSource {
+  return (
+    value === "provider_reported" ||
+    value === "cli_reported" ||
+    value === "estimated" ||
+    value === "unavailable"
+  );
+}
+
+function isUsageAgentRole(value: unknown): value is Role {
+  return (
+    value === "main" ||
+    value === "planner" ||
+    value === "researcher" ||
+    value === "coder" ||
+    value === "analyst" ||
+    value === "verifier" ||
+    value === "synthesizer"
+  );
+}
+
+function isEstimateMetadata(
+  value: UsageEntry["usageEstimate"] | UsageEntry["costEstimate"],
+): value is EstimateMetadata {
+  return Boolean(
+    value &&
+      /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(value.method) &&
+      (value.confidence === "low" ||
+        value.confidence === "medium" ||
+        value.confidence === "high"),
+  );
+}
+
+function recordUsageEstimate(
+  summaries: Map<string, UsageEstimateSummary>,
+  kind: UsageEstimateSummary["kind"],
+  metadata: EstimateMetadata,
+): void {
+  const key = `${kind}\u0000${metadata.method}\u0000${metadata.confidence}`;
+  const existing = summaries.get(key) ?? {
+    kind,
+    method: metadata.method,
+    confidence: metadata.confidence,
+    requests: 0,
+  };
+  existing.requests += 1;
+  summaries.set(key, existing);
 }
 
 export function sanitizeProviderDetail(detail: string | undefined): string | undefined {

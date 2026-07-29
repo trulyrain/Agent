@@ -1,0 +1,409 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { AgentHostDatabase } from "@/agent-host/database";
+import { AgentHostServer } from "@/agent-host/server";
+import type {
+  ModelResponse,
+  ProviderReadiness,
+  ReasoningEffort,
+  Role,
+} from "@/core/types";
+import {
+  AriOrchestrator,
+  createStorePersistence,
+  type WorkAgentModelSelection,
+} from "@/server/orchestrator";
+import {
+  ALL_ROLES,
+  ProviderGateway,
+  type CompleteRequest,
+  type ModelProvider,
+  type ProviderDescriptor,
+} from "@/server/providers";
+import { DeterministicModelRouter } from "@/server/router";
+import { AriJsonStore } from "@/server/store";
+import { AgentHostClient } from "./client";
+import { AgentHostDurableWorkCoordinator } from "./durable-work-coordinator";
+import { toPublicOrchestrationSnapshot } from "./public-orchestration-projection";
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  while (roots.length) {
+    await rm(roots.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Web Work to durable Agent Host integration", () => {
+  it("persists exact specialist dispatches, usage and history across a real Host restart", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ari-web-host-work-"));
+    roots.push(root);
+    const databasePath = path.join(root, "agent-host.sqlite");
+    const store = new AriJsonStore({ dataDir: path.join(root, "web-store") });
+    await store.initialize();
+    const project = await store.createProject({
+      name: "Durable Work",
+      description: "Web-to-Host integration",
+      instructions: "Use assigned Agents.",
+      sensitivity: "internal",
+    });
+    const thread = await store.createThread({
+      projectId: project.id,
+      mode: "work",
+    });
+    const token = "w".repeat(48);
+    const database = new AgentHostDatabase(databasePath);
+    const server = new AgentHostServer({
+      database,
+      token,
+      hostId: "host-web-work-one",
+      port: 0,
+    });
+    await server.start();
+    const client = new AgentHostClient({ baseUrl: server.url, token });
+    const provider = new DurableWorkProvider();
+    const gateway = new ProviderGateway([provider]);
+    const coordinator = new AgentHostDurableWorkCoordinator(client);
+    const mainAgentSelection: WorkAgentModelSelection = {
+      agentDefinitionId: "agent:main:v3",
+      agentDefinitionRevision: 3,
+      agentDisplayName: "Main Agent",
+      providerId: provider.descriptor.id,
+      model: provider.descriptor.model,
+      reasoningEffort: "high",
+      modelProfileId: "model:test:main",
+      modelProfileRevision: 4,
+      ownerProfileId: "provider:test:durable",
+      ownerProfileRevision: 5,
+      capabilities: ["text", "json"],
+      reasoningEfforts: ["auto", "high"],
+      maxSensitivity: "confidential",
+      local: true,
+      toolAllowlist: [],
+    };
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      persistence: createStorePersistence(store),
+      durableWorkCoordinator: coordinator,
+      resolveAgentModelSelection: async (role) =>
+        selection(role, provider.descriptor.id),
+    });
+
+    let runId = "";
+    try {
+      const planned = await orchestrator.planWork({
+        projectId: project.id,
+        threadId: thread.id,
+        objective: "Research the release and analyze the findings.",
+        preferredProvider: provider.descriptor.id,
+        preferredModel: provider.descriptor.model,
+        reasoningEffort: "high",
+        agentDefinitionId: "agent:main:v3",
+        agentDefinitionRevision: 3,
+        mainAgentSelection,
+      });
+      runId = planned.run.id;
+      let result;
+      try {
+        result = await orchestrator.approveWork({
+          runId,
+          approved: true,
+        });
+      } catch (error) {
+        const failed = await client.orchestrationSnapshot(runId) as {
+          tasks?: Array<Record<string, unknown>>;
+          attempts?: Array<Record<string, unknown>>;
+        };
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)}; ` +
+          `tasks=${JSON.stringify(failed.tasks)}; ` +
+          `attempts=${JSON.stringify(failed.attempts)}`,
+        );
+      }
+      expect(result.run.status).toBe("completed");
+
+      const snapshot = (await client.orchestrationSnapshot(runId)) as {
+        run: Record<string, unknown>;
+        attempts: Array<Record<string, unknown>>;
+        usage: Array<Record<string, unknown>>;
+      };
+      expect(snapshot.run).toMatchObject({
+        state: "completed",
+        project_id: project.id,
+        thread_id: thread.id,
+      });
+      expect(snapshot.attempts).toHaveLength(4);
+      expect(
+        snapshot.attempts.every(
+          (attempt) =>
+            typeof attempt.attempt_id === "string" &&
+            /^attempt-[a-f0-9]{48}$/u.test(
+              attempt.attempt_id,
+            ),
+        ),
+      ).toBe(true);
+      expect(snapshot.attempts).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          agent_definition_id: "agent:researcher:v2",
+          provider_connection_id: "provider:test:durable",
+          model_profile_id: "model:test:researcher",
+          state: "completed",
+        }),
+        expect.objectContaining({
+          agent_definition_id: "agent:analyst:v2",
+          provider_connection_id: "provider:test:durable",
+          model_profile_id: "model:test:analyst",
+          state: "completed",
+        }),
+        expect.objectContaining({
+          agent_definition_id: "agent:verifier:v2",
+          model_profile_id: "model:test:verifier",
+          state: "completed",
+        }),
+        expect.objectContaining({
+          agent_definition_id: "agent:main:v3",
+          model_profile_id: "model:test:main",
+          state: "completed",
+        }),
+      ]));
+      expect(
+        snapshot.usage.filter((entry) => entry.state === "settled"),
+      ).toHaveLength(4);
+      expect(
+        snapshot.usage.filter((entry) => entry.state === "settled"),
+      ).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          source: "provider",
+          input_tokens: 12,
+          output_tokens: 8,
+          total_tokens: 20,
+        }),
+      ]));
+      const publicSnapshot = toPublicOrchestrationSnapshot(snapshot, {
+        runId,
+        projectId: project.id,
+        threadId: thread.id,
+      });
+      expect(publicSnapshot.attempts).toHaveLength(4);
+      expect(JSON.stringify(publicSnapshot)).not.toContain(
+        "result_evidence_hash",
+      );
+      const projectedTasks = await store.listRunTasks(runId);
+      expect(projectedTasks).toHaveLength(2);
+      expect(projectedTasks.every((task) => task.status === "completed")).toBe(true);
+
+      const revision = await orchestrator.planWork({
+        projectId: project.id,
+        threadId: thread.id,
+        objective: "Revise the completed result without overwriting it.",
+        preferredProvider: provider.descriptor.id,
+        preferredModel: provider.descriptor.model,
+        reasoningEffort: "high",
+        agentDefinitionId: mainAgentSelection.agentDefinitionId,
+        agentDefinitionRevision: mainAgentSelection.agentDefinitionRevision,
+        mainAgentSelection,
+        parentRunId: runId,
+        revisionNumber: 2,
+        revisionFeedback: "Add a concise risk section.",
+      });
+      expect(revision.run.id).not.toBe(runId);
+      expect((await store.getRun(runId))?.status).toBe("completed");
+      const historyBeforeRestart = (await client.orchestrationThreadHistory(
+        thread.id,
+      )) as Array<{ run: Record<string, unknown> }>;
+      expect(historyBeforeRestart).toHaveLength(2);
+      expect(historyBeforeRestart[1]?.run).toMatchObject({
+        run_id: revision.run.id,
+        parent_run_id: runId,
+        revision_number: 2,
+        state: "awaiting-approval",
+      });
+
+      for (let index = 2; index <= 3; index += 1) {
+        const nextThread = await store.createThread({
+          projectId: project.id,
+          mode: "work",
+        });
+        const next = await orchestrator.planWork({
+          projectId: project.id,
+          threadId: nextThread.id,
+          objective: `Consecutive durable Work ${index}.`,
+          preferredProvider: provider.descriptor.id,
+          preferredModel: provider.descriptor.model,
+          reasoningEffort: "high",
+          agentDefinitionId: mainAgentSelection.agentDefinitionId,
+          agentDefinitionRevision: mainAgentSelection.agentDefinitionRevision,
+          mainAgentSelection,
+        });
+        const completed = await orchestrator.approveWork({
+          runId: next.run.id,
+          approved: true,
+        });
+        expect(completed.run.status).toBe("completed");
+        const nextSnapshot = await client.orchestrationSnapshot(
+          next.run.id,
+        ) as {
+          run: Record<string, unknown>;
+          attempts: Array<Record<string, unknown>>;
+        };
+        expect(nextSnapshot.run.state).toBe("completed");
+        expect(nextSnapshot.attempts).toHaveLength(4);
+        expect(
+          nextSnapshot.attempts.every(
+            (attempt) => attempt.state === "completed",
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      await server.close();
+      database.close();
+    }
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restartedServer = new AgentHostServer({
+      database: restartedDatabase,
+      token,
+      hostId: "host-web-work-two",
+      port: 0,
+    });
+    await restartedServer.start();
+    try {
+      const restartedClient = new AgentHostClient({
+        baseUrl: restartedServer.url,
+        token,
+      });
+      const history = (await restartedClient.orchestrationThreadHistory(
+        thread.id,
+      )) as Array<{ run: Record<string, unknown> }>;
+      expect(history).toHaveLength(2);
+      expect(history[0]?.run).toMatchObject({
+        run_id: runId,
+        state: "completed",
+      });
+      expect(history[1]?.run).toMatchObject({
+        parent_run_id: runId,
+        revision_number: 2,
+        state: "awaiting-approval",
+      });
+    } finally {
+      await restartedServer.close();
+      restartedDatabase.close();
+    }
+  });
+});
+
+class DurableWorkProvider implements ModelProvider {
+  readonly descriptor: ProviderDescriptor = {
+    id: "durable-provider",
+    label: "Durable provider",
+    model: "durable-model",
+    remote: false,
+    costClass: 0,
+    maxSensitivity: "confidential",
+    capabilities: new Set(["text", "json", "workspace"]),
+    roles: new Set(ALL_ROLES),
+    qualityByRole: Object.fromEntries(
+      ALL_ROLES.map((role) => [role, 100]),
+    ),
+    reasoningEfforts: {
+      "durable-model": ["high"],
+      "researcher-model": ["auto", "high"],
+      "analyst-model": ["auto", "high"],
+      "verifier-model": ["auto", "high"],
+    },
+  };
+
+  async readiness(): Promise<ProviderReadiness> {
+    return { id: this.descriptor.id, configured: true, ready: true };
+  }
+
+  async complete(request: CompleteRequest): Promise<ModelResponse> {
+    let text = "direct";
+    if (request.role === "planner") {
+      text = JSON.stringify({
+        summary: "Parallel research and analysis",
+        tasks: [
+          {
+            id: "research",
+            title: "Research",
+            description: "Find source facts",
+            role: "researcher",
+            dependsOn: [],
+          },
+          {
+            id: "analysis",
+            title: "Analyze",
+            description: "Analyze implications",
+            role: "analyst",
+            dependsOn: [],
+          },
+        ],
+      });
+    } else if (request.role === "verifier") {
+      text = JSON.stringify({ ok: true, notes: [] });
+    } else if (request.role === "synthesizer") {
+      text = "Durable final response";
+    } else {
+      text = `${request.role} completed`;
+    }
+    return {
+      id: crypto.randomUUID(),
+      provider: this.descriptor.id,
+      model: request.model ?? this.descriptor.model,
+      text,
+      finishReason: "stop",
+      usage: {
+        inputTokens: 12,
+        outputTokens: 8,
+        totalTokens: 20,
+        estimatedCostUsd: 0,
+      },
+      usageSource: "provider_reported",
+      costSource: "provider_reported",
+      ...(request.role === "researcher"
+        ? {
+            evidence: [{
+              kind: "web-search" as const,
+              status: "completed" as const,
+              sources: [{
+                url: "https://cesium.com/blog/releases/",
+                domain: "cesium.com",
+              }],
+            }],
+          }
+        : {}),
+    };
+  }
+}
+
+function selection(
+  role: Role,
+  providerId: string,
+): WorkAgentModelSelection | undefined {
+  if (role !== "researcher" && role !== "analyst" && role !== "verifier") {
+    return undefined;
+  }
+  const reasoningEfforts: ReasoningEffort[] = ["auto", "high"];
+  return {
+    agentDefinitionId: `agent:${role}:v2`,
+    agentDefinitionRevision: 2,
+    agentDisplayName: `${role} Agent`,
+    providerId,
+    model: `${role}-model`,
+    reasoningEffort: "high",
+    modelProfileId: `model:test:${role}`,
+    modelProfileRevision: 4,
+    ownerProfileId: "provider:test:durable",
+    ownerProfileRevision: 5,
+    capabilities: ["text", "json", "workspace"],
+    reasoningEfforts,
+    maxSensitivity: "confidential",
+    local: true,
+    toolAllowlist: role === "researcher" ? ["web-search"] : [],
+  };
+}

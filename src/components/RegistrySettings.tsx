@@ -10,6 +10,8 @@ import {
   Cloud,
   Copy,
   ExternalLink,
+  Globe2,
+  GitBranch,
   KeyRound,
   LoaderCircle,
   Plus,
@@ -24,6 +26,10 @@ import {
 import { useEffect, useId, useMemo, useState } from "react";
 
 import {
+  evaluateAc05Readiness,
+  type Ac05WorkspaceSummary,
+} from "@/core/ac05-readiness";
+import {
   PROVIDER_ADAPTER_MANIFESTS,
   providerAdapterManifest,
   type ConnectionKind,
@@ -31,10 +37,14 @@ import {
 } from "@/core/provider-manifests";
 import type { AgentDefinition, ModelProfile, RuntimeProfile } from "@/core/registry";
 import type { Sensitivity } from "@/core/types";
-import type { PublicProviderConnection, PublicRegistrySnapshot } from "@/server/registry/public";
+import type {
+  PublicForgeConnection,
+  PublicProviderConnection,
+  PublicRegistrySnapshot,
+} from "@/server/registry/public";
 
 type Collection = "providers" | "models" | "runtimes" | "agents";
-type Tab = "providers" | "agents";
+type Tab = "providers" | "agents" | "forge";
 type SetupStatus = "ready" | "action-required" | "not-applicable" | "not-verified";
 type SetupSummary = {
   runtime: SetupCheck;
@@ -157,10 +167,24 @@ type AgentDraft = {
   reasoning: string;
   fallback: "none" | "same-provider" | "policy-routed";
   permission: string;
-  workspace: "none" | "read";
+  workspace: "none" | "read" | "git-worktree";
+  webSearch: boolean;
   concurrency: number;
   timeoutMinutes: number;
   retries: number;
+  enabled: boolean;
+};
+type ForgeDraft = {
+  id?: string;
+  revision?: number;
+  kind?: "github" | "gitlab";
+  displayName: string;
+  baseUrl: string;
+  credential: string;
+  status: "idle" | "ready" | "unavailable" | "unauthorized";
+  detail: string;
+  setupToken?: string;
+  needsReconnect: boolean;
   enabled: boolean;
 };
 
@@ -190,11 +214,31 @@ const emptyAgent = (): AgentDraft => ({
   fallback: "policy-routed",
   permission: "policy:default:ask",
   workspace: "read",
+  webSearch: false,
   concurrency: 1,
   timeoutMinutes: 10,
   retries: 1,
   enabled: true,
 });
+const emptyForge = (): ForgeDraft => ({
+  displayName: "",
+  baseUrl: "",
+  credential: "",
+  status: "idle",
+  detail: "",
+  needsReconnect: true,
+  enabled: true,
+});
+
+class RegistryRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "RegistryRequestError";
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -203,7 +247,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
+  if (!response.ok) {
+    throw new RegistryRequestError(
+      body.error ?? body.detail ?? `HTTP ${response.status}`,
+      response.status,
+    );
+  }
   return body as T;
 }
 
@@ -214,6 +263,9 @@ export function RegistrySettings({
   onDiagnose,
   onDirtyChange,
   credentialStore,
+  workspaces,
+  activeProjectId,
+  onOpenProjectSettings,
 }: {
   registry: PublicRegistrySnapshot;
   onRegistry: (registry: PublicRegistrySnapshot) => void;
@@ -221,20 +273,26 @@ export function RegistrySettings({
   onDiagnose: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
   credentialStore?: { available: boolean; kind: "windows-dpapi" | "memory" };
+  workspaces: Ac05WorkspaceSummary[];
+  activeProjectId?: string;
+  onOpenProjectSettings?: (projectId?: string) => void;
 }) {
   const [tab, setTab] = useState<Tab>("providers");
   const [query, setQuery] = useState("");
   const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft>();
   const [agentDraft, setAgentDraft] = useState<AgentDraft>();
+  const [forgeDraft, setForgeDraft] = useState<ForgeDraft>();
   const [connectionBaseline, setConnectionBaseline] = useState<string>();
   const [agentBaseline, setAgentBaseline] = useState<string>();
+  const [forgeBaseline, setForgeBaseline] = useState<string>();
   const [busy, setBusy] = useState(false);
 
   const connectionDirty = Boolean(connectionDraft && JSON.stringify(connectionDraft) !== connectionBaseline);
   const agentDirty = Boolean(agentDraft && JSON.stringify(agentDraft) !== agentBaseline);
+  const forgeDirty = Boolean(forgeDraft && JSON.stringify(forgeDraft) !== forgeBaseline);
   useEffect(() => {
-    onDirtyChange?.(connectionDirty || agentDirty);
-  }, [agentDirty, connectionDirty, onDirtyChange]);
+    onDirtyChange?.(connectionDirty || agentDirty || forgeDirty);
+  }, [agentDirty, connectionDirty, forgeDirty, onDirtyChange]);
 
   const owners = useMemo<Owner[]>(() => [
     ...registry.providerConnections.filter(activeRecord).map((item) => ({
@@ -270,6 +328,18 @@ export function RegistrySettings({
   const visibleOwners = userOwners.filter((item) => !normalizedQuery || `${item.label} ${kindLabel(item.kind)}`.toLocaleLowerCase().includes(normalizedQuery));
   const currentAgents = registry.agentDefinitions.filter((item) => item.isCurrent && item.managedBy === "user" && !item.userDisabled);
   const visibleAgents = currentAgents.filter((item) => !normalizedQuery || `${item.displayName} ${roleLabels[item.roles[0]] ?? item.roles[0]}`.toLocaleLowerCase().includes(normalizedQuery));
+  const currentForgeConnections = (registry.forgeConnections ?? []).filter(activeRecord);
+  const visibleForgeConnections = currentForgeConnections.filter(
+    (item) =>
+      !normalizedQuery ||
+      `${item.displayName} ${item.kind} ${item.baseUrl}`
+        .toLocaleLowerCase()
+        .includes(normalizedQuery),
+  );
+  const ac05Readiness = useMemo(
+    () => evaluateAc05Readiness(registry, workspaces, activeProjectId),
+    [activeProjectId, registry, workspaces],
+  );
 
   function beginConnection(draft: ConnectionDraft, baseline: ConnectionDraft = draft) {
     setConnectionDraft(draft);
@@ -279,8 +349,12 @@ export function RegistrySettings({
     setAgentDraft(draft);
     setAgentBaseline(JSON.stringify(baseline));
   }
+  function beginForge(draft: ForgeDraft, baseline: ForgeDraft = draft) {
+    setForgeDraft(draft);
+    setForgeBaseline(JSON.stringify(baseline));
+  }
   function confirmDiscard() {
-    return (!connectionDirty && !agentDirty) || window.confirm("저장하지 않은 변경사항을 버릴까요?");
+    return (!connectionDirty && !agentDirty && !forgeDirty) || window.confirm("저장하지 않은 변경사항을 버릴까요?");
   }
   function resetConnection() {
     setConnectionDraft(undefined);
@@ -289,6 +363,10 @@ export function RegistrySettings({
   function resetAgent() {
     setAgentDraft(undefined);
     setAgentBaseline(undefined);
+  }
+  function resetForge() {
+    setForgeDraft(undefined);
+    setForgeBaseline(undefined);
   }
 
   async function mutate(
@@ -368,6 +446,7 @@ export function RegistrySettings({
       });
     }
     resetAgent();
+    resetForge();
   }
 
   async function discoverConnection() {
@@ -550,6 +629,236 @@ export function RegistrySettings({
     }
   }
 
+  function editForge(item: PublicForgeConnection) {
+    if (busy || !confirmDiscard()) return;
+    beginForge({
+      id: item.id,
+      revision: item.revision,
+      kind: item.kind,
+      displayName: item.displayName,
+      baseUrl: item.baseUrl,
+      credential: "",
+      status: "idle",
+      detail:
+        item.health === "ready"
+          ? "마지막 인증은 성공했습니다. 설정을 변경하거나 저장하려면 다시 확인하세요."
+          : "Forge origin과 Access Token 권한을 다시 확인하세요.",
+      needsReconnect: true,
+      enabled: item.enabled,
+    });
+    resetConnection();
+    resetAgent();
+  }
+
+  async function probeForge() {
+    if (
+      !forgeDraft?.kind ||
+      !forgeDraft.displayName.trim() ||
+      !forgeDraft.baseUrl.trim()
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      if (forgeDraft.setupToken) {
+        await request(
+          `/api/registry/forge/setup/${encodeURIComponent(forgeDraft.setupToken)}`,
+          { method: "DELETE" },
+        ).catch(() => undefined);
+      }
+      const result = await request<{
+        status: "ready";
+        detail: string;
+        setupToken: string;
+        authenticatedAccountId?: string;
+      }>("/api/registry/forge/prepare", {
+        method: "POST",
+        body: JSON.stringify({
+          ...(forgeDraft.id
+            ? { connectionId: forgeDraft.id }
+            : {}),
+          displayName: forgeDraft.displayName.trim(),
+          kind: forgeDraft.kind,
+          baseUrl: forgeDraft.baseUrl.trim(),
+          ...(forgeDraft.credential
+            ? { credential: forgeDraft.credential }
+            : {}),
+        }),
+      });
+      setForgeDraft({
+        ...forgeDraft,
+        credential: "",
+        status: result.status,
+        detail: result.authenticatedAccountId
+          ? `${result.detail} 계정 ID ${result.authenticatedAccountId}`
+          : result.detail,
+        setupToken: result.setupToken,
+        needsReconnect: false,
+      });
+      onMessage(result.detail);
+    } catch (error) {
+      const detail =
+        error instanceof Error
+          ? error.message
+          : "Forge 연결을 확인하지 못했습니다.";
+      const status =
+        error instanceof RegistryRequestError &&
+        error.status === 401
+          ? "unauthorized"
+          : "unavailable";
+      setForgeDraft((current) =>
+        current
+          ? {
+              ...current,
+              credential: "",
+              status,
+              detail,
+              setupToken: undefined,
+              needsReconnect: true,
+            }
+          : current,
+      );
+      onMessage(detail);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveForge() {
+    if (
+      !forgeDraft?.kind ||
+      forgeDraft.status !== "ready" ||
+      forgeDraft.needsReconnect ||
+      !forgeDraft.setupToken
+    ) {
+      onMessage("먼저 Forge 연결과 인증정보를 확인하세요.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await request<{
+        registry: PublicRegistrySnapshot;
+        probe: { detail: string };
+      }>("/api/registry/forge/commit", {
+        method: "POST",
+        body: JSON.stringify({
+          setupToken: forgeDraft.setupToken,
+          enabled: forgeDraft.enabled,
+        }),
+      });
+      onRegistry(result.registry);
+      resetForge();
+      onMessage("Forge 연결을 저장했습니다.");
+    } catch (error) {
+      onMessage(
+        error instanceof Error
+          ? error.message
+          : "Forge 연결을 저장하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function closeForge() {
+    if (busy) return false;
+    if (!confirmDiscard()) return false;
+    const draft = forgeDraft;
+    if (draft?.setupToken) {
+      setBusy(true);
+      try {
+        await request(
+          `/api/registry/forge/setup/${encodeURIComponent(draft.setupToken)}`,
+          { method: "DELETE" },
+        );
+      } catch (error) {
+        onMessage(
+          error instanceof Error
+            ? error.message
+            : "임시 Forge 인증정보를 정리하지 못했습니다.",
+        );
+        setBusy(false);
+        return false;
+      }
+      setBusy(false);
+    }
+    resetForge();
+    return true;
+  }
+
+  async function deleteForge() {
+    if (
+      !forgeDraft?.id ||
+      !window.confirm(
+        "이 Forge 연결과 저장된 인증정보를 제거할까요? 기존 Run 감사 이력은 유지됩니다.",
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await request<{
+        registry: PublicRegistrySnapshot;
+      }>(
+        `/api/registry/forge/${encodeURIComponent(forgeDraft.id)}`,
+        { method: "DELETE" },
+      );
+      onRegistry(result.registry);
+      resetForge();
+      onMessage("Forge 연결을 제거했습니다.");
+    } catch (error) {
+      onMessage(
+        error instanceof Error
+          ? error.message
+          : "Forge 연결을 제거하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeForgeCredential() {
+    if (
+      !forgeDraft?.id ||
+      !window.confirm(
+        "저장된 Forge Access Token을 제거할까요? 연결은 즉시 비활성화됩니다.",
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await request<{
+        registry: PublicRegistrySnapshot;
+      }>(
+        `/api/registry/forge/${encodeURIComponent(forgeDraft.id)}/credential`,
+        { method: "DELETE" },
+      );
+      onRegistry(result.registry);
+      setForgeDraft({
+        ...forgeDraft,
+        credential: "",
+        enabled: false,
+        status: "idle",
+        detail:
+          "저장된 인증정보를 제거했습니다. 새 Token으로 다시 연결하세요.",
+        setupToken: undefined,
+        needsReconnect: true,
+      });
+      onMessage(
+        "Forge 인증정보를 제거하고 연결을 비활성화했습니다.",
+      );
+    } catch (error) {
+      onMessage(
+        error instanceof Error
+          ? error.message
+          : "Forge 인증정보를 제거하지 못했습니다.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function agentDraftFrom(item: AgentDefinition, copy = false): AgentDraft {
     if (copy) {
       return {
@@ -575,7 +884,12 @@ export function RegistrySettings({
       reasoning: item.modelSelector.mode === "manual" ? item.defaultReasoning : "auto",
       fallback: item.modelSelector.fallbackPolicy,
       permission: item.permissionPolicyId,
-      workspace: item.workspaceAccess === "none" ? "none" : "read",
+      workspace:
+        item.workspaceAccess === "none" ||
+        item.workspaceAccess === "git-worktree"
+          ? item.workspaceAccess
+          : "read",
+      webSearch: item.toolAllowlist.includes("web-search"),
       concurrency: item.concurrency,
       timeoutMinutes: Math.max(1, Math.round(item.timeoutMs / 60_000)),
       retries: item.retryLimit,
@@ -592,6 +906,7 @@ export function RegistrySettings({
     const draft = agentDraftFrom(item, copy);
     beginAgent(draft);
     resetConnection();
+    resetForge();
     if (copy) onMessage("기본 템플릿에서 역할과 이름만 복제했습니다. 모델·권한·실행 한도를 새 Agent에 맞게 검토하세요.");
   }
 
@@ -613,7 +928,8 @@ export function RegistrySettings({
       selectionMode: agentDraft.selectionMode,
       allowedRuntimeIds: agentDraft.selectionMode === "manual" && owner?.type === "runtime" ? [owner.id] : [],
       allowedModelIds: agentDraft.selectionMode === "manual" ? [agentDraft.modelId] : [],
-      requiredCapabilities: ["chat"],
+      requiredCapabilities: agentDraft.webSearch ? ["chat", "tools"] : ["chat"],
+      toolAllowlist: agentDraft.webSearch ? ["web-search"] : [],
       fallbackPolicy: agentDraft.selectionMode === "manual" ? agentDraft.fallback : "policy-routed",
       defaultReasoning: agentDraft.reasoning,
       permissionPolicyId: agentDraft.permission,
@@ -652,15 +968,71 @@ export function RegistrySettings({
     if (busy) return false;
     if (next === tab) return true;
     if (connectionDraft && !(await closeConnection())) return false;
+    if (forgeDraft && !(await closeForge())) return false;
     if (agentDraft && !confirmDiscard()) return false;
     resetAgent();
+    resetForge();
     setQuery("");
     setTab(next);
     return true;
   }
 
+  async function openAc05ReadinessTarget(
+    code: "coder" | "workspace" | "forge",
+  ) {
+    if (busy) return;
+    if (code === "workspace") {
+      if (!onOpenProjectSettings) {
+        onMessage(
+          "메인 화면에서 Project를 선택한 뒤 프로젝트 설정에서 관리 workspace와 읽기 전용 소스를 연결하세요.",
+        );
+        return;
+      }
+      onOpenProjectSettings(
+        activeProjectId ?? ac05Readiness.workspaceProjectId,
+      );
+      return;
+    }
+    if (code === "coder") {
+      if (!(await changeTab("agents"))) return;
+      const coder = currentAgents.find((item) =>
+        item.roles.includes("coder"),
+      );
+      if (coder) {
+        editAgent(coder);
+      } else {
+        beginAgent({
+          ...emptyAgent(),
+          displayName: "Coder Agent",
+          role: "coder",
+          workspace: "git-worktree",
+        });
+      }
+      return;
+    }
+    if (!(await changeTab("forge"))) return;
+    const forgeTargetId = ac05Readiness.checks.find(
+      (item) => item.code === "forge",
+    )?.targetId;
+    const forge = currentForgeConnections.find(
+      (item) => item.id === forgeTargetId,
+    ) ?? currentForgeConnections.find(
+      (item) => item.kind === "github",
+    );
+    if (forge) {
+      editForge(forge);
+    } else {
+      beginForge({
+        ...emptyForge(),
+        kind: "github",
+        displayName: "GitHub",
+        baseUrl: "https://github.com",
+      });
+    }
+  }
+
   async function handleTabKey(event: React.KeyboardEvent<HTMLButtonElement>) {
-    const order: Tab[] = ["providers", "agents"];
+    const order: Tab[] = ["providers", "agents", "forge"];
     let next: Tab | undefined;
     if (event.key === "Home") next = order[0];
     else if (event.key === "End") next = order[order.length - 1];
@@ -687,6 +1059,43 @@ export function RegistrySettings({
 
   return (
     <section className="registry-settings" aria-label="모델 공급자와 Agent 관리" aria-busy={busy}>
+      <section className="ac05-readiness" aria-labelledby="ac05-readiness-title">
+        <div className="ac05-readiness-heading">
+          <div>
+            <span className="eyebrow">FIRST WORK</span>
+            <h3 id="ac05-readiness-title">실제 Agent 업무 준비</h3>
+          </div>
+          <span
+            className={`ac05-readiness-count ${ac05Readiness.ready ? "ready" : ""}`}
+            aria-label={`${ac05Readiness.totalCount}개 중 ${ac05Readiness.readyCount}개 준비`}
+          >
+            {ac05Readiness.readyCount}/{ac05Readiness.totalCount}
+          </span>
+        </div>
+        <div className="ac05-readiness-checks">
+          {ac05Readiness.checks.map((check) => (
+            <button
+              type="button"
+              className={`ac05-readiness-check ${check.ready ? "ready" : ""}`}
+              key={check.code}
+              disabled={busy || connectionDirty || agentDirty || forgeDirty}
+              onClick={() => void openAc05ReadinessTarget(check.code)}
+              aria-label={`${check.title}: ${check.ready ? "준비됨" : "설정 필요"}`}
+            >
+              {check.ready ? (
+                <CheckCircle2 size={18} aria-hidden="true" />
+              ) : (
+                <AlertCircle size={18} aria-hidden="true" />
+              )}
+              <span>
+                <strong>{check.title}</strong>
+                <small>{check.detail}</small>
+              </span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      </section>
       <div className="registry-toolbar">
         <div className="registry-tabs" role="tablist" aria-label="모델 공급자와 Agent 설정">
           <button
@@ -717,6 +1126,20 @@ export function RegistrySettings({
           >
             <Bot size={16} />Agent 구성 <span>{currentAgents.length}</span>
           </button>
+          <button
+            id="registry-tab-forge"
+            type="button"
+            role="tab"
+            aria-controls="registry-panel-forge"
+            aria-selected={tab === "forge"}
+            disabled={busy}
+            tabIndex={tab === "forge" ? 0 : -1}
+            onKeyDown={(event) => void handleTabKey(event)}
+            className={tab === "forge" ? "selected" : ""}
+            onClick={() => void changeTab("forge")}
+          >
+            <GitBranch size={16} />Git 저장소 <span>{currentForgeConnections.length}</span>
+          </button>
         </div>
         <button className="secondary-action registry-refresh" type="button" onClick={() => void onDiagnose()} disabled={busy} aria-label="전체 상태 새로고침" title="전체 상태 새로고침">
           {busy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
@@ -736,6 +1159,7 @@ export function RegistrySettings({
               if (confirmDiscard()) {
                 beginConnection(emptyConnection());
                 resetAgent();
+                resetForge();
               }
             }}
           >
@@ -871,7 +1295,402 @@ export function RegistrySettings({
           </div>
         </div>
       )}
+
+      {tab === "forge" && (
+        <div
+          id="registry-panel-forge"
+          aria-labelledby="registry-tab-forge"
+          className={`registry-master-detail ${forgeDraft ? "has-selection" : ""}`}
+          role="tabpanel"
+          inert={busy}
+        >
+          <RegistryMaster
+            title="Forge 연결"
+            addLabel="GitHub 또는 GitLab 추가"
+            query={query}
+            onQuery={setQuery}
+            onAdd={() => {
+              if (busy || !confirmDiscard()) return;
+              beginForge(emptyForge());
+              resetConnection();
+              resetAgent();
+            }}
+          >
+            {visibleForgeConnections.map((item) => (
+              <button
+                className={`registry-item ${forgeDraft?.id === item.id ? "selected" : ""}`}
+                type="button"
+                key={item.id}
+                onClick={() => editForge(item)}
+              >
+                <span className="registry-item-icon"><GitBranch size={17} /></span>
+                <span>
+                  <strong>{item.displayName}</strong>
+                  <small>{item.kind === "github" ? "GitHub" : "GitLab"} · {item.baseUrl}</small>
+                </span>
+                <StatusBadge
+                  status={item.health === "ready" && item.enabled ? "ready" : item.enabled ? "warning" : "muted"}
+                  label={item.health === "ready" && item.enabled ? "연결됨" : item.enabled ? "확인 필요" : "꺼짐"}
+                />
+                <ChevronRight size={16} />
+              </button>
+            ))}
+            {!visibleForgeConnections.length && (
+              <Empty
+                text={normalizedQuery ? "검색 결과가 없습니다." : "등록된 Git 저장소 공급자가 없습니다."}
+                action={normalizedQuery ? "다른 이름이나 URL로 검색하세요." : "GitHub 또는 GitLab을 연결하면 승인된 branch·PR/MR 작업에 사용할 수 있습니다."}
+              />
+            )}
+          </RegistryMaster>
+          <div className="registry-detail">
+            {!forgeDraft ? (
+              <WelcomePanel
+                icon={<GitBranch />}
+                title="GitHub·GitLab 연결"
+                text="Access Token은 서버의 DPAPI 저장소에 보관하고, Ari는 승인된 exact payload에만 branch와 Draft PR/MR 작업을 허용합니다."
+                action="Forge 추가"
+                onAction={() => beginForge(emptyForge())}
+              />
+            ) : !forgeDraft.kind ? (
+              <ForgeKindPicker
+                onPick={(kind) => {
+                  beginForge({
+                    ...emptyForge(),
+                    kind,
+                    displayName: kind === "github" ? "GitHub" : "GitLab",
+                    baseUrl: kind === "github" ? "https://github.com" : "",
+                  });
+                }}
+                onClose={() => void closeForge()}
+              />
+            ) : (
+              <ForgeEditor
+                draft={forgeDraft}
+                setDraft={setForgeDraft}
+                current={forgeDraft.id
+                  ? currentForgeConnections.find((item) => item.id === forgeDraft.id)
+                  : undefined}
+                busy={busy}
+                credentialStore={credentialStore}
+                onProbe={() => void probeForge()}
+                onSave={() => void saveForge()}
+                onDelete={() => void deleteForge()}
+                onRemoveCredential={() => void removeForgeCredential()}
+                onClose={() => void closeForge()}
+              />
+            )}
+          </div>
+        </div>
+      )}
     </section>
+  );
+}
+
+function ForgeKindPicker({
+  onPick,
+  onClose,
+}: {
+  onPick: (kind: "github" | "gitlab") => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="registry-editor provider-picker">
+      <EditorHeader
+        title="Git 저장소 공급자 추가"
+        subtitle="GitHub과 GitLab은 HTTPS API와 Access Token으로 연결합니다."
+        onClose={onClose}
+      />
+      <div className="provider-picker-scroll">
+        <section className="provider-kind-group">
+          <header>
+            <h3>Forge 선택</h3>
+            <p>연결은 Ari 서버에서 실행되며 Token은 브라우저에 저장되지 않습니다.</p>
+          </header>
+          <div className="provider-kind-grid">
+            <button type="button" onClick={() => onPick("github")}>
+              <span><GitBranch /></span>
+              <strong>GitHub</strong>
+              <small>GitHub.com 또는 GitHub Enterprise Server</small>
+              <em>Fine-grained PAT</em>
+              <ChevronRight size={16} />
+            </button>
+            <button type="button" onClick={() => onPick("gitlab")}>
+              <span><GitBranch /></span>
+              <strong>GitLab</strong>
+              <small>GitLab.com 또는 HTTPS self-managed GitLab</small>
+              <em>Project/User Access Token</em>
+              <ChevronRight size={16} />
+            </button>
+          </div>
+        </section>
+        <div className="provider-extension-note">
+          <ShieldCheck size={18} />
+          <div>
+            <strong>승인 경계</strong>
+            <p>연결 등록은 원격 변경을 만들지 않습니다. branch push와 Draft PR/MR은 별도의 exact payload 승인을 받아야 합니다.</p>
+          </div>
+          <StatusBadge status="ready" label="R2 승인" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ForgeEditor({
+  draft,
+  setDraft,
+  current,
+  busy,
+  credentialStore,
+  onProbe,
+  onSave,
+  onDelete,
+  onRemoveCredential,
+  onClose,
+}: {
+  draft: ForgeDraft;
+  setDraft: (value: ForgeDraft) => void;
+  current?: PublicForgeConnection;
+  busy: boolean;
+  credentialStore?: {
+    available: boolean;
+    kind: "windows-dpapi" | "memory";
+  };
+  onProbe: () => void;
+  onSave: () => void;
+  onDelete: () => void;
+  onRemoveCredential: () => void;
+  onClose: () => void;
+}) {
+  const reconnect = (patch: Partial<ForgeDraft>) =>
+    setDraft({
+      ...draft,
+      ...patch,
+      status: "idle",
+      detail:
+        "연결 정보가 변경되었습니다. 서버에서 다시 확인하세요.",
+      setupToken: undefined,
+      needsReconnect: true,
+    });
+  const canUseStoredCredential = Boolean(
+    current?.secretConfigured,
+  );
+  const canProbe =
+    Boolean(draft.displayName.trim() && draft.baseUrl.trim()) &&
+    (canUseStoredCredential ||
+      Boolean(
+        credentialStore?.available && draft.credential,
+      ));
+  const canSave =
+    draft.status === "ready" &&
+    !draft.needsReconnect &&
+    Boolean(draft.setupToken);
+  const docsUrl =
+    draft.kind === "github"
+      ? "https://docs.github.com/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
+      : "https://docs.gitlab.com/user/profile/personal_access_tokens/";
+  return (
+    <div className="registry-editor">
+      <EditorHeader
+        title={draft.id ? draft.displayName : draft.kind === "github" ? "GitHub 연결" : "GitLab 연결"}
+        subtitle={`${draft.kind === "github" ? "GitHub" : "GitLab"} · 서버 소유 Forge Adapter`}
+        status={
+          <StatusBadge
+            status={forgeStatusTone(draft.status)}
+            label={forgeStatusLabel(draft.status)}
+          />
+        }
+        onClose={onClose}
+      />
+      <div className="editor-form">
+        <section className="editor-section">
+          <SectionHeading
+            number="01"
+            title="연결 정보"
+            description="Ari 프로젝트에서 저장소를 선택할 때 표시되는 이름과 고정 HTTPS origin입니다."
+          />
+          <div className="agent-model-grid">
+            <label className="form-field">
+              <span>표시 이름</span>
+              <input
+                value={draft.displayName}
+                maxLength={160}
+                onChange={(event) =>
+                  reconnect({
+                    displayName: event.target.value,
+                  })
+                }
+              />
+            </label>
+            <label className="form-field">
+              <span>공급자 타입</span>
+              <input
+                value={draft.kind === "github" ? "GitHub" : "GitLab"}
+                readOnly
+              />
+              <small>기존 연결의 공급자 타입은 변경할 수 없습니다.</small>
+            </label>
+          </div>
+          <label className="form-field">
+            <span>Forge Base URL</span>
+            <input
+              type="url"
+              value={draft.baseUrl}
+              placeholder={draft.kind === "github" ? "https://github.com" : "https://gitlab.example.com"}
+              onChange={(event) =>
+                reconnect({ baseUrl: event.target.value })
+              }
+            />
+            <small>인증정보·경로·쿼리 없는 HTTPS origin만 허용합니다. HTTP self-managed 서버는 등록할 수 없습니다.</small>
+          </label>
+        </section>
+
+        <section className="editor-section">
+          <SectionHeading
+            number="02"
+            title="서버 인증"
+            description="Token은 연결 확인 시 DPAPI CurrentUser 저장소로 이동하고 입력란에서 제거됩니다."
+          />
+          <div className="provider-auth-block">
+            <div className="provider-auth-intro">
+              <KeyRound size={20} />
+              <div>
+                <strong>{draft.kind === "github" ? "Fine-grained Personal Access Token" : "Project 또는 Personal Access Token"}</strong>
+                <p>{draft.kind === "github" ? "대상 repository의 Contents·Pull requests 권한을 최소 범위로 부여하세요." : "Draft MR API와 repository push에 필요한 프로젝트 범위 권한만 부여하세요."}</p>
+              </div>
+              <a href={docsUrl} target="_blank" rel="noreferrer">공식 문서 <ExternalLink size={13} /></a>
+            </div>
+            <label className="form-field secret-field">
+              <span>Access Token {current?.secretConfigured && <span className="configured"><Check size={13} />저장됨</span>}</span>
+              <input
+                type="password"
+                value={draft.credential}
+                disabled={!credentialStore?.available}
+                autoComplete="new-password"
+                placeholder={current?.secretConfigured ? "교체할 때만 새 Token 입력" : "필수"}
+                onChange={(event) =>
+                  reconnect({
+                    credential: event.target.value,
+                  })
+                }
+              />
+              <small>
+                <ShieldCheck size={13} />
+                {credentialStore?.available
+                  ? `${credentialStore.kind === "windows-dpapi" ? "Windows DPAPI" : "격리 테스트"} 저장소를 사용합니다. 계정 비밀번호는 입력하지 마세요.`
+                  : "이 서버에서는 OS 계정 기반 비밀 저장소를 사용할 수 없습니다."}
+              </small>
+            </label>
+            {current?.secretConfigured && (
+              <div className="credential-actions">
+                <span>저장된 Token 원문은 다시 표시할 수 없습니다.</span>
+                <button
+                  className="danger"
+                  type="button"
+                  onClick={onRemoveCredential}
+                >
+                  인증정보 제거
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="editor-section">
+          <SectionHeading
+            number="03"
+            title="연결 확인"
+            description="서버가 고정 origin의 현재 사용자 API를 호출해 Token을 검증합니다."
+          />
+          <div
+            className={`connection-check ${draft.status === "unauthorized" ? "unavailable" : draft.status}`}
+            aria-live="polite"
+          >
+            <div>
+              <span>
+                {draft.status === "ready" ? (
+                  <CheckCircle2 size={18} />
+                ) : draft.status === "unavailable" ||
+                  draft.status === "unauthorized" ? (
+                  <AlertCircle size={18} />
+                ) : (
+                  <RefreshCw size={18} />
+                )}
+              </span>
+              <div>
+                <strong>
+                  {draft.status === "ready"
+                    ? "인증 확인됨"
+                    : draft.status === "unauthorized"
+                      ? "인증이 거부됨"
+                      : draft.status === "unavailable"
+                        ? "연결할 수 없음"
+                        : "아직 확인하지 않았습니다"}
+                </strong>
+                <p>{draft.detail || "저장 전에 Forge origin과 Token 권한을 확인합니다."}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy || !canProbe}
+              onClick={onProbe}
+            >
+              {busy ? (
+                <LoaderCircle className="spin" size={15} />
+              ) : (
+                <RefreshCw size={15} />
+              )}
+              {busy
+                ? "서버에서 확인 중…"
+                : draft.status === "ready" &&
+                    !draft.needsReconnect
+                  ? "다시 확인"
+                  : "인증정보 저장 후 연결 확인"}
+            </button>
+          </div>
+          <div className="provider-extension-note">
+            <ShieldCheck size={18} />
+            <div>
+              <strong>연결과 원격 쓰기는 별도 단계입니다.</strong>
+              <p>여기서는 계정과 API 연결만 검증합니다. push, PR/MR, comment, pipeline은 Run별 승인 원장에 exact payload가 기록된 뒤 실행됩니다.</p>
+            </div>
+            <StatusBadge status="neutral" label="side effect 0" />
+          </div>
+        </section>
+
+        <section className="editor-section connection-review">
+          <SectionHeading
+            number="04"
+            title="사용 상태"
+            description="꺼도 감사 이력은 유지되지만 새 Run의 Forge 후보에서는 제외됩니다."
+          />
+          <label className="switch-label connection-enabled-toggle">
+            <input
+              type="checkbox"
+              checked={draft.enabled}
+              onChange={(event) =>
+                setDraft({
+                  ...draft,
+                  enabled: event.target.checked,
+                })
+              }
+            />
+            <span>
+              <strong>이 Forge 연결 활성화</strong>
+              <small>활성 연결만 프로젝트 저장소 binding과 승인된 remote action에 사용할 수 있습니다.</small>
+            </span>
+          </label>
+        </section>
+      </div>
+      <EditorActions
+        busy={busy}
+        canSave={canSave}
+        saveLabel={draft.id ? "변경사항 저장" : "Forge 등록"}
+        onSave={onSave}
+        onCancel={onClose}
+        onDelete={draft.id ? onDelete : undefined}
+      />
+    </div>
   );
 }
 
@@ -1343,7 +2162,14 @@ function AgentEditor({
   const efforts = selectedModel?.reasoningEfforts ?? [];
   const canSave = Boolean(
     draft.displayName.trim() &&
-    (draft.selectionMode === "auto" || (draft.ownerKey && draft.modelId && selectedOwner && ownerSelectable(selectedOwner))),
+    (!draft.webSearch || draft.role === "researcher") &&
+    (draft.selectionMode === "auto" || (
+      draft.ownerKey &&
+      draft.modelId &&
+      selectedOwner &&
+      ownerSelectable(selectedOwner) &&
+      (!draft.webSearch || selectedModel?.capabilities.includes("tools"))
+    )),
   );
   return (
     <div className="registry-editor">
@@ -1357,7 +2183,7 @@ function AgentEditor({
         <section className="editor-section">
           <SectionHeading number="01" title="Agent 역할" description="역할은 향후 Work 오케스트레이터의 배정 기준으로 사용됩니다." />
           <label className="form-field"><span>Agent 이름</span><input value={draft.displayName} maxLength={160} onChange={(event) => setDraft({ ...draft, displayName: event.target.value })} /></label>
-          <label className="form-field"><span>역할</span><select value={draft.role} onChange={(event) => setDraft({ ...draft, role: event.target.value })}>{Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><small>{roleDescriptions[draft.role]}</small></label>
+          <label className="form-field"><span>역할</span><select value={draft.role} onChange={(event) => { const role = event.target.value; setDraft({ ...draft, role, webSearch: role === "researcher" ? draft.webSearch : false, workspace: role === "coder" || draft.workspace !== "git-worktree" ? draft.workspace : "read" }); }}>{Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><small>{roleDescriptions[draft.role]}</small></label>
         </section>
 
         <section className="editor-section">
@@ -1399,10 +2225,19 @@ function AgentEditor({
 
         <section className="editor-section">
           <SectionHeading number="03" title="권한과 Workspace" description="CLI의 광범위 권한 플래그보다 Ari의 중앙 정책이 우선합니다." />
+          <p className="section-supporting-copy">
+            역할별 instructions, Tool·Skill allowlist와 승인 정책을 함께 적용하며, 저장된 범위를 벗어난 실행은 차단됩니다.
+          </p>
           <div className="agent-model-grid">
-            <label>Workspace 권한<select value={draft.workspace} onChange={(event) => setDraft({ ...draft, workspace: event.target.value as AgentDraft["workspace"] })}><option value="none">없음</option><option value="read">읽기 전용</option></select><small>쓰기·삭제·업로드는 현재 Agent 설정 범위 밖입니다.</small></label>
+            <label>Workspace 권한<select value={draft.workspace} onChange={(event) => setDraft({ ...draft, workspace: event.target.value as AgentDraft["workspace"] })}><option value="none">없음</option><option value="read">읽기 전용</option>{draft.role === "coder" && <option value="git-worktree">격리 worktree 산출물</option>}</select><small>{draft.workspace === "git-worktree" ? "LLM은 읽기 전용이며 검증된 텍스트 파일만 Host가 전용 branch에 commit합니다." : "쓰기·삭제·업로드는 이 Agent에 허용되지 않습니다."}</small></label>
             <label>승인 정책<select value={draft.permission} onChange={(event) => setDraft({ ...draft, permission: event.target.value })}><option value="policy:default:ask">승인 요청</option><option value="policy:default:auto-safe">나 대신 승인</option><option value="policy:default:full">전체 권한</option></select><small>전체 권한도 배포·삭제 같은 고위험 작업의 강제 승인을 제거하지 않습니다.</small></label>
           </div>
+          <label className={`switch-label agent-tool-toggle ${draft.role !== "researcher" ? "disabled" : ""}`}>
+            <input type="checkbox" checked={draft.webSearch} disabled={draft.role !== "researcher"} onChange={(event) => setDraft({ ...draft, webSearch: event.target.checked })} />
+            <Globe2 size={17} aria-hidden="true" />
+            <span><strong>Web Search 권한 저장</strong><small>{draft.role === "researcher" ? "검색 도구가 있는 모델만 배정합니다. Runtime 검증 연결 전까지 실제 검색은 안전하게 차단됩니다." : "Research Agent 역할에서만 사용할 수 있습니다."}</small></span>
+          </label>
+          {draft.webSearch && draft.selectionMode === "manual" && selectedModel && !selectedModel.capabilities.includes("tools") && <p className="inline-warning"><AlertCircle size={15} />선택한 모델은 검증된 tools capability가 없어 Web Search를 실행할 수 없습니다.</p>}
         </section>
 
         <section className="editor-section">
@@ -1415,7 +2250,7 @@ function AgentEditor({
             </div>
           </details>
           <label className="switch-label"><input type="checkbox" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} /><span><strong>이 Agent 활성화</strong><small>꺼도 이전 실행 snapshot과 이력은 유지됩니다.</small></span></label>
-          <div className="agent-studio-note"><AlertCircle size={16} /><p>역할별 instructions, Tool·Skill allowlist, 예산, 테스트 실행과 rollback은 AC-05A Agent Studio 범위입니다. 현재 화면은 실제 저장되는 모델·권한·실행 정책만 제공합니다.</p></div>
+          <div className="agent-studio-note"><AlertCircle size={16} /><p>현재는 Research Agent의 Web Search 권한과 출처 증거 계약까지 지원합니다. 실제 검색 실행은 R4C Runtime canary가 통과한 뒤 활성화하며, 그 전에는 완료로 판정하지 않습니다.</p></div>
         </section>
       </div>
       <EditorActions
@@ -1508,9 +2343,12 @@ function activeRecord<T extends { userDisabled?: boolean }>(item: T) {
   return !item.userDisabled;
 }
 function agentPolicyEditable(item: AgentDefinition) {
-  const simpleWorkspace = item.workspaceAccess === "none" || item.workspaceAccess === "read";
-  const simpleCapabilities = item.modelSelector.requiredCapabilities.length === 1
-    && item.modelSelector.requiredCapabilities[0] === "chat";
+  const simpleWorkspace =
+    item.workspaceAccess === "none" ||
+    item.workspaceAccess === "read" ||
+    item.workspaceAccess === "git-worktree";
+  const simpleCapabilities = item.modelSelector.requiredCapabilities.every((capability) => capability === "chat" || capability === "tools")
+    && item.modelSelector.requiredCapabilities.includes("chat");
   const simpleSelection = item.modelSelector.allowedModelIds.length <= 1
     && item.runtimeSelector.allowedRuntimeIds.length <= 1;
   return item.roles.length === 1
@@ -1518,7 +2356,7 @@ function agentPolicyEditable(item: AgentDefinition) {
     && simpleCapabilities
     && simpleSelection
     && item.runtimeSelector.allowedKinds.length === 0
-    && item.toolAllowlist.length === 0
+    && item.toolAllowlist.every((tool) => tool === "web-search")
     && item.budgetUsd === undefined
     && ["policy:default:ask", "policy:default:auto-safe", "policy:default:full"].includes(item.permissionPolicyId);
 }
@@ -1571,6 +2409,21 @@ function connectionTone(status: ConnectionDraft["discoveryStatus"]): "ready" | "
 }
 function connectionLabel(status: ConnectionDraft["discoveryStatus"]) {
   return status === "ready" ? "연결 확인됨" : status === "unavailable" ? "조치 필요" : "미확인";
+}
+function forgeStatusTone(
+  status: ForgeDraft["status"],
+): "ready" | "warning" | "neutral" {
+  return status === "ready"
+    ? "ready"
+    : status === "unavailable" || status === "unauthorized"
+      ? "warning"
+      : "neutral";
+}
+function forgeStatusLabel(status: ForgeDraft["status"]) {
+  if (status === "ready") return "연결 확인됨";
+  if (status === "unauthorized") return "인증 거부";
+  if (status === "unavailable") return "연결 실패";
+  return "미확인";
 }
 function fallbackSetup(manifest: ProviderAdapterManifest, status: DiscoveryResult["status"], models: number): SetupSummary {
   if (manifest.surface === "api") return status === "ready" ? readyApiSetup(models) : emptySetup();

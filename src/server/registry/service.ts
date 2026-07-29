@@ -101,26 +101,53 @@ export const runtimePatchSchema = z
   .strict()
   .refine(hasFields, "At least one runtime field is required.");
 
-export const agentCreateSchema = z
+const agentInputSchema = z
   .object({
     displayName: displayNameSchema,
     roles: z.array(agentRoleSchema).min(1).max(30),
-    enabled: z.boolean().default(true),
-    allowedRuntimeIds: z.array(idSchema).max(100).default([]),
-    allowedModelIds: z.array(idSchema).max(200).default([]),
+    enabled: z.boolean(),
+    allowedRuntimeIds: z.array(idSchema).max(100),
+    allowedModelIds: z.array(idSchema).max(200),
     selectionMode: z.enum(["auto", "manual"]).optional(),
-    requiredCapabilities: z.array(modelCapabilitySchema).max(20).default(["chat"]),
-    fallbackPolicy: z.enum(["none", "same-provider", "policy-routed"]).default("policy-routed"),
-    defaultReasoning: reasoningEffortSchema.default("auto"),
-    permissionPolicyId: idSchema.default("policy:default:ask"),
-    workspaceAccess: z.enum(["none", "read"]).default("read"),
-    concurrency: z.number().int().positive().max(100).default(1),
-    timeoutMs: z.number().int().positive().max(86_400_000).default(600_000),
-    retryLimit: z.number().int().min(0).max(20).default(1),
+    requiredCapabilities: z.array(modelCapabilitySchema).max(20),
+    fallbackPolicy: z.enum(["none", "same-provider", "policy-routed"]),
+    defaultReasoning: reasoningEffortSchema,
+    toolAllowlist: z.array(z.enum(["web-search"])).max(1).optional(),
+    permissionPolicyId: idSchema,
+    workspaceAccess: z.enum(["none", "read", "git-worktree"]),
+    concurrency: z.number().int().positive().max(100),
+    timeoutMs: z.number().int().positive().max(86_400_000),
+    retryLimit: z.number().int().min(0).max(20),
   })
   .strict();
 
-export const agentPatchSchema = agentCreateSchema
+export const agentCreateSchema = agentInputSchema.extend({
+  enabled: z.boolean().default(true),
+  allowedRuntimeIds: z.array(idSchema).max(100).default([]),
+  allowedModelIds: z.array(idSchema).max(200).default([]),
+  requiredCapabilities: z
+    .array(modelCapabilitySchema)
+    .max(20)
+    .default(["chat"]),
+  fallbackPolicy: z
+    .enum(["none", "same-provider", "policy-routed"])
+    .default("policy-routed"),
+  defaultReasoning: reasoningEffortSchema.default("auto"),
+  permissionPolicyId: idSchema.default("policy:default:ask"),
+  workspaceAccess: z
+    .enum(["none", "read", "git-worktree"])
+    .default("read"),
+  concurrency: z.number().int().positive().max(100).default(1),
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(86_400_000)
+    .default(600_000),
+  retryLimit: z.number().int().min(0).max(20).default(1),
+}).strict();
+
+export const agentPatchSchema = agentInputSchema
   .partial()
   .strict()
   .refine(hasFields, "At least one Agent field is required.");
@@ -534,6 +561,7 @@ export class RegistryService {
   async createAgent(input: AgentCreateInput) {
     const now = new Date().toISOString();
     return this.store.mutateRegistry((registry) => {
+      validateAgentWorkspaceAccess(input);
       validateAgentSelection(
         registry,
         input.selectionMode ?? "auto",
@@ -542,6 +570,7 @@ export class RegistryService {
         input.allowedModelIds,
         input.requiredCapabilities,
         input.defaultReasoning,
+        input.toolAllowlist ?? [],
       );
       validateAgentReferences(registry, input.allowedRuntimeIds, input.allowedModelIds);
       const familyId = `agent:user:${randomUUID()}`;
@@ -567,6 +596,7 @@ export class RegistryService {
         return current;
       }
       const nextInput = agentInputFrom(current, patch);
+      validateAgentWorkspaceAccess(nextInput);
       validateAgentSelection(
         registry,
         nextInput.selectionMode ?? "auto",
@@ -575,6 +605,7 @@ export class RegistryService {
         nextInput.allowedModelIds,
         nextInput.requiredCapabilities,
         nextInput.defaultReasoning,
+        nextInput.toolAllowlist ?? [],
       );
       validateAgentReferences(registry, nextInput.allowedRuntimeIds, nextInput.allowedModelIds);
       const now = new Date().toISOString();
@@ -685,6 +716,19 @@ function validateAgentReferences(
   for (const id of modelIds) required(registry.modelProfiles, id, "Model profile");
 }
 
+function validateAgentWorkspaceAccess(
+  input: Pick<AgentCreateInput, "roles" | "workspaceAccess">,
+): void {
+  if (
+    input.workspaceAccess === "git-worktree" &&
+    !input.roles.includes("coder")
+  ) {
+    throw new StoreConflictError(
+      "Git worktree materialization is only available to a Coder Agent.",
+    );
+  }
+}
+
 function validateAgentSelection(
   registry: RegistryCollections,
   mode: NonNullable<AgentCreateInput["selectionMode"]>,
@@ -693,7 +737,14 @@ function validateAgentSelection(
   modelIds: readonly string[],
   requiredCapabilities: readonly AgentCreateInput["requiredCapabilities"][number][],
   defaultReasoning: AgentCreateInput["defaultReasoning"],
+  toolAllowlist: readonly "web-search"[],
 ) {
+  if (toolAllowlist.includes("web-search") && !roles.includes("researcher")) {
+    throw new StoreConflictError("Web Search can only be granted to an Agent with the researcher role.");
+  }
+  if (toolAllowlist.includes("web-search") && !requiredCapabilities.includes("tools")) {
+    throw new StoreConflictError("Web Search requires the tools model capability.");
+  }
   if (mode === "manual" && modelIds.length !== 1) {
     throw new StoreConflictError("Manual Agent selection requires exactly one model.");
   }
@@ -776,7 +827,7 @@ function userAgentDefinition(
       fallbackPolicy: input.fallbackPolicy,
     },
     defaultReasoning: input.defaultReasoning,
-    toolAllowlist: [],
+    toolAllowlist: unique(input.toolAllowlist ?? []),
     permissionPolicyId: input.permissionPolicyId,
     workspaceAccess: input.workspaceAccess,
     concurrency: input.concurrency,
@@ -799,12 +850,17 @@ function agentInputFrom(current: AgentDefinition, patch: AgentPatchInput): Agent
       patch.requiredCapabilities ?? current.modelSelector.requiredCapabilities,
     fallbackPolicy: patch.fallbackPolicy ?? current.modelSelector.fallbackPolicy,
     defaultReasoning: patch.defaultReasoning ?? current.defaultReasoning,
+    toolAllowlist: patch.toolAllowlist ?? current.toolAllowlist.filter((tool): tool is "web-search" => tool === "web-search"),
     permissionPolicyId: patch.permissionPolicyId ?? current.permissionPolicyId,
     workspaceAccess:
-      patch.workspaceAccess === "none" || patch.workspaceAccess === "read"
+      patch.workspaceAccess === "none" ||
+        patch.workspaceAccess === "read" ||
+        patch.workspaceAccess === "git-worktree"
         ? patch.workspaceAccess
-        : current.workspaceAccess === "none"
-          ? "none"
+        : current.workspaceAccess === "none" ||
+            current.workspaceAccess === "read" ||
+            current.workspaceAccess === "git-worktree"
+          ? current.workspaceAccess
           : "read",
     concurrency: patch.concurrency ?? current.concurrency,
     timeoutMs: patch.timeoutMs ?? current.timeoutMs,

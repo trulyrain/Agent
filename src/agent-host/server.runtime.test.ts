@@ -22,6 +22,7 @@ import type {
 } from "./runtime/supervisor";
 
 const TOKEN = "runtime-server-test-token-0000000000000000000000";
+const TEST_CLIENT_TIMEOUT_MS = 30_000;
 const resources: Array<{
   server?: AgentHostServer;
   database?: AgentHostDatabase;
@@ -47,6 +48,7 @@ describe("AgentHostServer runtime RPC", () => {
     const firstGateway = new AgentHostClient({
       baseUrl: server.url,
       token: TOKEN,
+      timeoutMs: TEST_CLIENT_TIMEOUT_MS,
     });
     const params = startParams();
     const starts = await Promise.all(
@@ -65,6 +67,7 @@ describe("AgentHostServer runtime RPC", () => {
     const restartedGateway = new AgentHostClient({
       baseUrl: server.url,
       token: TOKEN,
+      timeoutMs: TEST_CLIENT_TIMEOUT_MS,
     });
     const attached = await restartedGateway.getRuntimeSession({
       sessionId: params.sessionId,
@@ -110,7 +113,11 @@ describe("AgentHostServer runtime RPC", () => {
   it("rejects prompt and process-policy smuggling before creating a session", async () => {
     const fake = new FakeSupervisor();
     const { server, database } = await runningServer(fake);
-    const client = new AgentHostClient({ baseUrl: server.url, token: TOKEN });
+    const client = new AgentHostClient({
+      baseUrl: server.url,
+      token: TOKEN,
+      timeoutMs: TEST_CLIENT_TIMEOUT_MS,
+    });
     const params = {
       ...startParams({ sessionId: "runtime-smuggle-1" }),
       prompt: "must not cross Agent Host RPC",
@@ -152,10 +159,14 @@ describe("AgentHostServer runtime RPC", () => {
     });
   });
 
-  it("cancels stale handles before reconciling a newly acquired scheduler epoch", async () => {
+  it("drains owned handles before releasing and reacquiring the scheduler epoch", async () => {
     const fake = new FakeSupervisor();
     const { server } = await runningServer(fake);
-    const client = new AgentHostClient({ baseUrl: server.url, token: TOKEN });
+    const client = new AgentHostClient({
+      baseUrl: server.url,
+      token: TOKEN,
+      timeoutMs: TEST_CLIENT_TIMEOUT_MS,
+    });
     const params = startParams({ sessionId: "runtime-lease-loss-1" });
     await client.startRuntimeSession(params, "runtime-lease-start-0001");
 
@@ -163,22 +174,45 @@ describe("AgentHostServer runtime RPC", () => {
       client.rpc("lease.release", { leaseName: "scheduler", epoch: 1 }),
     ).resolves.toEqual({ released: true });
     expect(fake.cancelCount).toBe(1);
+    await expect(client.rpc("host.status")).resolves.toMatchObject({
+      status: "degraded",
+      database: "degraded",
+      lease: { held: false },
+    });
 
     const acquired = await client.rpc("lease.acquire", {
       leaseName: "scheduler",
       ttlMs: 60_000,
     });
     expect(acquired).toMatchObject({ acquired: true, epoch: 2 });
+    await expect(client.rpc("host.status")).resolves.toMatchObject({
+      status: "ok",
+      database: "ready",
+      lease: { held: true, epoch: 2 },
+    });
     await expect(
       client.getRuntimeSession({ sessionId: params.sessionId }),
     ).resolves.toMatchObject({
       session: {
-        state: "interrupted",
+        state: "failed",
         generation: 1,
-        failureCode: "host_restarted",
+        failureCode: "runtime_cancelled",
       },
     });
     expect(fake.startCount).toBe(1);
+
+    const resumed = startParams({
+      sessionId: "runtime-lease-reacquired-2",
+    });
+    await expect(
+      client.startRuntimeSession(
+        resumed,
+        "runtime-lease-reacquired-start-0001",
+      ),
+    ).resolves.toMatchObject({
+      session: { state: "running", generation: 1 },
+    });
+    expect(fake.startCount).toBe(2);
   });
 });
 
@@ -192,10 +226,27 @@ class FakeSupervisor implements RuntimeProcessSupervisor {
   }
 
   async start(
-    _launch: SafeRuntimeLaunchSpec,
+    launch: SafeRuntimeLaunchSpec,
     sink: RuntimeOutputSink,
   ): Promise<RuntimeProcessHandle> {
     this.startCount += 1;
+    const canonicalWorkspace = path.join(
+      os.tmpdir(),
+      "ari-server-runtime-workspace",
+    );
+    sink.registerSensitiveInput({
+      promptBytes: Buffer.from("prompt remains outside RPC", "utf8"),
+      workspace: {
+        sessionId: launch.sessionId,
+        generation: launch.generation,
+        canonicalWorkspace,
+        canonicalWorkspaceHash: sha256(canonicalWorkspace),
+        canonicalWorkspaceByteCount: Buffer.byteLength(
+          canonicalWorkspace,
+          "utf8",
+        ),
+      },
+    });
     await sink.stdout(
       `${JSON.stringify({
         type: "thread.started",
@@ -230,7 +281,10 @@ class FakeSupervisor implements RuntimeProcessSupervisor {
       completion,
       cancel: async () => {
         this.cancelCount += 1;
-        this.completionResolve?.({ exitCode: 130 });
+        this.completionResolve?.({
+          exitCode: 130,
+          failureCode: "runtime_cancelled",
+        });
       },
     };
   }
@@ -263,6 +317,7 @@ function startParams(
   return {
     sessionId: "runtime-http-1",
     runtimeKind: "codex-cli",
+    resultConsumer: "none",
     projectId: "project-1",
     threadId: "thread-1",
     runId: "run-1",

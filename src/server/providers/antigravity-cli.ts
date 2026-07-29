@@ -43,7 +43,33 @@ export class AntigravityCliProvider implements ModelProvider {
     const model = request.model && request.model !== "antigravity-default" ? request.model : this.config.model;
     if (!model) throw new ProviderError({ provider: this.descriptor.id, code: "model_required", message: "Select an Antigravity model in Ari before starting a request." });
     const prompt = ["You are Ari's personal agent. This is a read-only task.", "Do not modify files, run side-effecting commands, or claim actions without evidence.", ...request.messages.map((message) => `[${message.role}]\n${message.content}`)].join("\n\n");
-    const result = await run(this.config.executable, ["--print", "--mode", "plan", "--sandbox", "--model", model, "--add-dir", cwd, "--prompt", prompt], cwd, this.config.timeoutMs);
+    let result: { code: number; stdout: string; stderr: string };
+    try {
+      result = await run(
+        this.config.executable,
+        ["--print", "--mode", "plan", "--sandbox", "--model", model, "--add-dir", cwd, "--prompt", prompt],
+        cwd,
+        this.config.timeoutMs,
+        request.signal,
+      );
+    } catch (cause) {
+      if (request.signal?.aborted) {
+        throw new ProviderError({
+          provider: this.descriptor.id,
+          code: "aborted",
+          message: "Antigravity CLI response generation was cancelled.",
+          retryable: false,
+          cause,
+        });
+      }
+      throw new ProviderError({
+        provider: this.descriptor.id,
+        code: "process_error",
+        message: "Antigravity CLI could not be started or was interrupted.",
+        retryable: true,
+        cause,
+      });
+    }
     if (result.code !== 0) throw new ProviderError({ provider: this.descriptor.id, code: "agy_failed", message: redactText(result.stderr || "Antigravity CLI failed.").slice(0, 500), retryable: true });
     const text = result.stdout.trim();
     if (!text) throw new ProviderError({ provider: this.descriptor.id, code: "empty_response", message: "Antigravity CLI returned no final response.", retryable: true });
@@ -57,15 +83,43 @@ export class AntigravityCliProvider implements ModelProvider {
   }
 }
 
-function run(executable: string, args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+function run(
+  executable: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawnServerOwnedCli("antigravity-cli", executable, args, {
       cwd,
       env: childProcessEnvironment(),
       environment: process.env,
-    }); let stdout = ""; let stderr = "";
-    const timer = setTimeout(() => { child.kill(); reject(new Error("Antigravity CLI timed out.")); }, timeoutMs);
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      callback();
+    };
+    const abort = () => {
+      child.kill();
+      const error = new Error("Antigravity CLI process was aborted.");
+      error.name = "AbortError";
+      finish(() => reject(error));
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(() => reject(new Error("Antigravity CLI timed out.")));
+    }, timeoutMs);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     child.stdout.on("data", (chunk) => { stdout += String(chunk); }); child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("error", (error) => { clearTimeout(timer); reject(error); }); child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? 1, stdout, stderr }); });
+    child.on("error", (error) => finish(() => reject(error)));
+    child.on("close", (code) => finish(() => resolve({ code: code ?? 1, stdout, stderr })));
   });
 }

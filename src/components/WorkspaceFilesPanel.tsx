@@ -23,6 +23,7 @@ function fileUrl(workspaceId: string, endpoint: string, relativePath: string) {
 }
 
 export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string; onClose: () => void }) {
+  const [workspaces, setWorkspaces] = useState<WorkspaceBinding[]>([]);
   const [workspace, setWorkspace] = useState<WorkspaceBinding>();
   const [children, setChildren] = useState<Record<string, TreeEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "": true });
@@ -68,6 +69,7 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
       setInitializing(true);
       setHydrated(false);
       setWorkspace(undefined);
+      setWorkspaces([]);
       setChildren({});
       setTabs([]);
       setActiveTabKey(undefined);
@@ -77,18 +79,43 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
     void requestJson<{ workspaces: WorkspaceBinding[] }>(`/api/workspaces?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" })
       .then(async ({ workspaces }) => {
         if (cancelled) return;
-        const selected = workspaces[0];
+        setWorkspaces(workspaces);
+        const stored = sessionStorage.getItem(storageKey);
+        let storedState: {
+          workspaceId?: string;
+          paths?: string[];
+          activePath?: string;
+        } = {};
+        if (stored) {
+          try {
+            storedState = JSON.parse(stored) as typeof storedState;
+          } catch {
+            sessionStorage.removeItem(storageKey);
+          }
+        }
+        const selected =
+          workspaces.find(
+            (item) => item.id === storedState.workspaceId,
+          ) ??
+          workspaces.find((item) => item.kind === "managed") ??
+          workspaces[0];
         setWorkspace(selected);
         if (!selected) return;
         await loadTree(selected, "");
-        const stored = sessionStorage.getItem(storageKey);
-        if (!stored) return;
+        if (!storedState.paths?.length) return;
         try {
-          const parsed = JSON.parse(stored) as { paths?: string[]; activePath?: string };
-          const restored = await Promise.all((parsed.paths ?? []).slice(0, 8).map((item) => loadPreview(selected, item)));
+          const restored = await Promise.all(
+            storedState.paths
+              .slice(0, 8)
+              .map((item) => loadPreview(selected, item)),
+          );
           if (cancelled) return;
           setTabs(restored);
-          const active = restored.find((item) => item.metadata.path === parsed.activePath) ?? restored[0];
+          const active =
+            restored.find(
+              (item) =>
+                item.metadata.path === storedState.activePath,
+            ) ?? restored[0];
           setActiveTabKey(active?.key);
         } catch {
           sessionStorage.removeItem(storageKey);
@@ -102,8 +129,23 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
   useEffect(() => {
     if (!hydrated || !storageKey) return;
     const active = tabs.find((tab) => tab.key === activeTabKey);
-    sessionStorage.setItem(storageKey, JSON.stringify({ paths: tabs.map((tab) => tab.metadata.path), activePath: active?.metadata.path }));
-  }, [activeTabKey, hydrated, storageKey, tabs]);
+    sessionStorage.setItem(storageKey, JSON.stringify({ workspaceId: workspace?.id, paths: tabs.map((tab) => tab.metadata.path), activePath: active?.metadata.path }));
+  }, [activeTabKey, hydrated, storageKey, tabs, workspace?.id]);
+
+  async function selectWorkspace(workspaceId: string) {
+    const selected = workspaces.find(
+      (item) => item.id === workspaceId,
+    );
+    if (!selected || selected.id === workspace?.id) return;
+    setWorkspace(selected);
+    setChildren({});
+    setExpanded({ "": true });
+    setTabs([]);
+    setActiveTabKey(undefined);
+    setSearchResults([]);
+    setMessage(undefined);
+    await loadTree(selected, "");
+  }
 
   async function openFile(entry: Pick<TreeEntry, "path">) {
     if (!workspace) return;
@@ -166,7 +208,7 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
     <div className="file-panel-body">
       {initializing ? <div className="file-panel-state"><LoaderCircle className="spin" size={20} />Workspace 확인 중</div> : !workspace ? <WorkspaceEmpty projectId={projectId} onCreated={(binding) => { setWorkspace(binding); void loadTree(binding, ""); }} /> : <>
         <section className="file-browser" aria-label="파일 브라우저">
-          <div className="file-workspace-label"><div><strong>{workspace.displayName}</strong><span>{workspace.kind === "linked-folder" ? "연결 폴더 · 읽기 전용" : "서버 관리 workspace · 브라우저 읽기 전용"}</span></div><span>{workspace.status}</span></div>
+          <div className="file-workspace-label"><div><strong>{workspace.displayName}</strong><span>{workspace.kind === "linked-folder" ? "연결 폴더 · 읽기 전용" : "서버 관리 workspace · 브라우저 읽기 전용"}</span></div><span>{workspace.status}</span>{workspaces.length > 1 && <select aria-label="표시할 workspace" value={workspace.id} onChange={(event) => void selectWorkspace(event.target.value)}>{workspaces.map((item) => <option key={item.id} value={item.id}>{item.kind === "managed" ? "Managed · 산출물" : "Linked · 소스"} — {item.displayName}</option>)}</select>}</div>
           <div className="file-search"><Search size={14} /><input aria-label="Workspace 파일 검색" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void searchFiles(); }} placeholder="파일명 또는 내용 검색" /><button type="button" onClick={() => void searchFiles()}>검색</button></div>
           {searchQuery.trim() && searchResults.length > 0 ? <div className="file-search-results" role="listbox" aria-label="파일 검색 결과">{searchResults.map((result) => <button type="button" role="option" aria-selected={activeTab?.metadata.path === result.path} key={result.path} onClick={() => void openFile(result)}><FileIcon kind={result.previewKind} /><span><strong>{result.name}</strong><small>{result.path}</small>{result.snippet && <small>{result.snippet}</small>}</span></button>)}</div> : <div className="file-tree" role="tree" aria-label={`${workspace.displayName} 파일 트리`}><TreeLevel parent="" nodes={children} expanded={expanded} loading={loadingPaths} activePath={activeTab?.metadata.path} onFolder={toggleFolder} onFile={openFile} /></div>}
           <div className="file-readonly-actions" aria-label="파일 변경 기능"><button type="button" disabled title="파일 쓰기 승인과 복구가 구현되는 AC-03 이후 제공됩니다.">업로드</button><button type="button" disabled title="파일 쓰기 승인과 복구가 구현되는 AC-03 이후 제공됩니다.">이름 변경</button><button type="button" disabled title="파일 쓰기 승인과 복구가 구현되는 AC-03 이후 제공됩니다.">삭제</button></div>
@@ -182,20 +224,26 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
 }
 
 export function ProjectWorkspaceSettings({ projectId, onChanged }: { projectId: string; onChanged?: () => void }) {
-  const [workspace, setWorkspace] = useState<WorkspaceBinding>();
+  const [workspaces, setWorkspaces] = useState<WorkspaceBinding[]>([]);
   const [linkedRoot, setLinkedRoot] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string>();
+  const managed = workspaces.find((item) => item.kind === "managed");
+  const linked = workspaces.find((item) => item.kind === "linked-folder");
 
   useEffect(() => {
-    void requestJson<{ workspaces: WorkspaceBinding[] }>(`/api/workspaces?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" }).then((result) => setWorkspace(result.workspaces[0])).catch((error) => setMessage(error instanceof Error ? error.message : "Workspace 상태를 불러오지 못했습니다."));
+    void requestJson<{ workspaces: WorkspaceBinding[] }>(`/api/workspaces?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" }).then((result) => setWorkspaces(result.workspaces)).catch((error) => setMessage(error instanceof Error ? error.message : "Workspace 상태를 불러오지 못했습니다."));
   }, [projectId]);
 
   async function bind(kind: "managed" | "linked-folder") {
     setBusy(true);
     try {
-      const result = await requestJson<{ workspace: WorkspaceBinding }>(`/api/projects/${encodeURIComponent(projectId)}/workspace-bindings`, { method: "POST", body: JSON.stringify({ kind, ...(kind === "linked-folder" ? { linkedRoot: linkedRoot.trim() } : {}), ...(workspace ? { replace: true } : {}) }) });
-      setWorkspace(result.workspace);
+      const existing = kind === "managed" ? managed : linked;
+      const result = await requestJson<{ workspace: WorkspaceBinding }>(`/api/projects/${encodeURIComponent(projectId)}/workspace-bindings`, { method: "POST", body: JSON.stringify({ kind, ...(kind === "linked-folder" ? { linkedRoot: linkedRoot.trim() } : {}), ...(existing ? { replace: true } : {}) }) });
+      setWorkspaces((current) => [
+        result.workspace,
+        ...current.filter((item) => item.kind !== kind),
+      ]);
       setLinkedRoot("");
       setMessage("Workspace 연결을 저장했습니다.");
       onChanged?.();
@@ -205,10 +253,12 @@ export function ProjectWorkspaceSettings({ projectId, onChanged }: { projectId: 
   }
 
   return <fieldset className="project-workspace-settings"><legend>로컬 작업 공간</legend>
-    {workspace ? <div className="workspace-binding-summary"><FolderOpen size={17} /><div><strong>{workspace.displayName}</strong><span>{workspace.kind === "linked-folder" ? "연결된 폴더 · 읽기 전용" : "서버 관리 workspace"}</span></div><small>{workspace.status}</small></div> : <p>아직 연결된 workspace가 없습니다.</p>}
-    <button type="button" disabled={busy} onClick={() => void bind("managed")}>{workspace ? "서버 관리 workspace로 변경" : "서버 관리 workspace 만들기"}</button>
+    <p>Coder 격리 실행에는 서버 관리 workspace와 소스 저장소 연결 폴더가 모두 필요합니다.</p>
+    {managed ? <div className="workspace-binding-summary"><FolderOpen size={17} /><div><strong>{managed.displayName}</strong><span>서버 관리 workspace · 산출물과 worktree</span></div><small>{managed.status}</small></div> : <p>서버 관리 workspace가 없습니다.</p>}
+    <button type="button" disabled={busy || Boolean(managed)} onClick={() => void bind("managed")}>{managed ? "서버 관리 workspace 준비됨" : "서버 관리 workspace 만들기"}</button>
+    {linked ? <div className="workspace-binding-summary"><FolderOpen size={17} /><div><strong>{linked.displayName}</strong><span>소스 저장소 연결 폴더 · 읽기 전용</span></div><small>{linked.status}</small></div> : <p>소스 저장소 연결 폴더가 없습니다.</p>}
     <label>서버 PC의 로컬 폴더<input value={linkedRoot} onChange={(event) => setLinkedRoot(event.target.value)} placeholder="예: E:\\Work\\project" /></label>
-    <button type="button" disabled={busy || !linkedRoot.trim()} onClick={() => void bind("linked-folder")}>{workspace ? "연결 폴더 변경" : "읽기 전용으로 연결"}</button>
+    <button type="button" disabled={busy || !linkedRoot.trim()} onClick={() => void bind("linked-folder")}>{linked ? "소스 저장소 연결 변경" : "읽기 전용으로 연결"}</button>
     <p>절대경로는 서버에서만 검증·저장됩니다. 브라우저에는 경로 원문을 다시 반환하지 않습니다.</p>
     {message && <span role="status">{message}</span>}
   </fieldset>;

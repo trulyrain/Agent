@@ -1,7 +1,7 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-01·AC-02A·Provider/Agent Settings 완료, AC-03A Host-owned Codex Runtime 안전 기반 구현 중**
-작성 기준일: 2026-07-16  
+상태: **AC-03B 완료, credential-isolated Git push·Host crash recovery·실제 GitHub Draft PR·멀티 Agent Work 통과, 실제 GitLab first Run 보류**
+작성 기준일: 2026-07-27
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
 ## 결론
@@ -30,10 +30,61 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-02A 실행 규격](./ac02a-execution-spec.md): 별도 Host, SQLite WAL, lease/outbox/idempotency와 migration 계약
 - [AC-02A 완료 보고서](./ac02a-final-report.md): AC02-01~05 검증 evidence, rollback과 알려진 제한
 - [AC-03A Codex Runtime 실행 규격](./ac03a-codex-runtime-execution-spec.md): Provider 기준선 뒤 Agent Host가 소유할 첫 Codex JSONL session의 상태·RPC·보안·검증 계약
+- [AC-03A Runtime Terminal Consumer 규격](./ac03a-terminal-consumer-spec.md): generic outbox ack와 분리된 durable claim/ack/defer, Store-first exactly-once 정산과 background worker activation gate
+- [AC-03A Windows Process Controller 규격](./ac03a-windows-process-controller-spec.md): production Codex 실행 전에 필요한 immutable entrypoint, Job Object orphan-0와 crash recovery P0 계약
+- [AC-03A 완료 보고서](./ac03a-final-report.md): 구현 범위, 실제 canary, process audit, 전체 gate와 후속 제한
+- [AC-03B Shell Terminal 실행 규격](./ac03b-shell-terminal-execution-spec.md): 지속형 shell terminal의 상태, output cursor, attach, 입력, resize, 종료와 ConPTY activation gate
+- [AC-04/AC-05 구현 보고서](./ac04-ac05-implementation-report.md): Local Git, Forge parity, schema v8, durable orchestration evidence와 실제 외부 canary 보류 항목
 
 ## 현재 구현과의 관계
 
-현재 Ari에는 대화, LLM 기반 plan 생성, specialist 역할, verifier/synthesizer, provider routing, usage와 별도 Agent Host/SQLite WAL 기반 durable state가 있다. AC-03A에서는 RuntimeSession schema, interrupt recovery, fsync·상한·checkpoint 검증 framed output, fake supervisor, Host RPC와 승인 정책을 재검증하는 Web read/cancel 경계까지 구현했다. 전체 `npm run check`와 Playwright 59건이 통과했지만, 실제 Codex process와 인증된 메모리 전용 raw prompt ingress, process-tree 종료, message/Usage reconciliation은 아직 Next.js의 기존 일회성 provider 경로에서 분리되지 않았다. 따라서 AC-03A나 지속형 terminal·worktree·원격 Forge 완료를 주장하지 않는다.
+현재 Ari에는 Registry/workspace, 별도 Agent Host와 SQLite WAL durable state,
+RuntimeSession/queue/outbox, Chat AgentSession v2, private binary staging,
+server-only dispatch foundation, terminal assistant/Usage exactly-once 정산과
+Web cancel의 durable intent가 구현되어 있다. prompt와 canonical workspace는
+hash/count로 결합하고, production stdout은 완전한 strict UTF-8 JSONL 한 줄을
+구조화·redaction한 뒤에만 기록하며 raw stderr는 고정 suppression event로
+대체한다. telemetry가 없는 attempt는 token/cost 숫자를 만들지 않고
+`unavailable`로 남긴다.
+
+2026-07-23 현재 상태는 다음과 같다.
+
+| 상태 | 근거와 범위 |
+|---|---|
+| 전체 코드 gate 통과 | `npm run check`: secret scan, app typecheck, Agent Host build, lint, Vitest 148 files/1,149 tests(1 file/1 test 의도된 skip), Next.js production build, Gateway restart 통과 |
+| 전체 UI gate 통과 | Playwright 81 passed / 60 viewport-specific skipped. dual workspace, Coder worktree 권한, Settings, terminal과 업무 진행률 접근성을 desktop/tablet/mobile에서 재검증 |
+| Host-owned Runtime 연결 | protocol v3/schema v5, authenticated LocalService Broker, immutable bundle, N-API data channel, controller journal, RuntimeSession supervisor, framed JSONL, runtime-exit ACK와 terminal delivery ledger가 실제 Host 경로로 연결됨 |
+| 실제 Host canary 통과 | `gpt-5.6-terra` read-only 실행이 Host에서 `completed`와 controller `empty`로 수렴하고 terminal delivery claim 1건을 생성. 측정 usage input 12,226 / cached input 12,032 / output 11 |
+| 실제 Store 정산 canary 통과 | Store pending → Host terminal → assistant completed + Usage 1건 → terminal ack 1건. 독립 실행에서 측정 usage input 12,506 / output 11 |
+| 실제 cancel·Host crash 감사 통과 | 실제 Codex cancel 뒤 exact root orphan 0, 실제 Host 강제 종료 뒤 exact root orphan 0과 Broker service 생존 확인 |
+| 설치 경계 통과 | Broker SHA-256 `BA2B1FA71EB1328E705A7D8DC569FCE62739C8C2749A4A6C708921FC1CC1D25E`; restricted service SID/DACL/remote rejection/client SID, bundle/addon ACL, synthetic lifecycle와 Host-exit orphan 0 재검증 |
+| 개인 비서 기본 실행·명시적 원격 쓰기 | `npm run dev:agent-cloud` 자체가 launcher의 `-EnableCodexRuntime -EnableGitRuntime` opt-in을 전달해 Codex와 로컬 Coder worktree를 켠다. terminal, Forge와 원격 push는 별도 명시적 opt-in이며, 공개 start API와 silent legacy fallback은 없다 |
+| AC-03A 최종 process audit 통과 | 현재 설치 hash의 실제 Codex Broker 강제 종료/서비스 재시작에서 `KILL_ON_JOB_CLOSE`, exact Runtime root/Broker orphan 0과 재시작 후 service boundary 정상 확인 |
+| AC-03B Host-owned Shell Terminal 완료 | 설치/작업공간 Broker hash `8E92E54FAD1132728C93B3BA025CBA3E5AF3A8D0EF9CDE7D7060A706CB3A32FD` 일치. authenticated ConPTY canary, Host-owned 서로 다른 workspace 2세션, distinct PID, 동일 PID warm attach, 연속 output, secret redaction, controller empty 2건, restart 상태 보존/respawn 0, Host 강제 종료 exact orphan 0 통과. |
+| AC-04/AC-05 Web→Host gate 통과 | schema v8 offline migration/rollback, actual local Git worktree/artifact, GitLab/GitHub mock conformance, approved Forge replay/webhook, durable DAG/routing/gate/retry/budget/usage/history/revision 통과. Ari JSON v4 `ForgeConnection` Registry와 Settings의 GitHub/GitLab 타입별 등록·서버 probe·DPAPI credential 저장·browser redaction을 추가. Settings 첫 화면은 Coder/workspace/Forge first-Work readiness를 같은 fail-closed 계약으로 표시하고 실제 편집기로 이동한다. 현재 운영 대상은 GitHub HTTPS parity이며 HTTP-only GitLab은 보안 정책을 낮추지 않고 HTTPS 전환 때까지 제외한다. 완료 Work는 Web에서 push와 Draft PR/MR의 exact R2 payload/hash를 각각 검토하며 Host가 connection revision과 DPAPI credential을 다시 확인한다. credential-isolated push는 workspace-relative private stage, attested Git executable, fixed HTTPS origin과 CAS lease를 사용한다. 실제 Host를 synthetic remote push 직후 종료한 canary에서 push 1회, 중복 0, restart `applied`, replay stable을 확인했다. Ari Web Work의 specialist 2명/verifier/Main synthesizer를 실제 Host RPC/SQLite Attempt로 3회 연속 완료하고 Host 재시작 history를 검증. 우측 패널은 ownership-bound no-store Host 원장에서 Agent/Provider/Model revision과 usage source를 표시하며 prompt/path/hash/fence를 노출하지 않음. 2026-07-27 실제 GitHub Draft PR #1을 exact R2 승인으로 생성하고 응답 유실 뒤 같은 idempotency replay가 외부 객체를 중복 생성하지 않음을 확인했다. 같은 날 실제 Registry의 All4land Research, Codex Terra Coder, Codex Luna Verifier, Codex Sol Main을 사용한 revision 9 Work Run도 `completed`로 수렴했고 Host 원장에 네 Attempt와 측정 token 64,003개가 정산됐다. 2026-07-28에는 실제 Terra Coder가 Host worktree에 산출물 한 개를 commit하고 명시적/독립 Luna Verifier가 관리 workspace의 내용·hash·byte count·commit을 검증해 `completed / passed`로 수렴했다. 실제 GitHub/GitLab push credential canary와 GitLab draft MR은 아직 보류다. |
+
+Coder의 최신 경계는 `workspaceAccess: git-worktree`를 명시한 Agent만
+선택되며 LLM process는 계속 read-only로 실행된다. Coder의 strict JSON
+텍스트 제안을 Host가 exact Attempt worktree에 commit하고
+content-addressed artifact로 캡처한다. 격리 통합 테스트에서는 실제 임시
+Git 저장소, authenticated Agent Host RPC, commit trailer, clean worktree와
+Files 미리보기를 확인했다. 실제 Codex Coder canary도 관리 workspace
+재읽기와 downstream evidence 검증까지 통과했다. GitLab Draft MR은 아직
+남아 있다.
+
+취소 복구는 오래된 영구 실패가 신규 intent를 굶기지 않도록 실패 항목에서도
+순환 cursor를 전진시키고, Host 503 뒤 추가 HTTP 요청 없이 5초부터 최대 5분의
+bounded backoff로 재시도한다. 동일 idempotency key replay는 현재 lease,
+owner/epoch, generation, minimum version과 non-secret provenance를 다시 확인하고
+이미 terminal인 session은 과거 `cancelling` snapshot 대신 현재 terminal 상태를
+반환한다.
+
+Codex supervisor와 Work specialist 정산 경로는 명시적으로 opt-in한 Agent Host에만
+주입된다. 기본 launcher는 계속 fail closed한다. AC-03A의 Host-owned Codex JSONL
+slice와 지속형 shell terminal, Local Git/worktree, durable orchestration
+구현은 완료했다. Gemini/Claude/Antigravity CLI parity와 AC05-06의 실제
+GitLab branch push·draft MR은 외부 선행 조건으로 남아 있다. GitHub parity 범위에서는 실제 Research
+provider+Codex+verifier+Main Work Run과 별도 Draft PR canary가 각각 통과했다.
 
 이 설계는 기존 `docs/implementation/terra-phase-1`을 대체하지 않는다. 다음 순서를 강제한다.
 

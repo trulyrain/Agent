@@ -1,15 +1,164 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import Database from "better-sqlite3";
 
+import {
+  acquireOnlineWriterLease,
+  assertOfflineMaintenanceLockOwned,
+  releaseOnlineWriterLease,
+  type OfflineMaintenanceLock,
+  type OnlineWriterLease,
+} from "../offline-maintenance-lock";
 import { canonicalJson, payloadHash, sha256 } from "./canonical";
 import {
   AgentHostConflictError,
+  AgentHostError,
   AgentHostIntegrityError,
 } from "./errors";
-import { AGENT_HOST_SCHEMA_VERSION } from "./protocol";
+import {
+  AGENT_HOST_SCHEMA_VERSION,
+  RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+  runtimeSessionRecordSchema,
+  runtimeTerminalEventPayloadSchema,
+  type RuntimeResultConsumer,
+  type RuntimeTerminalAckResult,
+  type RuntimeTerminalClaimDueResult,
+  type RuntimeTerminalConsumerId,
+  type RuntimeTerminalConsumerStatusResult,
+  type RuntimeTerminalDeferResult,
+  type RuntimeTerminalFailureCode,
+} from "./protocol";
+import {
+  RuntimeTerminationReceiptAuthority,
+  type RuntimeTerminationReceipt,
+} from "./runtime/termination-receipt";
+import { RuntimeControllerJournalV5 } from "./runtime/controller-journal-v5";
+import { TerminalSessionJournalV6 } from "./terminal/terminal-journal-v6";
+import { WindowsBrokerTerminalControllerJournal } from "./terminal/windows-broker-terminal-controller-journal";
+import {
+  TERMINAL_SCHEMA_V6_SQL,
+} from "./terminal/terminal-schema-v6";
+import { GIT_WORKSPACE_SCHEMA_V7_SQL } from "./workspace/git-schema-v7";
+import { GitWorkspaceJournalV7 } from "./workspace/git-workspace-journal-v7";
+import {
+  AGENT_CLOUD_SCHEMA_V8_SQL,
+} from "./orchestration/agent-cloud-schema-v8";
+import { DurableOrchestrationJournalV8 } from "./orchestration/durable-orchestration-journal-v8";
+import { DurableForgeJournalV8 } from "./forge/durable-forge-journal-v8";
+import {
+  RUNTIME_CONTROLLER_SCHEMA_V5_REQUIRED_OBJECTS,
+  RUNTIME_CONTROLLER_SCHEMA_V5_SQL,
+} from "./runtime/controller-schema-v5";
+import {
+  consumeAriStoreMigrationPreflightProof,
+  inspectAriStoreForV4Migration,
+  type AriStorePreflightSnapshot,
+} from "./schema-upgrade/ari-store-preflight";
+import {
+  consumeHostDatabaseMigrationPreflightProof,
+  inspectHostDatabaseForV4Migration,
+  type HostDatabaseMigrationManifestEntry,
+  type HostDatabasePreflightSnapshot,
+} from "./schema-upgrade/host-database-preflight";
+import { sqliteApplicationSchemaFingerprint } from "./schema-upgrade/sqlite-schema-fingerprint";
+
+export type { RuntimeTerminationReceipt } from "./runtime/termination-receipt";
+
+const MAX_ACTIVE_RUNTIME_SESSIONS = 1_000;
+const MAX_RUNTIME_TERMINAL_PAYLOAD_BYTES = 4 * 1024;
+const MAX_RUNTIME_PERSISTED_FINAL_RESPONSE_JSON_BYTES =
+  2 * 1024 * 1024;
+const MAX_RUNTIME_PERSISTED_USAGE_JSON_BYTES = 4 * 1024;
+const MAX_RUNTIME_PERSISTED_FAILURE_DETAIL_BYTES = 2_000;
+const MAX_JAVASCRIPT_DATE_MS = 8_640_000_000_000_000;
+const LEGACY_COORDINATED_TARGET_SCHEMA_VERSION = 4 as const;
+
+const REQUIRED_SCHEMA_FOUR_OBJECTS = [
+  {
+    type: "trigger",
+    name: "runtime_session_result_consumer_immutable",
+    table: "runtime_sessions",
+    patterns: [
+      /before\s+update\s+of\s+result_consumer\s+on\s+runtime_sessions/iu,
+      /raise\s*\(\s*abort\s*,\s*'runtime result consumer is immutable'\s*\)/iu,
+    ],
+  },
+  {
+    type: "trigger",
+    name: "runtime_session_result_consumer_required",
+    table: "runtime_sessions",
+    patterns: [
+      /before\s+insert\s+on\s+runtime_sessions/iu,
+      /new\.result_consumer\s*=\s*'legacy-unscoped'/iu,
+    ],
+  },
+  {
+    type: "trigger",
+    name: "runtime_terminal_delivery_tuple_immutable",
+    table: "runtime_terminal_deliveries",
+    patterns: [
+      /before\s+update\s+of[\s\S]*aggregate_version[\s\S]*on\s+runtime_terminal_deliveries/iu,
+      /raise\s*\(\s*abort\s*,\s*'runtime terminal delivery tuple is immutable'\s*\)/iu,
+    ],
+  },
+  {
+    type: "trigger",
+    name: "runtime_terminal_delivery_append_only",
+    table: "runtime_terminal_deliveries",
+    patterns: [
+      /before\s+delete\s+on\s+runtime_terminal_deliveries/iu,
+      /raise\s*\(\s*abort\s*,\s*'runtime terminal delivery ledger is append-only'\s*\)/iu,
+    ],
+  },
+  {
+    type: "trigger",
+    name: "runtime_terminal_outbox_tuple_immutable",
+    table: "outbox_events",
+    patterns: [
+      /before\s+update\s+of[\s\S]*payload_json[\s\S]*on\s+outbox_events/iu,
+      /runtime_terminal_deliveries/iu,
+    ],
+  },
+  {
+    type: "index",
+    name: "outbox_events_terminal_tuple_unique",
+    table: "outbox_events",
+    patterns: [
+      /create\s+unique\s+index\s+outbox_events_terminal_tuple_unique/iu,
+      /on\s+outbox_events\s*\(\s*sequence\s*,\s*event_id\s*,\s*aggregate_id\s*,\s*aggregate_version\s*\)/iu,
+    ],
+  },
+  {
+    type: "index",
+    name: "runtime_terminal_deliveries_due_idx",
+    table: "runtime_terminal_deliveries",
+    patterns: [
+      /on\s+runtime_terminal_deliveries\s*\(\s*consumer_id\s*,\s*state\s*,\s*next_attempt_at_ms\s*,\s*outbox_sequence\s*\)/iu,
+    ],
+  },
+  {
+    type: "index",
+    name: "runtime_terminal_deliveries_claim_idx",
+    table: "runtime_terminal_deliveries",
+    patterns: [
+      /on\s+runtime_terminal_deliveries\s*\(\s*consumer_id\s*,\s*state\s*,\s*claim_expires_at_ms\s*,\s*outbox_sequence\s*\)/iu,
+    ],
+  },
+] as const;
 
 const MIGRATION_ONE_SQL = `
 CREATE TABLE host_instances (
@@ -176,6 +325,288 @@ CREATE INDEX runtime_sessions_thread_idx
   ON runtime_sessions(thread_id, created_at, session_id);
 `;
 
+const MIGRATION_THREE_SQL = `
+CREATE TABLE runtime_terminal_commits (
+  envelope_version INTEGER NOT NULL DEFAULT 1
+    CHECK(envelope_version = 1),
+  session_id TEXT PRIMARY KEY
+    REFERENCES runtime_sessions(session_id) ON DELETE CASCADE,
+  generation INTEGER NOT NULL CHECK(generation > 0),
+  scheduler_lease_name TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  scheduler_epoch INTEGER NOT NULL CHECK(scheduler_epoch > 0),
+  expected_session_version INTEGER NOT NULL
+    CHECK(expected_session_version > 0),
+  expected_state TEXT NOT NULL CHECK(
+    expected_state IN ('starting', 'running', 'cancelling')
+  ),
+  next_state TEXT NOT NULL CHECK(
+    next_state IN ('completed', 'failed', 'cancelled')
+  ),
+  exit_code INTEGER NOT NULL,
+  failure_code TEXT,
+  failure_detail TEXT,
+  last_output_sequence INTEGER NOT NULL CHECK(last_output_sequence >= 0),
+  output_checkpoint_sequence INTEGER NOT NULL
+    CHECK(output_checkpoint_sequence >= 0),
+  output_checkpoint_hash TEXT,
+  terminal_frame_sequence INTEGER
+    CHECK(terminal_frame_sequence IS NULL OR terminal_frame_sequence > 0),
+  terminal_frame_hash TEXT,
+  final_response_json TEXT,
+  reported_usage_json TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  commit_state TEXT NOT NULL DEFAULT 'pending'
+    CHECK(commit_state IN ('pending', 'committed')),
+  committed_session_version INTEGER
+    CHECK(committed_session_version IS NULL OR committed_session_version > 0),
+  outbox_sequence INTEGER CHECK(
+    outbox_sequence IS NULL OR outbox_sequence > 0
+  ),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  committed_at TEXT,
+  CHECK(output_checkpoint_sequence = last_output_sequence),
+  CHECK(
+    (terminal_frame_sequence IS NULL AND terminal_frame_hash IS NULL)
+    OR
+    (
+      terminal_frame_sequence = output_checkpoint_sequence
+      AND terminal_frame_hash = output_checkpoint_hash
+    )
+  ),
+  CHECK(
+    (
+      commit_state = 'pending'
+      AND committed_session_version IS NULL
+      AND outbox_sequence IS NULL
+      AND committed_at IS NULL
+    )
+    OR
+    (
+      commit_state = 'committed'
+      AND committed_session_version IS NOT NULL
+      AND outbox_sequence IS NOT NULL
+      AND committed_at IS NOT NULL
+    )
+  )
+);
+
+CREATE INDEX runtime_terminal_commits_recovery_idx
+  ON runtime_terminal_commits(
+    commit_state, scheduler_lease_name, created_at, session_id
+  );
+`;
+
+const MIGRATION_FOUR_SQL = `
+ALTER TABLE runtime_sessions
+  ADD COLUMN result_consumer TEXT NOT NULL DEFAULT 'legacy-unscoped'
+  CHECK(
+    result_consumer IN (
+      'ari-runtime-chat-v1', 'none', 'legacy-unscoped'
+    )
+  );
+
+UPDATE durable_commands
+SET result_json = json_set(
+      result_json,
+      '$.session.resultConsumer',
+      'legacy-unscoped'
+    ),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE state = 'completed'
+  AND method IN (
+    'runtime.session.start',
+    'runtime.session.transition',
+    'runtime.session.cancel'
+  )
+  AND json_type(result_json, '$.session') = 'object'
+  AND json_extract(
+    result_json,
+    '$.session.resultConsumer'
+  ) IS NULL;
+
+CREATE TRIGGER runtime_session_result_consumer_immutable
+BEFORE UPDATE OF result_consumer ON runtime_sessions
+WHEN OLD.result_consumer <> NEW.result_consumer
+BEGIN
+  SELECT RAISE(ABORT, 'runtime result consumer is immutable');
+END;
+
+CREATE TRIGGER runtime_session_result_consumer_required
+BEFORE INSERT ON runtime_sessions
+WHEN NEW.result_consumer = 'legacy-unscoped'
+BEGIN
+  SELECT RAISE(ABORT, 'new runtime session requires an explicit result consumer');
+END;
+
+CREATE TABLE runtime_terminal_consumers (
+  consumer_id TEXT PRIMARY KEY
+    CHECK(consumer_id = 'ari-runtime-chat-v1'),
+  protocol_version INTEGER NOT NULL
+    CHECK(protocol_version = 1),
+  scan_after_sequence INTEGER NOT NULL DEFAULT 0
+    CHECK(scan_after_sequence >= 0),
+  state TEXT NOT NULL DEFAULT 'active'
+    CHECK(state IN ('active', 'paused')),
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX outbox_events_terminal_tuple_unique
+  ON outbox_events(
+    sequence, event_id, aggregate_id, aggregate_version
+  );
+
+CREATE TABLE runtime_terminal_deliveries (
+  consumer_id TEXT NOT NULL
+    REFERENCES runtime_terminal_consumers(consumer_id)
+    ON UPDATE RESTRICT ON DELETE RESTRICT,
+  outbox_sequence INTEGER NOT NULL
+    REFERENCES outbox_events(sequence)
+    ON UPDATE RESTRICT ON DELETE RESTRICT,
+  event_id TEXT NOT NULL CHECK(length(event_id) BETWEEN 1 AND 200),
+  aggregate_id TEXT NOT NULL
+    CHECK(length(aggregate_id) BETWEEN 1 AND 200),
+  aggregate_version INTEGER NOT NULL CHECK(aggregate_version > 0),
+  state TEXT NOT NULL
+    CHECK(state IN ('pending', 'claimed', 'deferred', 'acknowledged')),
+  claim_owner_id TEXT,
+  claim_nonce_hash TEXT,
+  claim_expires_at_ms INTEGER,
+  transition_owner_id TEXT,
+  transition_nonce_hash TEXT,
+  transition_claim_version INTEGER,
+  attempt_count INTEGER NOT NULL DEFAULT 0
+    CHECK(attempt_count BETWEEN 0 AND 1000000),
+  next_attempt_at_ms INTEGER NOT NULL DEFAULT 0
+    CHECK(next_attempt_at_ms >= 0),
+  failure_code TEXT CHECK(
+    failure_code IS NULL OR failure_code IN (
+      'binding_missing',
+      'malformed_payload',
+      'provenance_mismatch',
+      'store_io_transient',
+      'version_mismatch'
+    )
+  ),
+  acknowledged_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  PRIMARY KEY (consumer_id, outbox_sequence),
+  FOREIGN KEY (
+    outbox_sequence, event_id, aggregate_id, aggregate_version
+  ) REFERENCES outbox_events(
+    sequence, event_id, aggregate_id, aggregate_version
+  ) ON UPDATE RESTRICT ON DELETE RESTRICT,
+  CHECK(
+    (
+      state = 'pending'
+      AND claim_owner_id IS NULL
+      AND claim_nonce_hash IS NULL
+      AND claim_expires_at_ms IS NULL
+      AND transition_owner_id IS NULL
+      AND transition_nonce_hash IS NULL
+      AND transition_claim_version IS NULL
+      AND attempt_count = 0
+      AND next_attempt_at_ms = 0
+      AND failure_code IS NULL
+      AND acknowledged_at IS NULL
+    )
+    OR
+    (
+      state = 'claimed'
+      AND claim_owner_id IS NOT NULL
+      AND claim_nonce_hash IS NOT NULL
+      AND claim_expires_at_ms > 0
+      AND transition_owner_id IS NULL
+      AND transition_nonce_hash IS NULL
+      AND transition_claim_version IS NULL
+      AND attempt_count > 0
+      AND next_attempt_at_ms = 0
+      AND failure_code IS NULL
+      AND acknowledged_at IS NULL
+    )
+    OR
+    (
+      state = 'deferred'
+      AND claim_owner_id IS NULL
+      AND claim_nonce_hash IS NULL
+      AND claim_expires_at_ms IS NULL
+      AND transition_owner_id IS NOT NULL
+      AND transition_nonce_hash IS NOT NULL
+      AND transition_claim_version > 0
+      AND attempt_count > 0
+      AND next_attempt_at_ms > 0
+      AND failure_code IS NOT NULL
+      AND acknowledged_at IS NULL
+    )
+    OR
+    (
+      state = 'acknowledged'
+      AND claim_owner_id IS NULL
+      AND claim_nonce_hash IS NULL
+      AND claim_expires_at_ms IS NULL
+      AND transition_owner_id IS NOT NULL
+      AND transition_nonce_hash IS NOT NULL
+      AND transition_claim_version > 0
+      AND attempt_count > 0
+      AND next_attempt_at_ms = 0
+      AND failure_code IS NULL
+      AND acknowledged_at IS NOT NULL
+    )
+  )
+);
+
+CREATE INDEX runtime_terminal_deliveries_due_idx
+  ON runtime_terminal_deliveries(
+    consumer_id, state, next_attempt_at_ms, outbox_sequence
+  );
+
+CREATE INDEX runtime_terminal_deliveries_claim_idx
+  ON runtime_terminal_deliveries(
+    consumer_id, state, claim_expires_at_ms, outbox_sequence
+  );
+
+CREATE TRIGGER runtime_terminal_delivery_tuple_immutable
+BEFORE UPDATE OF
+  consumer_id, outbox_sequence, event_id, aggregate_id, aggregate_version
+ON runtime_terminal_deliveries
+BEGIN
+  SELECT RAISE(ABORT, 'runtime terminal delivery tuple is immutable');
+END;
+
+CREATE TRIGGER runtime_terminal_delivery_append_only
+BEFORE DELETE ON runtime_terminal_deliveries
+BEGIN
+  SELECT RAISE(ABORT, 'runtime terminal delivery ledger is append-only');
+END;
+
+CREATE TRIGGER runtime_terminal_outbox_tuple_immutable
+BEFORE UPDATE OF
+  event_id, aggregate_type, aggregate_id, aggregate_version,
+  event_type, payload_json
+ON outbox_events
+WHEN EXISTS (
+  SELECT 1 FROM runtime_terminal_deliveries
+  WHERE outbox_sequence = OLD.sequence
+)
+BEGIN
+  SELECT RAISE(ABORT, 'claimed runtime terminal outbox event is immutable');
+END;
+
+INSERT INTO runtime_terminal_consumers(
+  consumer_id, protocol_version, scan_after_sequence,
+  state, version, created_at, updated_at
+) VALUES (
+  'ari-runtime-chat-v1', 1, 0, 'active', 1,
+  strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+  strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+);
+`;
+
 const MIGRATIONS = [
   {
     version: 1,
@@ -187,7 +618,303 @@ const MIGRATIONS = [
     sql: MIGRATION_TWO_SQL,
     checksum: sha256(MIGRATION_TWO_SQL),
   },
+  {
+    version: 3,
+    sql: MIGRATION_THREE_SQL,
+    checksum: sha256(MIGRATION_THREE_SQL),
+  },
+  {
+    version: 4,
+    sql: MIGRATION_FOUR_SQL,
+    checksum: sha256(MIGRATION_FOUR_SQL),
+  },
+  {
+    version: 5,
+    sql: RUNTIME_CONTROLLER_SCHEMA_V5_SQL,
+    checksum: sha256(RUNTIME_CONTROLLER_SCHEMA_V5_SQL),
+  },
+  {
+    version: 6,
+    sql: TERMINAL_SCHEMA_V6_SQL,
+    checksum: sha256(TERMINAL_SCHEMA_V6_SQL),
+  },
+  {
+    version: 7,
+    sql: GIT_WORKSPACE_SCHEMA_V7_SQL,
+    checksum: sha256(GIT_WORKSPACE_SCHEMA_V7_SQL),
+  },
+  {
+    version: 8,
+    sql: AGENT_CLOUD_SCHEMA_V8_SQL,
+    checksum: sha256(AGENT_CLOUD_SCHEMA_V8_SQL),
+  },
 ] as const;
+
+export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+export interface AgentHostMigrationChecksumEntry {
+  readonly id: AgentHostMigrationId;
+  readonly checksum: string;
+  readonly schemaChecksum: string;
+}
+
+export const AGENT_HOST_MIGRATION_CHECKSUM_MANIFEST: readonly AgentHostMigrationChecksumEntry[] =
+  Object.freeze(
+    MIGRATIONS.map((migration) =>
+      Object.freeze({
+        id: migration.version,
+        checksum: migration.checksum,
+        schemaChecksum: migrationSchemaChecksum(migration.version),
+      }),
+    ),
+  );
+
+function migrationSchemaChecksum(version: AgentHostMigrationId): string {
+  const database = new Database(":memory:");
+  try {
+    database.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        checksum TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+    for (const migration of MIGRATIONS) {
+      if (migration.version > version) break;
+      database.exec(migration.sql);
+    }
+    return sqliteApplicationSchemaFingerprint(database);
+  } finally {
+    database.close();
+  }
+}
+
+declare const AGENT_HOST_MIGRATION_PERMIT_BRAND: unique symbol;
+
+export interface AgentHostMigrationPermit {
+  readonly [AGENT_HOST_MIGRATION_PERMIT_BRAND]: true;
+}
+
+export interface AgentHostMigrationPermitInput {
+  databasePath: string;
+  ariStorePath: string;
+  maintenanceLock: OfflineMaintenanceLock;
+  ariStoreMaintenanceLock: OfflineMaintenanceLock;
+  ariStorePreflight: AriStorePreflightSnapshot;
+  hostDatabasePreflight: HostDatabasePreflightSnapshot;
+  nowMs?: number;
+  liveHeartbeatWindowMs?: number;
+  maxDatabaseBytes?: number;
+}
+
+export function assertMigrationPathTopology(filePath: string): void {
+  if (
+    typeof filePath !== "string" ||
+    filePath.trim().length === 0 ||
+    isUncOrDeviceNamespacePath(filePath)
+  ) {
+    throw migrationPreflightRequired();
+  }
+  const resolved = path.resolve(filePath);
+  const lexicalComponents: string[] = [];
+  let current = resolved;
+  while (path.dirname(current) !== current) {
+    lexicalComponents.push(current);
+    current = path.dirname(current);
+  }
+  lexicalComponents.reverse();
+  try {
+    for (const lexicalPath of lexicalComponents) {
+      let lexical;
+      try {
+        lexical = lstatSync(lexicalPath, { bigint: true });
+      } catch (error) {
+        if (
+          isMissingFileError(error) ||
+          isPathMetadataAccessDenied(error)
+        ) {
+          // A sandbox can deny metadata on an ancestor while allowing the
+          // final resource. The mandatory final realpath comparison below
+          // still proves that no hidden reparse component changed the path.
+          continue;
+        }
+        throw error;
+      }
+      if (lexical.isSymbolicLink()) throw migrationPreflightRequired();
+      let canonical: string;
+      try {
+        canonical = realpathSync.native(lexicalPath);
+      } catch (error) {
+        if (isPathMetadataAccessDenied(error)) continue;
+        throw error;
+      }
+      if (!sameLexicalPath(lexicalPath, canonical)) {
+        throw migrationPreflightRequired();
+      }
+    }
+    const final = lstatSync(resolved, { bigint: true });
+    if (
+      final.isSymbolicLink() ||
+      !final.isFile() ||
+      final.nlink !== 1n
+    ) {
+      throw migrationPreflightRequired();
+    }
+    if (!sameLexicalPath(resolved, realpathSync.native(resolved))) {
+      throw migrationPreflightRequired();
+    }
+  } catch (error) {
+    if (error instanceof AgentHostError) throw error;
+    throw migrationPreflightRequired();
+  }
+}
+
+interface AgentHostMigrationPermitRecord {
+  resolvedPath: string;
+  canonicalPath: string;
+  maintenanceLock: OfflineMaintenanceLock;
+  ariStorePath: string;
+  ariStoreMaintenanceLock: OfflineMaintenanceLock;
+  ariStoreState: DatabaseFileState;
+  sourceSchemaVersion: 1 | 2 | 3;
+  targetSchemaVersion: typeof LEGACY_COORDINATED_TARGET_SCHEMA_VERSION;
+  byteCount: number;
+  sha256: string;
+  state: DatabaseFileState;
+  sidecars: DatabaseSidecarState;
+}
+
+const migrationPermits = new WeakMap<object, AgentHostMigrationPermitRecord>();
+
+export async function issueAgentHostMigrationPermit(
+  input: AgentHostMigrationPermitInput,
+): Promise<AgentHostMigrationPermit> {
+  if (
+    !input ||
+    typeof input.databasePath !== "string" ||
+    input.databasePath.trim().length === 0 ||
+    typeof input.ariStorePath !== "string" ||
+    input.ariStorePath.trim().length === 0 ||
+    !input.maintenanceLock ||
+    !input.ariStoreMaintenanceLock ||
+    !input.ariStorePreflight ||
+    !input.hostDatabasePreflight ||
+    ![1, 2, 3].includes(input.hostDatabasePreflight.sourceSchemaVersion)
+  ) {
+    throw migrationPreflightRequired();
+  }
+  try {
+    assertMigrationPathTopology(input.databasePath);
+    assertMigrationPathTopology(input.ariStorePath);
+    assertOfflineMaintenanceLockOwned(
+      input.maintenanceLock,
+      input.databasePath,
+    );
+    assertOfflineMaintenanceLockOwned(
+      input.ariStoreMaintenanceLock,
+      input.ariStorePath,
+    );
+  } catch {
+    throw migrationPreflightRequired();
+  }
+  const resolvedPath = path.resolve(input.databasePath);
+  const migrationManifest =
+    AGENT_HOST_MIGRATION_CHECKSUM_MANIFEST.slice(
+      0,
+      3,
+    ) as readonly HostDatabaseMigrationManifestEntry[];
+  const [ariReverified, hostReverified] = await Promise.all([
+    inspectAriStoreForV4Migration(input.ariStorePath),
+    inspectHostDatabaseForV4Migration({
+      databasePath: resolvedPath,
+      migrationManifest,
+      ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+      ...(input.liveHeartbeatWindowMs !== undefined
+        ? { liveHeartbeatWindowMs: input.liveHeartbeatWindowMs }
+        : {}),
+      ...(input.maxDatabaseBytes !== undefined
+        ? { maxDatabaseBytes: input.maxDatabaseBytes }
+        : {}),
+    }),
+  ]);
+  const authenticAri = await consumeAriStoreMigrationPreflightProof(
+    input.ariStorePreflight,
+    ariReverified,
+    input.ariStorePath,
+  );
+  const authenticHost = await consumeHostDatabaseMigrationPreflightProof(
+    input.hostDatabasePreflight,
+    hostReverified,
+    resolvedPath,
+  );
+  if (
+    !authenticAri ||
+    !authenticHost ||
+    ariReverified.pendingRuntimeChatCount !== 0 ||
+    !sameMigrationIdentity(
+      input.ariStorePreflight.identity,
+      ariReverified.identity,
+    ) ||
+    hostReverified.sourceSchemaVersion !==
+      input.hostDatabasePreflight.sourceSchemaVersion ||
+    !sameMigrationIdentity(
+      input.hostDatabasePreflight.identity,
+      hostReverified.identity,
+    )
+  ) {
+    throw migrationPreflightRequired();
+  }
+  const inspection = inspectExistingDatabaseBeforeWrite(resolvedPath);
+  if (
+    inspection.sourceSchemaVersion !== hostReverified.sourceSchemaVersion ||
+    !sameMigrationIdentity(inspection.identity, hostReverified.identity)
+  ) {
+    throw migrationPreflightRequired();
+  }
+  const backupPath = `${resolvedPath}.pre-v${hostReverified.sourceSchemaVersion}-to-v${LEGACY_COORDINATED_TARGET_SCHEMA_VERSION}.bak`;
+  const backupIdentityPath = `${backupPath}.identity.json`;
+  if (
+    !existsSync(backupPath) ||
+    !existsSync(backupIdentityPath) ||
+    !verifiedBackupIdentity(
+      backupIdentityPath,
+      backupPath,
+      resolvedPath,
+      hostReverified.sourceSchemaVersion,
+      LEGACY_COORDINATED_TARGET_SCHEMA_VERSION,
+    )
+  ) {
+    throw migrationPreflightRequired();
+  }
+  try {
+    assertMigrationPathTopology(resolvedPath);
+    assertMigrationPathTopology(input.ariStorePath);
+    assertOfflineMaintenanceLockOwned(input.maintenanceLock, resolvedPath);
+    assertOfflineMaintenanceLockOwned(
+      input.ariStoreMaintenanceLock,
+      input.ariStorePath,
+    );
+  } catch {
+    throw migrationPreflightRequired();
+  }
+  const ariStoreState = inspectSingleLinkFileState(input.ariStorePath);
+  const permit = Object.freeze({}) as AgentHostMigrationPermit;
+  migrationPermits.set(permit, {
+    resolvedPath,
+    canonicalPath: inspection.canonicalPath,
+    maintenanceLock: input.maintenanceLock,
+    ariStorePath: path.resolve(input.ariStorePath),
+    ariStoreMaintenanceLock: input.ariStoreMaintenanceLock,
+    ariStoreState,
+    sourceSchemaVersion: hostReverified.sourceSchemaVersion,
+    targetSchemaVersion: LEGACY_COORDINATED_TARGET_SCHEMA_VERSION,
+    byteCount: hostReverified.identity.byteCount,
+    sha256: hostReverified.identity.sha256,
+    state: inspection.state,
+    sidecars: inspectOfflineDatabaseSidecars(resolvedPath),
+  });
+  return permit;
+}
 
 export interface LeaseResult {
   acquired: boolean;
@@ -278,9 +1005,15 @@ export type RuntimeReasoningEffort =
   | "max"
   | "ultra";
 
+export interface RuntimeLeaseRecoveryResult {
+  interrupted: RuntimeSessionRecord[];
+  consumedSessionIds: string[];
+}
+
 export interface RuntimeSessionRecord {
   sessionId: string;
   runtimeKind: "codex-cli";
+  resultConsumer: RuntimeResultConsumer;
   runtimeProfileId: string;
   runtimeProfileRevision: number;
   modelProfileId: string;
@@ -343,6 +1076,10 @@ export interface RuntimeReportedUsage {
 export interface RuntimeSessionStartInput {
   sessionId: string;
   runtimeKind: "codex-cli";
+  resultConsumer: Exclude<
+    RuntimeResultConsumer,
+    "legacy-unscoped"
+  >;
   runtimeProfileId: string;
   runtimeProfileRevision: number;
   modelProfileId: string;
@@ -356,6 +1093,7 @@ export interface RuntimeSessionStartInput {
   workspaceBindingId: string;
   permissionPolicyId: string;
   permissionPolicyHash: string;
+  toolGrant?: readonly "web-search"[];
   effectiveSandbox: "read-only";
   requestedModel: string;
   resolvedModel: string;
@@ -387,6 +1125,7 @@ export interface RuntimeSessionTransitionInput {
   ownerId: string;
   schedulerEpoch: number;
   generation: number;
+  expectedVersion?: number;
   idempotencyKey: string;
   processId?: number;
   exitCode?: number;
@@ -397,9 +1136,12 @@ export interface RuntimeSessionTransitionInput {
     sequence: number;
     hash?: string;
   };
+  terminalFrameSequence?: number;
+  terminalFrameHash?: string;
   sanitizedFinalResponse?: RuntimeFinalResponse;
   sanitizedReportedUsage?: RuntimeReportedUsage;
   terminalJobState?: "completed" | "failed" | "cancelled";
+  terminalCommitHash?: string;
   nowMs?: number;
 }
 
@@ -408,6 +1150,106 @@ export interface RuntimeSessionTransitionResult {
   eventId: string;
   outboxSequence: number;
   replayed: boolean;
+}
+
+export interface RuntimeCancellationIntentInput {
+  sessionId: string;
+  generation: number;
+  expectedVersion: number;
+  expectedAgentSessionId?: string;
+  expectedPermissionPolicyHash: string;
+  expectedWorkspaceBindingId: string;
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  idempotencyKey: string;
+  lastOutputSequence: number;
+  outputCheckpoint: {
+    sequence: number;
+    hash?: string;
+  };
+  nowMs?: number;
+}
+
+export interface RuntimeCancellationIntentResult {
+  session: RuntimeSessionRecord;
+  intentAccepted: boolean;
+  eventId?: string;
+  outboxSequence?: number;
+  replayed: boolean;
+}
+
+export interface RuntimeTerminalCommitInput {
+  sessionId: string;
+  expectedState: "starting" | "running" | "cancelling";
+  nextState: "completed" | "failed" | "cancelled";
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  generation: number;
+  expectedVersion: number;
+  exitCode: number;
+  failureCode?: string;
+  sanitizedFailureDetail?: string;
+  lastOutputSequence: number;
+  outputCheckpoint: {
+    sequence: number;
+    hash?: string;
+  };
+  terminalFrameSequence?: number;
+  terminalFrameHash?: string;
+  sanitizedFinalResponse?: RuntimeFinalResponse;
+  sanitizedReportedUsage: RuntimeReportedUsage;
+  nowMs?: number;
+}
+
+export interface RuntimeTerminalCommitRecord
+  extends Omit<
+    RuntimeTerminalCommitInput,
+    "nowMs"
+  > {
+  payloadHash: string;
+  state: "pending" | "committed";
+  committedSessionVersion?: number;
+  outboxSequence?: number;
+  createdAt: string;
+  updatedAt: string;
+  committedAt?: string;
+}
+
+export interface RuntimeTerminalCommitSealResult {
+  commit: RuntimeTerminalCommitRecord;
+  replayed: boolean;
+}
+
+export interface RuntimeTerminalClaimDueInput {
+  consumerId: RuntimeTerminalConsumerId;
+  workerOwnerId: string;
+  limit?: number;
+  claimLeaseMs?: number;
+  nowMs?: number;
+}
+
+export interface RuntimeTerminalClaimTupleInput {
+  consumerId: RuntimeTerminalConsumerId;
+  outboxSequence: number;
+  eventId: string;
+  aggregateId: string;
+  aggregateVersion: number;
+  claimOwnerId: string;
+  claimNonce: string;
+  deliveryVersion: number;
+  nowMs?: number;
+}
+
+export interface RuntimeTerminalDeferInput
+  extends RuntimeTerminalClaimTupleInput {
+  failureCode: RuntimeTerminalFailureCode;
+}
+
+export interface RuntimeTerminalConsumerStatusInput {
+  consumerId: RuntimeTerminalConsumerId;
+  nowMs?: number;
 }
 
 interface LeaseRow {
@@ -459,6 +1301,7 @@ interface QueueJobRow {
 interface RuntimeSessionRow {
   session_id: string;
   runtime_kind: "codex-cli";
+  result_consumer: RuntimeResultConsumer;
   runtime_profile_id: string;
   runtime_profile_revision: number;
   model_profile_id: string;
@@ -502,24 +1345,202 @@ interface RuntimeSessionRow {
   completed_at: string | null;
 }
 
+interface RuntimeTerminalCommitRow {
+  session_id: string;
+  generation: number;
+  scheduler_lease_name: string;
+  owner_id: string;
+  scheduler_epoch: number;
+  expected_session_version: number;
+  expected_state: RuntimeTerminalCommitInput["expectedState"];
+  next_state: RuntimeTerminalCommitInput["nextState"];
+  exit_code: number;
+  failure_code: string | null;
+  failure_detail: string | null;
+  last_output_sequence: number;
+  output_checkpoint_sequence: number;
+  output_checkpoint_hash: string | null;
+  terminal_frame_sequence: number | null;
+  terminal_frame_hash: string | null;
+  final_response_json: string | null;
+  reported_usage_json: string;
+  payload_hash: string;
+  commit_state: "pending" | "committed";
+  committed_session_version: number | null;
+  outbox_sequence: number | null;
+  created_at: string;
+  updated_at: string;
+  committed_at: string | null;
+}
+
+interface RuntimeTerminalConsumerRow {
+  consumer_id: RuntimeTerminalConsumerId;
+  protocol_version: number;
+  scan_after_sequence: number;
+  state: "active" | "paused";
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RuntimeTerminalDeliveryRow {
+  consumer_id: RuntimeTerminalConsumerId;
+  outbox_sequence: number;
+  event_id: string;
+  aggregate_id: string;
+  aggregate_version: number;
+  state: "pending" | "claimed" | "deferred" | "acknowledged";
+  claim_owner_id: string | null;
+  claim_nonce_hash: string | null;
+  claim_expires_at_ms: number | null;
+  transition_owner_id: string | null;
+  transition_nonce_hash: string | null;
+  transition_claim_version: number | null;
+  attempt_count: number;
+  next_attempt_at_ms: number;
+  failure_code: RuntimeTerminalFailureCode | null;
+  acknowledged_at: string | null;
+  created_at: string;
+  updated_at: string;
+  version: number;
+}
+
+interface RuntimeTerminalCandidateRow {
+  sequence: number;
+  event_id: string;
+  aggregate_id: string;
+  aggregate_version: number;
+  event_type:
+    | "runtime.session.completed"
+    | "runtime.session.failed"
+    | "runtime.session.cancelled"
+    | "runtime.session.interrupted";
+  payload_json: string | null;
+  created_at: string;
+}
+
+interface RuntimeTerminalIntegrityEventRow {
+  sequence: number;
+  event_id: string;
+  aggregate_id: string;
+  aggregate_version: number;
+  event_type: RuntimeTerminalCandidateRow["event_type"];
+  payload_json: string;
+  created_at: string;
+  result_consumer: RuntimeResultConsumer;
+  session_generation: number;
+  session_state: RuntimeSessionState;
+  session_exit_code: number | null;
+  session_failure_code: string | null;
+  delivery_count: number;
+}
+
+interface SqliteSchemaObjectRow {
+  type: string;
+  name: string;
+  tbl_name: string;
+  sql: string | null;
+}
+
+export interface AgentHostDatabaseOptions {
+  migrationPermit?: AgentHostMigrationPermit;
+  /** Test-only deterministic failure point used to prove coordinated rollback. */
+  testMigrationFailureAfterVersion?: AgentHostMigrationId;
+  /** Test-only legacy target used to construct exact migration fixtures. */
+  testTargetSchemaVersion?: AgentHostMigrationId;
+}
+
 export class AgentHostDatabase {
   private readonly database: Database.Database;
+  private readonly databaseLock:
+    | OfflineMaintenanceLock
+    | OnlineWriterLease;
+  private readonly releaseDatabaseLockOnClose: boolean;
+  private databaseLockReleased = false;
+  private runtimeTerminationReceiptAuthority?:
+    RuntimeTerminationReceiptAuthority;
+  private runtimeControllerJournal?: RuntimeControllerJournalV5;
+  private terminalSessionJournal?: TerminalSessionJournalV6;
+  private terminalControllerJournal?: WindowsBrokerTerminalControllerJournal;
+  private gitWorkspaceJournal?: GitWorkspaceJournalV7;
+  private durableOrchestrationJournal?: DurableOrchestrationJournalV8;
+  private durableForgeJournal?: DurableForgeJournalV8;
   readonly schemaVersion: number;
 
-  constructor(readonly filePath: string) {
+  constructor(
+    readonly filePath: string,
+    options: AgentHostDatabaseOptions = {},
+  ) {
     const resolved = path.resolve(filePath);
     mkdirSync(path.dirname(resolved), { recursive: true });
-    this.database = new Database(resolved);
+    const permitRecord = claimMigrationPermit(
+      options.migrationPermit,
+      resolved,
+    );
+    const targetSchemaVersion =
+      permitRecord?.targetSchemaVersion ??
+      options.testTargetSchemaVersion ??
+      AGENT_HOST_SCHEMA_VERSION;
+    const permittedLock = permitRecord?.maintenanceLock;
+    this.databaseLock =
+      permittedLock ?? acquireOnlineWriterLease(resolved);
+    this.releaseDatabaseLockOnClose = permittedLock === undefined;
     try {
-      this.database.pragma("foreign_keys = ON");
-      this.database.pragma("busy_timeout = 5000");
-      this.database.pragma("synchronous = FULL");
-      this.database.pragma("journal_mode = WAL");
-      this.database.pragma("wal_autocheckpoint = 1000");
-      this.schemaVersion = this.applyMigrations(resolved);
-      this.assertIntegrity();
+      const sourceExists = existsSync(resolved);
+      let inspection: ExistingDatabaseInspection | undefined;
+      try {
+        inspection = sourceExists
+          ? inspectExistingDatabaseBeforeWrite(resolved)
+          : undefined;
+      } catch (error) {
+        if (permitRecord) throw migrationPreflightRequired();
+        throw error;
+      }
+      if (permitRecord) {
+        if (
+          !inspection ||
+          inspection.sourceSchemaVersion < 1 ||
+          inspection.sourceSchemaVersion >= targetSchemaVersion
+        ) {
+          throw migrationPreflightRequired();
+        }
+        validateMigrationPermitRecord(
+          permitRecord,
+          resolved,
+          inspection,
+        );
+      } else if (
+        inspection &&
+        inspection.sourceSchemaVersion >= 1 &&
+        inspection.sourceSchemaVersion < targetSchemaVersion
+      ) {
+        throw migrationPreflightRequired();
+      }
+      this.database = new Database(resolved);
+      try {
+        this.database.pragma("foreign_keys = ON");
+        this.database.pragma("busy_timeout = 5000");
+        this.database.pragma("synchronous = FULL");
+        this.database.pragma("journal_mode = WAL");
+        this.database.pragma("wal_autocheckpoint = 1000");
+        this.schemaVersion = this.applyMigrations(
+          resolved,
+          options,
+          targetSchemaVersion,
+        );
+        this.assertIntegrity();
+      } catch (error) {
+        try {
+          this.database.pragma("wal_checkpoint(TRUNCATE)");
+        } catch {
+          // Closing remains mandatory; the coordinator owns rollback.
+        } finally {
+          this.database.close();
+        }
+        throw error;
+      }
     } catch (error) {
-      this.database.close();
+      this.releaseOwnedDatabaseLock();
       throw error;
     }
   }
@@ -528,10 +1549,757 @@ export class AgentHostDatabase {
     return String(this.database.pragma("journal_mode", { simple: true }));
   }
 
+  runtimeControllerJournalV5(): RuntimeControllerJournalV5 {
+    if (this.schemaVersion < 5 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v5 runtime controller journal is unavailable.",
+      );
+    }
+    this.runtimeControllerJournal ??=
+      new RuntimeControllerJournalV5(this.database);
+    return this.runtimeControllerJournal;
+  }
+
+  terminalSessionJournalV6(): TerminalSessionJournalV6 {
+    if (this.schemaVersion < 6 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v6 terminal session journal is unavailable.",
+      );
+    }
+    this.terminalSessionJournal ??=
+      new TerminalSessionJournalV6(this.database);
+    return this.terminalSessionJournal;
+  }
+
+  terminalControllerJournalV6(): WindowsBrokerTerminalControllerJournal {
+    if (this.schemaVersion < 6 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v6 terminal controller journal is unavailable.",
+      );
+    }
+    this.terminalControllerJournal ??=
+      new WindowsBrokerTerminalControllerJournal(this.database);
+    return this.terminalControllerJournal;
+  }
+
+  gitWorkspaceJournalV7(): GitWorkspaceJournalV7 {
+    if (this.schemaVersion < 7 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v7 Git workspace journal is unavailable.",
+      );
+    }
+    this.gitWorkspaceJournal ??= new GitWorkspaceJournalV7(this.database);
+    return this.gitWorkspaceJournal;
+  }
+
+  orchestrationJournalV8(): DurableOrchestrationJournalV8 {
+    if (this.schemaVersion < 8 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v8 orchestration journal is unavailable.",
+      );
+    }
+    this.durableOrchestrationJournal ??=
+      new DurableOrchestrationJournalV8(this.database);
+    return this.durableOrchestrationJournal;
+  }
+
+  forgeJournalV8(): DurableForgeJournalV8 {
+    if (this.schemaVersion < 8 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v8 Forge journal is unavailable.",
+      );
+    }
+    this.durableForgeJournal ??= new DurableForgeJournalV8(this.database);
+    return this.durableForgeJournal;
+  }
+
+  executeIdempotentHostCommand<T>(
+    method: string,
+    idempotencyKey: string,
+    commandPayload: unknown,
+    execute: () => T,
+  ): T {
+    assertRuntimeIdentifier(method, "Host command method");
+    assertRuntimeIdempotencyKey(idempotencyKey);
+    const commandKey = durableCommandKey(idempotencyKey);
+    const hash = payloadHash(commandPayload);
+    return this.database.transaction(() => {
+      const existing = this.database
+        .prepare(
+          `SELECT payload_hash, state, result_json
+           FROM durable_commands WHERE idempotency_key = ?`,
+        )
+        .get(commandKey) as CommandRow | undefined;
+      if (existing) {
+        if (existing.payload_hash !== hash) {
+          throw new AgentHostConflictError(
+            "The idempotency key was already used with a different payload.",
+          );
+        }
+        if (existing.state !== "completed" || !existing.result_json) {
+          throw new AgentHostConflictError(
+            "The idempotent Host command is not complete.",
+          );
+        }
+        return JSON.parse(existing.result_json) as T;
+      }
+      const timestamp = new Date().toISOString();
+      this.database
+        .prepare(
+          `INSERT INTO durable_commands(
+             idempotency_key, method, payload_hash, state, created_at, updated_at
+           ) VALUES (?, ?, ?, 'in_progress', ?, ?)`,
+        )
+        .run(commandKey, method, hash, timestamp, timestamp);
+      const result = execute();
+      this.database
+        .prepare(
+          `UPDATE durable_commands
+           SET state = 'completed', result_json = ?, updated_at = ?
+           WHERE idempotency_key = ? AND state = 'in_progress'`,
+        )
+        .run(canonicalJson(result), timestamp, commandKey);
+      return result;
+    }).immediate();
+  }
+
+  bindRuntimeTerminationReceiptAuthority(
+    authority: RuntimeTerminationReceiptAuthority,
+  ): void {
+    if (
+      !(authority instanceof RuntimeTerminationReceiptAuthority) ||
+      (
+        this.runtimeTerminationReceiptAuthority !== undefined &&
+        this.runtimeTerminationReceiptAuthority !== authority
+      )
+    ) {
+      throw new AgentHostIntegrityError(
+        "The runtime termination proof authority is already bound.",
+      );
+    }
+    this.runtimeTerminationReceiptAuthority = authority;
+  }
+
+  private verifiedRuntimeTerminationReceipts(
+    input: readonly RuntimeTerminationReceipt[],
+  ): Map<string, RuntimeTerminationReceipt> {
+    if (!Array.isArray(input) || input.length > 1_000) {
+      throw new AgentHostConflictError(
+        "Runtime termination receipts exceed the recovery limit.",
+      );
+    }
+    const receipts = new Map<string, RuntimeTerminationReceipt>();
+    for (const receipt of input) {
+      if (
+        !this.runtimeTerminationReceiptAuthority ||
+        !this.runtimeTerminationReceiptAuthority.verify(receipt)
+      ) {
+        throw new AgentHostConflictError(
+          "A runtime termination receipt is not an issued process-local capability.",
+        );
+      }
+      assertRuntimeIdentifier(receipt.sessionId, "Runtime receipt session ID");
+      assertRuntimeIdentifier(
+        receipt.schedulerLeaseName,
+        "Runtime receipt scheduler lease name",
+      );
+      assertRuntimeIdentifier(receipt.ownerId, "Runtime receipt owner ID");
+      assertRuntimeIdentifier(
+        receipt.treeControllerIdentity,
+        "Runtime receipt tree controller identity",
+      );
+      assertPositiveInteger(receipt.generation, "Runtime receipt generation");
+      assertPositiveInteger(
+        receipt.schedulerEpoch,
+        "Runtime receipt scheduler epoch",
+      );
+      if (receipts.has(receipt.sessionId)) {
+        throw new AgentHostConflictError(
+          "Duplicate runtime termination receipts are not allowed.",
+        );
+      }
+      receipts.set(receipt.sessionId, receipt);
+    }
+    return receipts;
+  }
+
   assertIntegrity(): void {
     const result = String(this.database.pragma("quick_check", { simple: true }));
     if (result !== "ok") {
       throw new AgentHostIntegrityError("Agent Host database integrity check failed.");
+    }
+    const foreignKeyFailures = this.database.pragma(
+      "foreign_key_check",
+    ) as unknown[];
+    if (foreignKeyFailures.length > 0) {
+      throw new AgentHostIntegrityError(
+        "Agent Host database foreign-key integrity check failed.",
+      );
+    }
+    if (this.schemaVersion >= 4) {
+      this.assertSchemaFourManifest();
+      this.assertRuntimeTerminalConsumerIntegrity();
+      this.assertPersistedRuntimeSessionIntegrity();
+      this.assertRuntimeTerminalDeliveryIntegrity();
+      this.assertRuntimeTerminalGraphIntegrity();
+      this.assertRuntimeTerminalCommitIntegrity();
+      const invalidTerminalDeliveries = this.database
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM runtime_terminal_deliveries d
+           LEFT JOIN outbox_events o
+             ON o.sequence = d.outbox_sequence
+            AND o.event_id = d.event_id
+            AND o.aggregate_id = d.aggregate_id
+            AND o.aggregate_version = d.aggregate_version
+           LEFT JOIN runtime_sessions s
+             ON s.session_id = o.aggregate_id
+           WHERE o.sequence IS NULL
+              OR o.aggregate_type <> 'runtime-session'
+              OR o.event_type NOT IN (
+                'runtime.session.completed',
+                'runtime.session.failed',
+                'runtime.session.cancelled',
+                'runtime.session.interrupted'
+              )
+              OR s.session_id IS NULL
+              OR s.result_consumer <> d.consumer_id`,
+        )
+        .get() as { count: number };
+      if (invalidTerminalDeliveries.count > 0) {
+        throw new AgentHostIntegrityError(
+          "Runtime terminal delivery integrity check failed.",
+        );
+      }
+      const missingTerminalDeliveries = this.database
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM outbox_events o
+           JOIN runtime_sessions s
+             ON s.session_id = o.aggregate_id
+           LEFT JOIN runtime_terminal_deliveries d
+             ON d.consumer_id = 'ari-runtime-chat-v1'
+            AND d.outbox_sequence = o.sequence
+           WHERE s.result_consumer = 'ari-runtime-chat-v1'
+             AND o.aggregate_type = 'runtime-session'
+             AND o.event_type IN (
+               'runtime.session.completed',
+               'runtime.session.failed',
+               'runtime.session.cancelled',
+               'runtime.session.interrupted'
+             )
+             AND d.outbox_sequence IS NULL`,
+        )
+        .get() as { count: number };
+      if (missingTerminalDeliveries.count > 0) {
+        throw new AgentHostIntegrityError(
+          "A Runtime Chat terminal event is missing its durable delivery.",
+        );
+      }
+    }
+    if (this.schemaVersion >= 5) {
+      this.assertSchemaFiveManifest();
+    }
+  }
+
+  private assertSchemaFourManifest(): void {
+    const lookup = this.database.prepare(
+      `SELECT type, name, tbl_name, sql
+       FROM sqlite_schema WHERE name = ?`,
+    );
+    for (const expected of REQUIRED_SCHEMA_FOUR_OBJECTS) {
+      const row = lookup.get(expected.name) as
+        | SqliteSchemaObjectRow
+        | undefined;
+      if (
+        !row ||
+        row.type !== expected.type ||
+        row.tbl_name !== expected.table ||
+        typeof row.sql !== "string" ||
+        expected.patterns.some((pattern) => !pattern.test(row.sql!))
+      ) {
+        throw new AgentHostIntegrityError(
+          "The Agent Host schema v4 object manifest is invalid.",
+        );
+      }
+    }
+  }
+
+  private assertSchemaFiveManifest(): void {
+    const lookup = this.database.prepare(
+      `SELECT COUNT(*) AS count
+       FROM sqlite_schema
+       WHERE name = ? AND name NOT LIKE 'sqlite_%'`,
+    );
+    for (const name of RUNTIME_CONTROLLER_SCHEMA_V5_REQUIRED_OBJECTS) {
+      const row = lookup.get(name) as { count: number } | undefined;
+      if (!row || row.count !== 1) {
+        throw new AgentHostIntegrityError(
+          "The Agent Host schema v5 object manifest is invalid.",
+        );
+      }
+    }
+  }
+
+  private assertRuntimeTerminalConsumerIntegrity(): void {
+    const rows = this.database
+      .prepare(
+        `SELECT consumer_id, protocol_version,
+                scan_after_sequence, state, version,
+                created_at, updated_at
+         FROM runtime_terminal_consumers`,
+      )
+      .all() as RuntimeTerminalConsumerRow[];
+    const maximumOutboxSequence = (
+      this.database
+        .prepare(
+          "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM outbox_events",
+        )
+        .get() as { sequence: number }
+    ).sequence;
+    const row = rows[0];
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.consumer_id !== "ari-runtime-chat-v1" ||
+      row.protocol_version !==
+        RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION ||
+      !isNonnegativeSafeInteger(row.scan_after_sequence) ||
+      !isPositiveSafeInteger(row.version) ||
+      !isNonnegativeSafeInteger(maximumOutboxSequence) ||
+      row.scan_after_sequence > maximumOutboxSequence ||
+      (row.state !== "active" && row.state !== "paused") ||
+      !isPersistedTimestamp(row.created_at) ||
+      !isPersistedTimestamp(row.updated_at)
+    ) {
+      throw new AgentHostIntegrityError(
+        "The Runtime terminal consumer singleton is invalid.",
+      );
+    }
+  }
+
+  private assertPersistedRuntimeSessionIntegrity(): void {
+    const invalidBounds = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM runtime_sessions
+         WHERE length(session_id) NOT BETWEEN 1 AND 200
+            OR length(runtime_profile_id) NOT BETWEEN 1 AND 200
+            OR length(model_profile_id) NOT BETWEEN 1 AND 200
+            OR length(project_id) NOT BETWEEN 1 AND 200
+            OR length(thread_id) NOT BETWEEN 1 AND 200
+            OR (run_id IS NOT NULL AND length(run_id) NOT BETWEEN 1 AND 200)
+            OR (task_id IS NOT NULL AND length(task_id) NOT BETWEEN 1 AND 200)
+            OR (attempt_id IS NOT NULL AND length(attempt_id) NOT BETWEEN 1 AND 200)
+            OR (agent_session_id IS NOT NULL AND length(agent_session_id) NOT BETWEEN 1 AND 200)
+            OR length(workspace_binding_id) NOT BETWEEN 1 AND 200
+            OR length(permission_policy_id) NOT BETWEEN 1 AND 200
+            OR length(permission_policy_hash) <> 64
+            OR length(prompt_hash) <> 64
+            OR length(owner_id) NOT BETWEEN 1 AND 200
+            OR length(requested_model) NOT BETWEEN 1 AND 300
+            OR length(resolved_model) NOT BETWEEN 1 AND 300
+            OR (failure_code IS NOT NULL AND length(failure_code) NOT BETWEEN 1 AND 160)
+            OR (failure_detail IS NOT NULL AND
+                length(CAST(failure_detail AS BLOB)) > ?)
+            OR (output_checkpoint_hash IS NOT NULL AND
+                length(output_checkpoint_hash) <> 64)
+            OR (final_response_json IS NOT NULL AND
+                length(CAST(final_response_json AS BLOB)) > ?)
+            OR (reported_usage_json IS NOT NULL AND
+                length(CAST(reported_usage_json AS BLOB)) > ?)
+            OR length(created_at) > 64
+            OR length(updated_at) > 64
+            OR (started_at IS NOT NULL AND length(started_at) > 64)
+            OR (cancel_requested_at IS NOT NULL AND length(cancel_requested_at) > 64)
+            OR (cancelled_at IS NOT NULL AND length(cancelled_at) > 64)
+            OR (interrupted_at IS NOT NULL AND length(interrupted_at) > 64)
+            OR (completed_at IS NOT NULL AND length(completed_at) > 64)`,
+      )
+      .get(
+        MAX_RUNTIME_PERSISTED_FAILURE_DETAIL_BYTES,
+        MAX_RUNTIME_PERSISTED_FINAL_RESPONSE_JSON_BYTES,
+        MAX_RUNTIME_PERSISTED_USAGE_JSON_BYTES,
+      ) as { count: number };
+    if (invalidBounds.count > 0) {
+      throw new AgentHostIntegrityError(
+        "Persisted Runtime session data exceeds its safe bounds.",
+      );
+    }
+
+    const rows = this.database
+      .prepare(`SELECT ${RUNTIME_SESSION_COLUMNS} FROM runtime_sessions`)
+      .iterate() as IterableIterator<RuntimeSessionRow>;
+    for (const row of rows) {
+      try {
+        const record = runtimeSession(row);
+        const {
+          ownerId: _ownerId,
+          schedulerEpoch: _schedulerEpoch,
+          ...publicRecord
+        } = record;
+        const parsed = runtimeSessionRecordSchema.safeParse(
+          publicRecord,
+        );
+        if (!parsed.success) {
+          throw parsed.error;
+        }
+        if (
+          !isRuntimeIdentifier(row.owner_id) ||
+          !isPositiveSafeInteger(row.scheduler_epoch) ||
+          (
+            row.result_consumer === "ari-runtime-chat-v1" &&
+            (!row.attempt_id || !row.agent_session_id)
+          ) ||
+          (
+            row.state !== "failed" &&
+            row.state !== "interrupted" &&
+            row.failure_code !== null
+          )
+        ) {
+          throw new Error("invalid persisted Runtime session");
+        }
+        if (record.sanitizedReportedUsage) {
+          assertRuntimeReportedUsage(
+            record.sanitizedReportedUsage,
+          );
+        }
+      } catch {
+        throw new AgentHostIntegrityError(
+          "A persisted Runtime session is invalid.",
+        );
+      }
+    }
+  }
+
+  private assertRuntimeTerminalDeliveryIntegrity(): void {
+    const rows = this.database
+      .prepare(
+        `SELECT ${RUNTIME_TERMINAL_DELIVERY_COLUMNS}
+         FROM runtime_terminal_deliveries`,
+      )
+      .iterate() as IterableIterator<RuntimeTerminalDeliveryRow>;
+    for (const row of rows) {
+      if (
+        row.consumer_id !== "ari-runtime-chat-v1" ||
+        !isPositiveSafeInteger(row.outbox_sequence) ||
+        !isRuntimeTerminalIdentifier(row.event_id) ||
+        !isRuntimeTerminalIdentifier(row.aggregate_id) ||
+        !isPositiveSafeInteger(row.aggregate_version) ||
+        !isPositiveSafeInteger(row.version) ||
+        !isNonnegativeSafeInteger(row.attempt_count) ||
+        !isDateRangeInteger(row.next_attempt_at_ms) ||
+        (
+          row.claim_owner_id !== null &&
+          !isRuntimeIdentifier(row.claim_owner_id)
+        ) ||
+        (
+          row.claim_nonce_hash !== null &&
+          !isSha256Hex(row.claim_nonce_hash)
+        ) ||
+        (
+          row.claim_expires_at_ms !== null &&
+          !isDateRangeInteger(row.claim_expires_at_ms)
+        ) ||
+        (
+          row.transition_owner_id !== null &&
+          !isRuntimeIdentifier(row.transition_owner_id)
+        ) ||
+        (
+          row.transition_nonce_hash !== null &&
+          !isSha256Hex(row.transition_nonce_hash)
+        ) ||
+        (
+          row.transition_claim_version !== null &&
+          !isPositiveSafeInteger(row.transition_claim_version)
+        ) ||
+        !isPersistedTimestamp(row.created_at) ||
+        !isPersistedTimestamp(row.updated_at) ||
+        (
+          row.acknowledged_at !== null &&
+          !isPersistedTimestamp(row.acknowledged_at)
+        )
+      ) {
+        throw new AgentHostIntegrityError(
+          "A persisted Runtime terminal delivery is invalid.",
+        );
+      }
+    }
+  }
+
+  private assertRuntimeTerminalGraphIntegrity(): void {
+    const invalidCardinality = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM runtime_sessions s
+         LEFT JOIN (
+           SELECT aggregate_id, COUNT(*) AS event_count
+           FROM outbox_events
+           WHERE aggregate_type = 'runtime-session'
+             AND event_type IN (
+               'runtime.session.completed',
+               'runtime.session.failed',
+               'runtime.session.cancelled',
+               'runtime.session.interrupted'
+             )
+           GROUP BY aggregate_id
+         ) terminal ON terminal.aggregate_id = s.session_id
+         WHERE COALESCE(terminal.event_count, 0) <>
+           CASE WHEN s.state IN (
+             'completed', 'failed', 'cancelled', 'interrupted'
+           ) THEN 1 ELSE 0 END`,
+      )
+      .get() as { count: number };
+    const invalidEvents = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM outbox_events o
+         LEFT JOIN runtime_sessions s
+           ON s.session_id = o.aggregate_id
+         WHERE o.event_type IN (
+           'runtime.session.completed',
+           'runtime.session.failed',
+           'runtime.session.cancelled',
+           'runtime.session.interrupted'
+         )
+           AND (
+             o.aggregate_type <> 'runtime-session'
+             OR s.session_id IS NULL
+             OR o.aggregate_version <> s.version
+             OR o.event_type <> 'runtime.session.' || s.state
+           )`,
+      )
+      .get() as { count: number };
+    const invalidPayloadBounds = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM outbox_events
+         WHERE event_type IN (
+           'runtime.session.completed',
+           'runtime.session.failed',
+           'runtime.session.cancelled',
+           'runtime.session.interrupted'
+         )
+           AND (
+             length(CAST(payload_json AS BLOB)) > ?
+             OR json_valid(payload_json) <> 1
+           )`,
+      )
+      .get(MAX_RUNTIME_TERMINAL_PAYLOAD_BYTES) as {
+        count: number;
+      };
+    if (
+      invalidCardinality.count > 0 ||
+      invalidEvents.count > 0 ||
+      invalidPayloadBounds.count > 0
+    ) {
+      throw new AgentHostIntegrityError(
+        "The Runtime terminal session/outbox graph is invalid.",
+      );
+    }
+
+    const rows = this.database
+      .prepare(
+        `SELECT o.sequence, o.event_id, o.aggregate_id,
+                o.aggregate_version, o.event_type,
+                o.payload_json, o.created_at,
+                s.result_consumer,
+                s.generation AS session_generation,
+                s.state AS session_state,
+                s.exit_code AS session_exit_code,
+                s.failure_code AS session_failure_code,
+                (
+                  SELECT COUNT(*)
+                  FROM runtime_terminal_deliveries d
+                  WHERE d.outbox_sequence = o.sequence
+                ) AS delivery_count
+         FROM outbox_events o
+         JOIN runtime_sessions s ON s.session_id = o.aggregate_id
+         WHERE o.aggregate_type = 'runtime-session'
+           AND o.event_type IN (
+             'runtime.session.completed',
+             'runtime.session.failed',
+             'runtime.session.cancelled',
+             'runtime.session.interrupted'
+           )`,
+      )
+      .iterate() as IterableIterator<RuntimeTerminalIntegrityEventRow>;
+    for (const row of rows) {
+      if (
+        !isPositiveSafeInteger(row.sequence) ||
+        !isRuntimeTerminalIdentifier(row.event_id) ||
+        !isRuntimeTerminalIdentifier(row.aggregate_id) ||
+        !isPositiveSafeInteger(row.aggregate_version) ||
+        !isPersistedTimestamp(row.created_at)
+      ) {
+        throw new AgentHostIntegrityError(
+          "A persisted Runtime terminal outbox record is invalid.",
+        );
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        throw new AgentHostIntegrityError(
+          "A persisted Runtime terminal payload is not valid JSON.",
+        );
+      }
+      const parsed = runtimeTerminalEventPayloadSchema.safeParse(
+        payload,
+      );
+      if (!parsed.success) {
+        if (
+          row.result_consumer === "ari-runtime-chat-v1" &&
+          row.delivery_count === 1
+        ) {
+          continue;
+        }
+        throw new AgentHostIntegrityError(
+          "A non-consumable Runtime terminal payload is invalid.",
+        );
+      }
+      const payloadExitCode =
+        "exitCode" in parsed.data
+          ? parsed.data.exitCode
+          : undefined;
+      const payloadFailureCode =
+        "failureCode" in parsed.data
+          ? parsed.data.failureCode
+          : undefined;
+      if (
+        parsed.data.sessionId !== row.aggregate_id ||
+        parsed.data.generation !== row.session_generation ||
+        parsed.data.state !== row.session_state ||
+        payloadExitCode !==
+          (row.session_exit_code ?? undefined) ||
+        payloadFailureCode !==
+          (row.session_failure_code ?? undefined)
+      ) {
+        throw new AgentHostIntegrityError(
+          "A Runtime terminal payload does not match its session.",
+        );
+      }
+    }
+  }
+
+  private assertRuntimeTerminalCommitIntegrity(): void {
+    const invalidBounds = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM runtime_terminal_commits
+         WHERE length(session_id) NOT BETWEEN 1 AND 200
+            OR length(scheduler_lease_name) NOT BETWEEN 1 AND 200
+            OR length(owner_id) NOT BETWEEN 1 AND 200
+            OR (failure_code IS NOT NULL AND length(failure_code) NOT BETWEEN 1 AND 160)
+            OR (failure_detail IS NOT NULL AND
+                length(CAST(failure_detail AS BLOB)) > ?)
+            OR (output_checkpoint_hash IS NOT NULL AND
+                length(output_checkpoint_hash) <> 64)
+            OR (terminal_frame_hash IS NOT NULL AND
+                length(terminal_frame_hash) <> 64)
+            OR (final_response_json IS NOT NULL AND
+                length(CAST(final_response_json AS BLOB)) > ?)
+            OR length(CAST(reported_usage_json AS BLOB)) > ?
+            OR length(payload_hash) <> 64
+            OR length(created_at) > 64
+            OR length(updated_at) > 64
+            OR (committed_at IS NOT NULL AND length(committed_at) > 64)`,
+      )
+      .get(
+        MAX_RUNTIME_PERSISTED_FAILURE_DETAIL_BYTES,
+        MAX_RUNTIME_PERSISTED_FINAL_RESPONSE_JSON_BYTES,
+        MAX_RUNTIME_PERSISTED_USAGE_JSON_BYTES,
+      ) as { count: number };
+    if (invalidBounds.count > 0) {
+      throw new AgentHostIntegrityError(
+        "Persisted Runtime terminal commit data exceeds its safe bounds.",
+      );
+    }
+
+    const rows = this.database
+      .prepare(
+        `SELECT ${RUNTIME_TERMINAL_COMMIT_COLUMNS}
+         FROM runtime_terminal_commits`,
+      )
+      .iterate() as IterableIterator<RuntimeTerminalCommitRow>;
+    for (const row of rows) {
+      let commit: RuntimeTerminalCommitRecord;
+      try {
+        commit = runtimeTerminalCommit(row);
+      } catch {
+        throw new AgentHostIntegrityError(
+          "A persisted Runtime terminal commit is invalid.",
+        );
+      }
+      const session = this.runtimeSessionRow(commit.sessionId);
+      if (
+        !session ||
+        !isPersistedTimestamp(commit.createdAt) ||
+        !isPersistedTimestamp(commit.updatedAt) ||
+        (
+          commit.committedAt !== undefined &&
+          !isPersistedTimestamp(commit.committedAt)
+        ) ||
+        session.generation !== commit.generation ||
+        session.owner_id !== commit.ownerId ||
+        session.scheduler_epoch !== commit.schedulerEpoch
+      ) {
+        throw new AgentHostIntegrityError(
+          "A Runtime terminal commit does not match its session.",
+        );
+      }
+      if (commit.state === "pending") {
+        if (
+          session.state !== commit.expectedState ||
+          session.version !== commit.expectedVersion
+        ) {
+          throw new AgentHostIntegrityError(
+            "A pending Runtime terminal commit lost its session fence.",
+          );
+        }
+        continue;
+      }
+      if (
+        commit.committedSessionVersion === undefined ||
+        commit.outboxSequence === undefined ||
+        !isPositiveSafeInteger(commit.committedSessionVersion) ||
+        !isPositiveSafeInteger(commit.outboxSequence) ||
+        commit.committedSessionVersion !==
+          commit.expectedVersion + 1 ||
+        session.state !== commit.nextState ||
+        session.version !== commit.committedSessionVersion
+      ) {
+        throw new AgentHostIntegrityError(
+          "A committed Runtime terminal result lost its session fence.",
+        );
+      }
+      const outbox = this.database
+        .prepare(
+          `SELECT aggregate_type, aggregate_id,
+                  aggregate_version, event_type
+           FROM outbox_events WHERE sequence = ?`,
+        )
+        .get(commit.outboxSequence) as
+          | {
+              aggregate_type: string;
+              aggregate_id: string;
+              aggregate_version: number;
+              event_type: string;
+            }
+          | undefined;
+      if (
+        !outbox ||
+        outbox.aggregate_type !== "runtime-session" ||
+        outbox.aggregate_id !== commit.sessionId ||
+        outbox.aggregate_version !==
+          commit.committedSessionVersion ||
+        outbox.event_type !==
+          `runtime.session.${commit.nextState}`
+      ) {
+        throw new AgentHostIntegrityError(
+          "A committed Runtime terminal result lost its outbox event.",
+        );
+      }
     }
   }
 
@@ -815,6 +2583,54 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  renewRuntimeJobClaim(input: {
+    jobId: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    jobLeaseMs: number;
+    nowMs?: number;
+  }): QueueJobRecord | undefined {
+    const nowMs = input.nowMs ?? Date.now();
+    assertPositiveDuration(input.jobLeaseMs);
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      const now = new Date(nowMs).toISOString();
+      const expiresAtMs = nowMs + input.jobLeaseMs;
+      const renewed = this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET lease_expires_at_ms = ?, updated_at = ?
+           WHERE job_id = ? AND job_type = 'runtime.session.start'
+             AND recovery_policy = 'interrupt' AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ?`,
+        )
+        .run(
+          expiresAtMs,
+          now,
+          input.jobId,
+          input.ownerId,
+          input.epoch,
+        );
+      if (renewed.changes !== 1) return undefined;
+      const row = this.database
+        .prepare(
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms,
+                  lease_owner_id, lease_epoch, lease_expires_at_ms,
+                  attempt_count, created_at, updated_at
+           FROM queue_jobs WHERE job_id = ?`,
+        )
+        .get(input.jobId) as QueueJobRow;
+      return queueJob(row);
+    }).immediate();
+  }
+
   completeJob(input: {
     jobId: string;
     schedulerLeaseName: string;
@@ -876,19 +2692,48 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
-  recoverExpiredJobs(nowMs = Date.now()): number {
-    return this.database
-      .prepare(
-        `UPDATE queue_jobs
-         SET state = CASE recovery_policy
-               WHEN 'retry' THEN 'queued'
-               ELSE 'failed'
-             END,
-             available_at_ms = ?, lease_owner_id = NULL,
-             lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
-         WHERE state = 'running' AND lease_expires_at_ms <= ?`,
-      )
-      .run(nowMs, new Date(nowMs).toISOString(), nowMs).changes;
+  recoverExpiredJobs(input: {
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    nowMs?: number;
+  }): number {
+    assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.epoch, "Scheduler epoch");
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      return this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = CASE recovery_policy
+                 WHEN 'retry' THEN 'queued'
+                 ELSE 'failed'
+               END,
+               available_at_ms = ?, lease_owner_id = NULL,
+               lease_epoch = NULL, lease_expires_at_ms = NULL,
+               updated_at = ?
+           WHERE state = 'running' AND lease_expires_at_ms <= ?
+             AND NOT EXISTS (
+               SELECT 1
+               FROM runtime_sessions
+               WHERE queue_jobs.job_id =
+                 'runtime:' || runtime_sessions.session_id
+                AND runtime_sessions.state IN ('queued', 'starting', 'running', 'cancelling')
+             )`,
+        )
+        .run(
+          nowMs,
+          new Date(nowMs).toISOString(),
+          nowMs,
+        ).changes;
+    }).immediate();
   }
 
   getJob(jobId: string): QueueJobRecord | undefined {
@@ -908,10 +2753,12 @@ export class AgentHostDatabase {
     input: RuntimeSessionStartInput,
   ): RuntimeSessionStartResult {
     assertRuntimeSessionStartInput(input);
+    const toolGrant = normalizedRuntimeToolGrant(input.toolGrant);
     const generation = input.generation ?? 1;
     const commandPayload = {
       sessionId: input.sessionId,
       runtimeKind: input.runtimeKind,
+      resultConsumer: input.resultConsumer,
       runtimeProfileId: input.runtimeProfileId,
       runtimeProfileRevision: input.runtimeProfileRevision,
       modelProfileId: input.modelProfileId,
@@ -925,6 +2772,7 @@ export class AgentHostDatabase {
       workspaceBindingId: input.workspaceBindingId,
       permissionPolicyId: input.permissionPolicyId,
       permissionPolicyHash: input.permissionPolicyHash,
+      toolGrant,
       effectiveSandbox: input.effectiveSandbox,
       requestedModel: input.requestedModel,
       resolvedModel: input.resolvedModel,
@@ -938,6 +2786,7 @@ export class AgentHostDatabase {
     const queuePayload = {
       sessionId: input.sessionId,
       runtimeKind: input.runtimeKind,
+      resultConsumer: input.resultConsumer,
       runtimeProfileId: input.runtimeProfileId,
       runtimeProfileRevision: input.runtimeProfileRevision,
       modelProfileId: input.modelProfileId,
@@ -951,6 +2800,7 @@ export class AgentHostDatabase {
       workspaceBindingId: input.workspaceBindingId,
       permissionPolicyId: input.permissionPolicyId,
       permissionPolicyHash: input.permissionPolicyHash,
+      toolGrant,
       effectiveSandbox: input.effectiveSandbox,
       requestedModel: input.requestedModel,
       resolvedModel: input.resolvedModel,
@@ -983,6 +2833,20 @@ export class AgentHostDatabase {
           "The runtime session ID is already in use.",
         );
       }
+      const activeRuntimeCount = this.database
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM runtime_sessions
+           WHERE state IN ('queued', 'starting', 'running', 'cancelling')`,
+        )
+        .get() as { count: number };
+      if (activeRuntimeCount.count >= MAX_ACTIVE_RUNTIME_SESSIONS) {
+        throw new AgentHostError(
+          "runtime_capacity_exceeded",
+          "The Agent Host active runtime session limit was reached.",
+          503,
+        );
+      }
 
       const now = new Date(nowMs).toISOString();
       this.insertRuntimeCommand(
@@ -994,7 +2858,8 @@ export class AgentHostDatabase {
       this.database
         .prepare(
           `INSERT INTO runtime_sessions(
-             session_id, runtime_kind, runtime_profile_id, runtime_profile_revision,
+             session_id, runtime_kind, result_consumer,
+             runtime_profile_id, runtime_profile_revision,
              model_profile_id, model_profile_revision,
               project_id, thread_id, run_id, task_id, attempt_id, agent_session_id,
               workspace_binding_id, permission_policy_id, permission_policy_hash,
@@ -1003,7 +2868,7 @@ export class AgentHostDatabase {
              prompt_hash, prompt_byte_count,
              owner_id, scheduler_epoch, generation, state, version, created_at, updated_at
            ) VALUES (
-             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?, ?,
              ?, ?, ?, ?,
              ?, ?, ?, ?,
@@ -1014,6 +2879,7 @@ export class AgentHostDatabase {
         .run(
           input.sessionId,
           input.runtimeKind,
+          input.resultConsumer,
           input.runtimeProfileId,
           input.runtimeProfileRevision,
           input.modelProfileId,
@@ -1057,6 +2923,7 @@ export class AgentHostDatabase {
           jobId,
           state: "queued",
           generation,
+          toolGrant,
         },
         now,
       );
@@ -1078,6 +2945,390 @@ export class AgentHostDatabase {
     return row ? runtimeSession(row) : undefined;
   }
 
+  replayRuntimeCancellation(
+    input: RuntimeCancellationIntentInput,
+  ): RuntimeCancellationIntentResult | undefined {
+    assertRuntimeCancellationIntentInput(input);
+    const hash = payloadHash(runtimeCancellationIntentPayload(input));
+    return this.database.transaction(() => {
+      const replay =
+        this.replayRuntimeCommand<RuntimeCancellationIntentResult>(
+          input.idempotencyKey,
+          hash,
+        );
+      return replay
+        ? this.authoritativeRuntimeCancellationReplay(
+            input,
+            replay,
+          )
+        : undefined;
+    })();
+  }
+
+  requestRuntimeCancellation(
+    input: RuntimeCancellationIntentInput,
+  ): RuntimeCancellationIntentResult {
+    assertRuntimeCancellationIntentInput(input);
+    const commandPayload =
+      runtimeCancellationIntentPayload(input);
+    const hash = payloadHash(commandPayload);
+    return this.database.transaction(() => {
+      const replay =
+        this.replayRuntimeCommand<RuntimeCancellationIntentResult>(
+          input.idempotencyKey,
+          hash,
+        );
+      if (replay) {
+        return this.authoritativeRuntimeCancellationReplay(
+          input,
+          replay,
+        );
+      }
+
+      const nowMs = input.nowMs ?? Date.now();
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const current = this.runtimeSessionRow(input.sessionId);
+      if (!current) {
+        throw new AgentHostConflictError(
+          "The runtime session does not exist.",
+        );
+      }
+      if (
+        current.owner_id !== input.ownerId ||
+        current.scheduler_epoch !== input.schedulerEpoch ||
+        current.generation !== input.generation ||
+        current.version < input.expectedVersion
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime cancellation fence is stale.",
+        );
+      }
+      if (
+        (current.agent_session_id ?? undefined) !==
+          input.expectedAgentSessionId ||
+        current.permission_policy_hash !==
+          input.expectedPermissionPolicyHash ||
+        current.workspace_binding_id !==
+          input.expectedWorkspaceBindingId
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime cancellation provenance changed.",
+        );
+      }
+      if (this.runtimeTerminalCommitRow(input.sessionId)) {
+        throw new AgentHostConflictError(
+          "A sealed runtime terminal result blocks cancellation.",
+        );
+      }
+      if (
+        current.state !== "starting" &&
+        current.state !== "running" &&
+        current.state !== "cancelling"
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session cannot accept cancellation.",
+        );
+      }
+
+      const now = new Date(nowMs).toISOString();
+      this.insertRuntimeCommand(
+        "runtime.session.cancel-intent",
+        input.idempotencyKey,
+        hash,
+        now,
+      );
+      if (current.state === "cancelling") {
+        if (
+          input.lastOutputSequence !==
+            current.last_output_sequence ||
+          input.outputCheckpoint.sequence !==
+            current.output_checkpoint_sequence ||
+          (input.outputCheckpoint.hash ?? null) !==
+            current.output_checkpoint_hash
+        ) {
+          throw new AgentHostConflictError(
+            "The runtime cancellation checkpoint changed.",
+          );
+        }
+        const result: RuntimeCancellationIntentResult = {
+          session: runtimeSession(current),
+          intentAccepted: false,
+          replayed: false,
+        };
+        this.completeRuntimeCommand(
+          input.idempotencyKey,
+          result,
+          now,
+        );
+        return result;
+      }
+
+      const transition: RuntimeSessionTransitionInput = {
+        sessionId: input.sessionId,
+        expectedState: current.state,
+        nextState: "cancelling",
+        schedulerLeaseName: input.schedulerLeaseName,
+        ownerId: input.ownerId,
+        schedulerEpoch: input.schedulerEpoch,
+        generation: input.generation,
+        expectedVersion: current.version,
+        idempotencyKey: input.idempotencyKey,
+        lastOutputSequence: input.lastOutputSequence,
+        outputCheckpoint: input.outputCheckpoint,
+      };
+      assertRuntimeTransition(current, transition);
+      if (
+        this.database
+          .prepare(
+            `UPDATE runtime_sessions
+             SET state = 'cancelling', version = version + 1,
+                 last_output_sequence = ?,
+                 output_checkpoint_sequence = ?,
+                 output_checkpoint_hash = ?,
+                 cancel_requested_at = COALESCE(cancel_requested_at, ?),
+                 updated_at = ?
+             WHERE session_id = ? AND state = ? AND owner_id = ?
+               AND scheduler_epoch = ? AND generation = ? AND version = ?`,
+          )
+          .run(
+            input.lastOutputSequence,
+            input.outputCheckpoint.sequence,
+            input.outputCheckpoint.hash ?? null,
+            now,
+            now,
+            input.sessionId,
+            current.state,
+            input.ownerId,
+            input.schedulerEpoch,
+            input.generation,
+            current.version,
+          ).changes !== 1
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session changed before cancellation intent.",
+        );
+      }
+      const session = runtimeSession(
+        this.runtimeSessionRow(input.sessionId)!,
+      );
+      const event = this.appendRuntimeSessionEvent(
+        input.sessionId,
+        session.version,
+        "runtime.session.cancelling",
+        {
+          sessionId: input.sessionId,
+          state: "cancelling",
+          generation: input.generation,
+        },
+        now,
+      );
+      const result: RuntimeCancellationIntentResult = {
+        session,
+        intentAccepted: true,
+        eventId: event.eventId,
+        outboxSequence: event.sequence,
+        replayed: false,
+      };
+      this.completeRuntimeCommand(
+        input.idempotencyKey,
+        result,
+        now,
+      );
+      return result;
+    }).immediate();
+  }
+
+  private authoritativeRuntimeCancellationReplay(
+    input: RuntimeCancellationIntentInput,
+    replay: RuntimeCancellationIntentResult,
+  ): RuntimeCancellationIntentResult {
+    const nowMs = input.nowMs ?? Date.now();
+    this.assertLeaseFence(
+      input.schedulerLeaseName,
+      input.ownerId,
+      input.schedulerEpoch,
+      nowMs,
+    );
+    const current = this.runtimeSessionRow(input.sessionId);
+    if (!current) {
+      throw new AgentHostConflictError(
+        "The runtime session does not exist.",
+      );
+    }
+    if (
+      current.owner_id !== input.ownerId ||
+      current.scheduler_epoch !== input.schedulerEpoch ||
+      current.generation !== input.generation ||
+      current.version < input.expectedVersion
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime cancellation fence is stale.",
+      );
+    }
+    if (
+      (current.agent_session_id ?? undefined) !==
+        input.expectedAgentSessionId ||
+      current.permission_policy_hash !==
+        input.expectedPermissionPolicyHash ||
+      current.workspace_binding_id !==
+        input.expectedWorkspaceBindingId
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime cancellation provenance changed.",
+      );
+    }
+    if (
+      current.state !== "cancelling" &&
+      !isTerminalRuntimeState(current.state)
+    ) {
+      throw new AgentHostConflictError(
+        "The replayed cancellation no longer matches the runtime session state.",
+      );
+    }
+
+    const session = runtimeSession(current);
+    return {
+      ...replay,
+      session,
+      intentAccepted:
+        current.state === "cancelling" &&
+        replay.intentAccepted,
+      replayed: true,
+    };
+  }
+
+  sealRuntimeTerminalCommit(
+    input: RuntimeTerminalCommitInput,
+  ): RuntimeTerminalCommitSealResult {
+    assertRuntimeTerminalCommitInput(input);
+    const commitPayload = runtimeTerminalCommitPayload(input);
+    const hash = payloadHash(commitPayload);
+    return this.database.transaction(() => {
+      const nowMs = input.nowMs ?? Date.now();
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const current = this.runtimeSessionRow(input.sessionId);
+      if (!current) {
+        throw new AgentHostConflictError(
+          "The runtime session does not exist.",
+        );
+      }
+      if (
+        current.owner_id !== input.ownerId ||
+        current.scheduler_epoch !== input.schedulerEpoch ||
+        current.generation !== input.generation ||
+        current.version !== input.expectedVersion
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime terminal commit fence is stale.",
+        );
+      }
+      if (current.state !== input.expectedState) {
+        throw new AgentHostConflictError(
+          "The runtime session state changed before terminal sealing.",
+        );
+      }
+      assertRuntimeTransition(current, terminalTransitionInput(input));
+      const claimedJob = this.database
+        .prepare(
+          `SELECT job_id FROM queue_jobs
+           WHERE job_id = ? AND job_type = 'runtime.session.start'
+             AND recovery_policy = 'interrupt'
+             AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ?
+             AND lease_expires_at_ms > ?`,
+        )
+        .get(
+          runtimeSessionJobId(input.sessionId),
+          input.ownerId,
+          input.schedulerEpoch,
+          nowMs,
+        ) as { job_id: string } | undefined;
+      if (!claimedJob) {
+        throw new AgentHostConflictError(
+          "The runtime job fence changed before terminal sealing.",
+        );
+      }
+
+      const existing = this.runtimeTerminalCommitRow(input.sessionId);
+      if (existing) {
+        const commit = runtimeTerminalCommit(existing);
+        if (commit.payloadHash !== hash) {
+          throw new AgentHostConflictError(
+            "A different runtime terminal result is already sealed.",
+          );
+        }
+        return { commit, replayed: true };
+      }
+
+      const now = new Date(nowMs).toISOString();
+      this.database
+        .prepare(
+          `INSERT INTO runtime_terminal_commits(
+             session_id, generation, scheduler_lease_name,
+             owner_id, scheduler_epoch, expected_session_version,
+             expected_state, next_state, exit_code,
+             failure_code, failure_detail, last_output_sequence,
+             output_checkpoint_sequence, output_checkpoint_hash,
+             terminal_frame_sequence, terminal_frame_hash,
+             final_response_json,
+             reported_usage_json, payload_hash, created_at, updated_at
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           )`,
+        )
+        .run(
+          input.sessionId,
+          input.generation,
+          input.schedulerLeaseName,
+          input.ownerId,
+          input.schedulerEpoch,
+          input.expectedVersion,
+          input.expectedState,
+          input.nextState,
+          input.exitCode,
+          input.failureCode ?? null,
+          input.sanitizedFailureDetail ?? null,
+          input.lastOutputSequence,
+          input.outputCheckpoint.sequence,
+          input.outputCheckpoint.hash ?? null,
+          input.terminalFrameSequence ?? null,
+          input.terminalFrameHash ?? null,
+          input.sanitizedFinalResponse
+            ? canonicalJson(input.sanitizedFinalResponse)
+            : null,
+          canonicalJson(input.sanitizedReportedUsage),
+          hash,
+          now,
+          now,
+        );
+      return {
+        commit: runtimeTerminalCommit(
+          this.runtimeTerminalCommitRow(input.sessionId)!,
+        ),
+        replayed: false,
+      };
+    }).immediate();
+  }
+
+  getRuntimeTerminalCommit(
+    sessionId: string,
+  ): RuntimeTerminalCommitRecord | undefined {
+    assertRuntimeIdentifier(sessionId, "Runtime session ID");
+    const row = this.runtimeTerminalCommitRow(sessionId);
+    return row ? runtimeTerminalCommit(row) : undefined;
+  }
+
   transitionRuntimeSession(
     input: RuntimeSessionTransitionInput,
   ): RuntimeSessionTransitionResult {
@@ -1090,6 +3341,9 @@ export class AgentHostDatabase {
       ownerId: input.ownerId,
       schedulerEpoch: input.schedulerEpoch,
       generation: input.generation,
+      ...(input.expectedVersion !== undefined
+        ? { expectedVersion: input.expectedVersion }
+        : {}),
       ...(input.processId !== undefined ? { processId: input.processId } : {}),
       ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
       ...(input.failureCode ? { failureCode: input.failureCode } : {}),
@@ -1102,6 +3356,15 @@ export class AgentHostDatabase {
       ...(input.outputCheckpoint
         ? { outputCheckpoint: input.outputCheckpoint }
         : {}),
+      ...(input.terminalFrameSequence !== undefined
+        ? {
+            terminalFrameSequence:
+              input.terminalFrameSequence,
+          }
+        : {}),
+      ...(input.terminalFrameHash !== undefined
+        ? { terminalFrameHash: input.terminalFrameHash }
+        : {}),
       ...(input.sanitizedFinalResponse
         ? { sanitizedFinalResponse: input.sanitizedFinalResponse }
         : {}),
@@ -1110,6 +3373,9 @@ export class AgentHostDatabase {
         : {}),
       ...(input.terminalJobState
         ? { terminalJobState: input.terminalJobState }
+        : {}),
+      ...(input.terminalCommitHash
+        ? { terminalCommitHash: input.terminalCommitHash }
         : {}),
     };
     const hash = payloadHash(commandPayload);
@@ -1145,7 +3411,26 @@ export class AgentHostDatabase {
           "The runtime session state changed before transition.",
         );
       }
+      if (
+        input.expectedVersion !== undefined &&
+        current.version !== input.expectedVersion
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session version changed before transition.",
+        );
+      }
       assertRuntimeTransition(current, input);
+      if (input.terminalCommitHash) {
+        this.assertMatchingRuntimeTerminalCommit(
+          current,
+          input,
+          input.terminalCommitHash,
+        );
+      } else if (this.runtimeTerminalCommitRow(input.sessionId)) {
+        throw new AgentHostConflictError(
+          "A sealed runtime terminal result blocks further state changes.",
+        );
+      }
 
       const now = new Date(nowMs).toISOString();
       this.insertRuntimeCommand(
@@ -1185,7 +3470,8 @@ export class AgentHostDatabase {
                  THEN COALESCE(interrupted_at, ?) ELSE interrupted_at END,
                completed_at = CASE WHEN ? = 1 THEN COALESCE(completed_at, ?) ELSE completed_at END
            WHERE session_id = ? AND state = ? AND owner_id = ?
-             AND scheduler_epoch = ? AND generation = ?`,
+             AND scheduler_epoch = ? AND generation = ?
+             AND (? IS NULL OR version = ?)`,
         )
         .run(
           input.nextState,
@@ -1218,6 +3504,8 @@ export class AgentHostDatabase {
           input.ownerId,
           input.schedulerEpoch,
           input.generation,
+          input.expectedVersion ?? null,
+          input.expectedVersion ?? null,
         );
       if (result.changes !== 1) {
         throw new AgentHostConflictError(
@@ -1256,6 +3544,31 @@ export class AgentHostDatabase {
         },
         now,
       );
+      if (input.terminalCommitHash) {
+        const committed = this.database
+          .prepare(
+            `UPDATE runtime_terminal_commits
+             SET commit_state = 'committed',
+                 committed_session_version = ?,
+                 outbox_sequence = ?,
+                 committed_at = ?, updated_at = ?
+             WHERE session_id = ? AND payload_hash = ?
+               AND commit_state = 'pending'`,
+          )
+          .run(
+            updated.version,
+            event.sequence,
+            now,
+            now,
+            input.sessionId,
+            input.terminalCommitHash,
+          );
+        if (committed.changes !== 1) {
+          throw new AgentHostConflictError(
+            "The sealed runtime terminal result changed before commit.",
+          );
+        }
+      }
       const transition: RuntimeSessionTransitionResult = {
         session: updated,
         eventId: event.eventId,
@@ -1267,15 +3580,401 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  listPendingRuntimeTerminalCommits(
+    schedulerLeaseName: string,
+    limit = 100,
+  ): RuntimeTerminalCommitRecord[] {
+    assertRuntimeIdentifier(schedulerLeaseName, "Scheduler lease name");
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime terminal recovery page size is invalid.",
+      );
+    }
+    return (
+      this.database
+        .prepare(
+          `SELECT ${RUNTIME_TERMINAL_COMMIT_COLUMNS}
+           FROM runtime_terminal_commits
+           WHERE commit_state = 'pending'
+             AND scheduler_lease_name = ?
+           ORDER BY created_at ASC, session_id ASC
+           LIMIT ?`,
+        )
+        .all(
+          schedulerLeaseName,
+          limit,
+        ) as RuntimeTerminalCommitRow[]
+    ).map(runtimeTerminalCommit);
+  }
+
+  recoverSealedRuntimeTerminalCommit(input: {
+    sessionId: string;
+    generation: number;
+    payloadHash: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    schedulerEpoch: number;
+    nowMs?: number;
+  }): RuntimeSessionRecord {
+    assertRuntimeIdentifier(input.sessionId, "Runtime session ID");
+    assertPositiveInteger(input.generation, "Runtime generation");
+    assertRuntimeHash(input.payloadHash, "Runtime terminal commit hash");
+    assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const row = this.database
+        .prepare(
+          `SELECT ${RUNTIME_TERMINAL_COMMIT_COLUMNS}
+           FROM runtime_terminal_commits
+           WHERE session_id = ? AND generation = ?
+             AND payload_hash = ? AND commit_state = 'pending'`,
+        )
+        .get(
+          input.sessionId,
+          input.generation,
+          input.payloadHash,
+        ) as RuntimeTerminalCommitRow | undefined;
+      if (!row) {
+        throw new AgentHostConflictError(
+          "The sealed runtime terminal result is unavailable.",
+        );
+      }
+      const commit = runtimeTerminalCommit(row);
+      const current = this.runtimeSessionRow(commit.sessionId);
+      if (!current) {
+        throw new AgentHostIntegrityError(
+          "A sealed runtime terminal result has no session.",
+        );
+      }
+      if (
+        input.schedulerEpoch <= commit.schedulerEpoch ||
+        commit.schedulerLeaseName !== input.schedulerLeaseName ||
+        current.owner_id !== commit.ownerId ||
+        current.scheduler_epoch !== commit.schedulerEpoch ||
+        current.generation !== commit.generation ||
+        current.state !== commit.expectedState ||
+        current.version !== commit.expectedVersion
+      ) {
+        throw new AgentHostIntegrityError(
+          "A sealed runtime terminal result does not match its session fence.",
+        );
+      }
+      assertRuntimeTransition(
+        current,
+        terminalTransitionInput(commit),
+      );
+      const now = new Date(nowMs).toISOString();
+      if (
+        this.database
+          .prepare(
+            `UPDATE runtime_sessions
+             SET state = ?, version = version + 1,
+                 exit_code = ?, failure_code = ?, failure_detail = ?,
+                 last_output_sequence = ?,
+                 output_checkpoint_sequence = ?,
+                 output_checkpoint_hash = ?,
+                 final_response_json = ?,
+                 reported_usage_json = ?,
+                 updated_at = ?,
+                 cancelled_at = CASE WHEN ? = 'cancelled'
+                   THEN COALESCE(cancelled_at, ?) ELSE cancelled_at END,
+                 completed_at = COALESCE(completed_at, ?)
+             WHERE session_id = ? AND state = ? AND owner_id = ?
+               AND scheduler_epoch = ? AND generation = ? AND version = ?`,
+          )
+          .run(
+            commit.nextState,
+            commit.exitCode,
+            commit.failureCode ?? null,
+            commit.sanitizedFailureDetail ?? null,
+            commit.lastOutputSequence,
+            commit.outputCheckpoint.sequence,
+            commit.outputCheckpoint.hash ?? null,
+            commit.sanitizedFinalResponse
+              ? canonicalJson(commit.sanitizedFinalResponse)
+              : null,
+            canonicalJson(commit.sanitizedReportedUsage),
+            now,
+            commit.nextState,
+            now,
+            now,
+            commit.sessionId,
+            commit.expectedState,
+            commit.ownerId,
+            commit.schedulerEpoch,
+            commit.generation,
+            commit.expectedVersion,
+          ).changes !== 1
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime session changed during terminal recovery.",
+        );
+      }
+      if (
+        this.database
+          .prepare(
+            `UPDATE queue_jobs
+             SET state = ?, lease_owner_id = NULL, lease_epoch = NULL,
+                 lease_expires_at_ms = NULL, updated_at = ?
+             WHERE job_id = ? AND state = 'running'
+               AND job_type = 'runtime.session.start'
+               AND recovery_policy = 'interrupt'
+               AND lease_owner_id = ? AND lease_epoch = ?`,
+          )
+          .run(
+            commit.nextState,
+            now,
+            runtimeSessionJobId(commit.sessionId),
+            commit.ownerId,
+            commit.schedulerEpoch,
+          ).changes !== 1
+      ) {
+        throw new AgentHostConflictError(
+          "The runtime job changed during terminal recovery.",
+        );
+      }
+      const updated = runtimeSession(
+        this.runtimeSessionRow(commit.sessionId)!,
+      );
+      const event = this.appendRuntimeSessionEvent(
+        commit.sessionId,
+        updated.version,
+        `runtime.session.${commit.nextState}`,
+        {
+          sessionId: commit.sessionId,
+          state: commit.nextState,
+          generation: commit.generation,
+          exitCode: commit.exitCode,
+          ...(commit.failureCode
+            ? { failureCode: commit.failureCode }
+            : {}),
+        },
+        now,
+      );
+      if (
+        this.database
+          .prepare(
+            `UPDATE runtime_terminal_commits
+             SET commit_state = 'committed',
+                 committed_session_version = ?,
+                 outbox_sequence = ?,
+                 committed_at = ?, updated_at = ?
+             WHERE session_id = ? AND generation = ?
+               AND payload_hash = ? AND commit_state = 'pending'`,
+          )
+          .run(
+            updated.version,
+            event.sequence,
+            now,
+            now,
+            commit.sessionId,
+            commit.generation,
+            commit.payloadHash,
+          ).changes !== 1
+      ) {
+        throw new AgentHostConflictError(
+          "The sealed runtime terminal result changed during recovery.",
+        );
+      }
+      return updated;
+    }).immediate();
+  }
+
   interruptStaleRuntimeSessions(input: {
     schedulerLeaseName: string;
     ownerId: string;
     schedulerEpoch: number;
     nowMs?: number;
   }): RuntimeSessionRecord[] {
+    return this.reconcileStaleRuntimeSessions({
+      ...input,
+      receipts: [],
+    }).interrupted;
+  }
+
+  reconcileOwnedTerminatedRuntimeSessions(input: {
+    schedulerLeaseName: string;
+    ownerId: string;
+    schedulerEpoch: number;
+    receipts: readonly RuntimeTerminationReceipt[];
+    nowMs?: number;
+  }): RuntimeLeaseRecoveryResult {
     assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
     assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
     assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    const receipts = this.verifiedRuntimeTerminationReceipts(
+      input.receipts,
+    );
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        nowMs,
+      );
+      const recoverable: Array<{
+        row: RuntimeSessionRow;
+        job: QueueJobRow;
+      }> = [];
+      for (const receipt of receipts.values()) {
+        const row = this.runtimeSessionRow(receipt.sessionId);
+        if (
+          !row ||
+          receipt.schedulerLeaseName !== input.schedulerLeaseName ||
+          receipt.ownerId !== input.ownerId ||
+          receipt.schedulerEpoch !== input.schedulerEpoch ||
+          row.owner_id !== input.ownerId ||
+          row.scheduler_epoch !== input.schedulerEpoch ||
+          row.generation !== receipt.generation ||
+          (
+            row.state !== "starting" &&
+            row.state !== "running" &&
+            row.state !== "cancelling"
+          )
+        ) {
+          throw new AgentHostConflictError(
+            "A current-fence runtime termination receipt does not match durable ownership.",
+          );
+        }
+        const pendingTerminal = this.database
+          .prepare(
+            `SELECT 1 AS present
+             FROM runtime_terminal_commits
+             WHERE session_id = ? AND generation = ?
+               AND commit_state = 'pending'`,
+          )
+          .get(row.session_id, row.generation) as
+            | { present: number }
+            | undefined;
+        if (pendingTerminal) {
+          throw new AgentHostConflictError(
+            "A sealed runtime terminal result must be committed before receipt recovery.",
+          );
+        }
+        const job = this.database
+          .prepare(
+            `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                    available_at_ms, lease_owner_id, lease_epoch,
+                    lease_expires_at_ms, attempt_count, created_at, updated_at
+             FROM queue_jobs WHERE job_id = ?`,
+          )
+          .get(runtimeSessionJobId(row.session_id)) as
+            | QueueJobRow
+            | undefined;
+        if (
+          !job ||
+          job.job_type !== "runtime.session.start" ||
+          job.recovery_policy !== "interrupt" ||
+          job.state !== "running" ||
+          job.lease_owner_id !== input.ownerId ||
+          job.lease_epoch !== input.schedulerEpoch
+        ) {
+          throw new AgentHostConflictError(
+            "A current-fence runtime job does not match its termination receipt.",
+          );
+        }
+        recoverable.push({ row, job });
+      }
+
+      const now = new Date(nowMs).toISOString();
+      const updateSession = this.database.prepare(
+        `UPDATE runtime_sessions
+         SET state = 'interrupted', version = version + 1,
+             failure_code = 'runtime_terminal_commit_unavailable',
+             failure_detail = ?,
+             updated_at = ?, interrupted_at = COALESCE(interrupted_at, ?),
+             completed_at = COALESCE(completed_at, ?)
+         WHERE session_id = ? AND state = ? AND owner_id = ?
+           AND scheduler_epoch = ? AND generation = ? AND version = ?`,
+      );
+      const failJob = this.database.prepare(
+        `UPDATE queue_jobs
+         SET state = 'failed', lease_owner_id = NULL, lease_epoch = NULL,
+             lease_expires_at_ms = NULL, updated_at = ?
+         WHERE job_id = ? AND state = 'running'
+           AND job_type = 'runtime.session.start'
+           AND recovery_policy = 'interrupt'
+           AND lease_owner_id = ? AND lease_epoch = ?`,
+      );
+      const interrupted: RuntimeSessionRecord[] = [];
+      for (const { row, job } of recoverable) {
+        const failureDetail =
+          "The runtime process tree is empty, but no authoritative terminal result could be committed.";
+        if (
+          updateSession.run(
+            failureDetail,
+            now,
+            now,
+            now,
+            row.session_id,
+            row.state,
+            input.ownerId,
+            input.schedulerEpoch,
+            row.generation,
+            row.version,
+          ).changes !== 1 ||
+          failJob.run(
+            now,
+            job.job_id,
+            input.ownerId,
+            input.schedulerEpoch,
+          ).changes !== 1
+        ) {
+          throw new AgentHostConflictError(
+            "A current-fence runtime changed during receipt recovery.",
+          );
+        }
+        const updated = runtimeSession(
+          this.runtimeSessionRow(row.session_id)!,
+        );
+        this.appendRuntimeSessionEvent(
+          row.session_id,
+          updated.version,
+          "runtime.session.interrupted",
+          {
+            sessionId: row.session_id,
+            state: "interrupted",
+            generation: row.generation,
+            failureCode:
+              "runtime_terminal_commit_unavailable",
+          },
+          now,
+        );
+        interrupted.push(updated);
+      }
+      return {
+        interrupted,
+        consumedSessionIds: [...receipts.keys()].sort(),
+      };
+    }).immediate();
+  }
+
+  reconcileStaleRuntimeSessions(input: {
+    schedulerLeaseName: string;
+    ownerId: string;
+    schedulerEpoch: number;
+    receipts: readonly RuntimeTerminationReceipt[];
+    nowMs?: number;
+  }): RuntimeLeaseRecoveryResult {
+    assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    const receipts = this.verifiedRuntimeTerminationReceipts(
+      input.receipts,
+    );
     const nowMs = input.nowMs ?? Date.now();
     return this.database.transaction(() => {
       this.assertLeaseFence(
@@ -1293,30 +3992,128 @@ export class AgentHostDatabase {
            ORDER BY created_at ASC, session_id ASC`,
         )
         .all(input.ownerId, input.schedulerEpoch) as RuntimeSessionRow[];
-      if (!rows.length) return [];
+
+      const rowBySession = new Map(
+        rows.map((row) => [row.session_id, row] as const),
+      );
+      for (const receipt of receipts.values()) {
+        const row = rowBySession.get(receipt.sessionId);
+        if (!row) {
+          const consumed = this.runtimeSessionRow(
+            receipt.sessionId,
+          );
+          if (
+            consumed &&
+            consumed.state === "interrupted" &&
+            consumed.failure_code ===
+              "runtime_tree_termination_confirmed" &&
+            consumed.generation === receipt.generation &&
+            receipt.schedulerLeaseName ===
+              input.schedulerLeaseName &&
+            consumed.owner_id === receipt.ownerId &&
+            consumed.scheduler_epoch ===
+              receipt.schedulerEpoch
+          ) {
+            continue;
+          }
+        }
+        if (
+          !row ||
+          row.generation !== receipt.generation ||
+          receipt.schedulerLeaseName !== input.schedulerLeaseName ||
+          row.owner_id !== receipt.ownerId ||
+          row.scheduler_epoch !== receipt.schedulerEpoch ||
+          row.state === "queued"
+        ) {
+          throw new AgentHostConflictError(
+            "A runtime termination receipt does not match durable ownership.",
+          );
+        }
+      }
+
+      const jobs = new Map<string, QueueJobRow>();
+      for (const row of rows) {
+        const receipt = receipts.get(row.session_id);
+        if (
+          row.state !== "queued" &&
+          (!receipt ||
+            receipt.generation !== row.generation ||
+            receipt.schedulerLeaseName !==
+              input.schedulerLeaseName ||
+            receipt.ownerId !== row.owner_id ||
+            receipt.schedulerEpoch !== row.scheduler_epoch)
+        ) {
+          throw new AgentHostError(
+            "runtime_process_recovery_required",
+            "A stale runtime process lacks process-tree termination proof.",
+            503,
+          );
+        }
+        const job = this.database
+          .prepare(
+            `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                    available_at_ms, lease_owner_id, lease_epoch,
+                    lease_expires_at_ms, attempt_count, created_at, updated_at
+             FROM queue_jobs WHERE job_id = ?`,
+          )
+          .get(runtimeSessionJobId(row.session_id)) as QueueJobRow | undefined;
+        if (
+          !job ||
+          job.job_type !== "runtime.session.start" ||
+          job.recovery_policy !== "interrupt" ||
+          (row.state === "queued"
+            ? !(
+                (job.state === "queued" &&
+                  job.lease_owner_id === null &&
+                  job.lease_epoch === null) ||
+                (job.state === "running" &&
+                  job.lease_owner_id === row.owner_id &&
+                  job.lease_epoch === row.scheduler_epoch)
+              )
+            : job.state !== "running" ||
+              job.lease_owner_id !== row.owner_id ||
+              job.lease_epoch !== row.scheduler_epoch)
+        ) {
+          throw new AgentHostConflictError(
+            "A stale runtime job does not match its session ownership.",
+          );
+        }
+        jobs.set(row.session_id, job);
+      }
 
       const now = new Date(nowMs).toISOString();
       const update = this.database.prepare(
         `UPDATE runtime_sessions
          SET state = 'interrupted', version = version + 1,
-             failure_code = 'host_restarted',
-             failure_detail = 'The owning Agent Host restarted.',
+             failure_code = ?,
+             failure_detail = ?,
              updated_at = ?, interrupted_at = COALESCE(interrupted_at, ?),
              completed_at = COALESCE(completed_at, ?)
          WHERE session_id = ? AND state = ? AND owner_id = ?
-           AND scheduler_epoch = ? AND generation = ?`,
+           AND scheduler_epoch = ? AND generation = ? AND version = ?`,
       );
       const failRuntimeJob = this.database.prepare(
         `UPDATE queue_jobs
          SET state = 'failed', lease_owner_id = NULL, lease_epoch = NULL,
              lease_expires_at_ms = NULL, updated_at = ?
          WHERE job_id = ? AND recovery_policy = 'interrupt'
-           AND state IN ('queued', 'running')`,
+           AND state = ? AND
+             ((? IS NULL AND lease_owner_id IS NULL AND lease_epoch IS NULL)
+              OR (lease_owner_id = ? AND lease_epoch = ?))`,
       );
       const interrupted: RuntimeSessionRecord[] = [];
       for (const row of rows) {
+        const queued = row.state === "queued";
+        const failureCode = queued
+          ? "host_restarted_before_start"
+          : "runtime_tree_termination_confirmed";
+        const failureDetail = queued
+          ? "The owning Agent Host stopped before the runtime process started."
+          : "The prior Host confirmed process-tree termination after losing its lease.";
         if (
           update.run(
+            failureCode,
+            failureDetail,
             now,
             now,
             now,
@@ -1325,13 +4122,29 @@ export class AgentHostDatabase {
             row.owner_id,
             row.scheduler_epoch,
             row.generation,
+            row.version,
           ).changes !== 1
         ) {
           throw new AgentHostConflictError(
             "A runtime session changed during startup reconciliation.",
           );
         }
-        failRuntimeJob.run(now, runtimeSessionJobId(row.session_id));
+        const job = jobs.get(row.session_id)!;
+        const jobWasLeased = job.state === "running";
+        if (
+          failRuntimeJob.run(
+            now,
+            job.job_id,
+            job.state,
+            jobWasLeased ? row.owner_id : null,
+            jobWasLeased ? row.owner_id : null,
+            jobWasLeased ? row.scheduler_epoch : null,
+          ).changes !== 1
+        ) {
+          throw new AgentHostConflictError(
+            "A runtime job changed during lease-loss reconciliation.",
+          );
+        }
         const updated = runtimeSession(this.runtimeSessionRow(row.session_id)!);
         this.appendRuntimeSessionEvent(
           row.session_id,
@@ -1341,18 +4154,163 @@ export class AgentHostDatabase {
             sessionId: row.session_id,
             state: "interrupted",
             generation: row.generation,
-            failureCode: "host_restarted",
+            failureCode,
           },
           now,
         );
         interrupted.push(updated);
       }
-      return interrupted;
+      return {
+        interrupted,
+        consumedSessionIds: [...receipts.keys()].sort(),
+      };
     }).immediate();
+  }
+
+  stalePreSpawnRuntimeSessionsAfterBrokerReplacement(input: {
+    schedulerLeaseName: string;
+    ownerId: string;
+    schedulerEpoch: number;
+    brokerStartedAtMs: number;
+    observedAtMs: number;
+  }): Array<{
+    sessionId: string;
+    generation: number;
+    ownerId: string;
+    schedulerEpoch: number;
+  }> {
+    assertRuntimeIdentifier(input.schedulerLeaseName, "Scheduler lease name");
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    if (
+      !Number.isSafeInteger(input.brokerStartedAtMs) ||
+      input.brokerStartedAtMs < 0 ||
+      !Number.isSafeInteger(input.observedAtMs) ||
+      input.observedAtMs < input.brokerStartedAtMs ||
+      input.observedAtMs > MAX_JAVASCRIPT_DATE_MS
+    ) {
+      throw new AgentHostIntegrityError(
+        "The Runtime Broker replacement barrier is invalid.",
+      );
+    }
+    this.assertLeaseFence(
+      input.schedulerLeaseName,
+      input.ownerId,
+      input.schedulerEpoch,
+      input.observedAtMs,
+    );
+    const brokerStartedAt =
+      new Date(input.brokerStartedAtMs).toISOString();
+    const rows = this.database
+      .prepare(
+        `SELECT s.session_id, s.generation, s.owner_id,
+                s.scheduler_epoch
+           FROM runtime_sessions s
+           JOIN queue_jobs q
+             ON q.job_id = 'runtime:' || s.session_id
+          WHERE s.state = 'starting'
+            AND (s.owner_id <> ? OR s.scheduler_epoch <> ?)
+            AND s.process_id IS NULL
+            AND s.last_output_sequence = 0
+            AND s.output_checkpoint_sequence = 0
+            AND s.output_checkpoint_hash IS NULL
+            AND s.final_response_json IS NULL
+            AND s.reported_usage_json IS NULL
+            AND s.failure_code IS NULL
+            AND s.started_at IS NULL
+            AND s.updated_at < ?
+            AND q.job_type = 'runtime.session.start'
+            AND q.recovery_policy = 'interrupt'
+            AND q.state = 'running'
+            AND q.lease_owner_id = s.owner_id
+            AND q.lease_epoch = s.scheduler_epoch
+            AND NOT EXISTS (
+              SELECT 1
+                FROM runtime_terminal_commits t
+               WHERE t.session_id = s.session_id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+                FROM runtime_controllers c
+               WHERE c.session_id = s.session_id
+                 AND c.generation = s.generation
+            )
+            AND NOT EXISTS (
+              SELECT 1
+                FROM scheduler_leases l
+               WHERE l.lease_name = ?
+                 AND l.owner_id = s.owner_id
+                 AND l.epoch = s.scheduler_epoch
+                 AND l.expires_at_ms > ?
+            )
+          ORDER BY s.created_at, s.session_id
+          LIMIT ?`,
+      )
+      .all(
+        input.ownerId,
+        input.schedulerEpoch,
+        brokerStartedAt,
+        input.schedulerLeaseName,
+        input.observedAtMs,
+        MAX_ACTIVE_RUNTIME_SESSIONS,
+      ) as Array<{
+        session_id: string;
+        generation: number;
+        owner_id: string;
+        scheduler_epoch: number;
+      }>;
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      generation: row.generation,
+      ownerId: row.owner_id,
+      schedulerEpoch: row.scheduler_epoch,
+    }));
+  }
+
+  staleUnsafeRuntimeSessionCount(
+    ownerId: string,
+    schedulerEpoch: number,
+  ): number {
+    assertRuntimeIdentifier(ownerId, "Runtime owner ID");
+    assertPositiveInteger(schedulerEpoch, "Scheduler epoch");
+    const row = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM runtime_sessions
+         WHERE state IN ('starting', 'running', 'cancelling')
+           AND (owner_id <> ? OR scheduler_epoch <> ?)`,
+      )
+      .get(ownerId, schedulerEpoch) as { count: number };
+    return row.count;
+  }
+
+  staleRuntimeCancellationCount(
+    ownerId: string,
+    schedulerEpoch: number,
+  ): number {
+    assertRuntimeIdentifier(ownerId, "Runtime owner ID");
+    assertPositiveInteger(schedulerEpoch, "Scheduler epoch");
+    const row = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM runtime_sessions
+         WHERE state = 'cancelling'
+           AND (owner_id <> ? OR scheduler_epoch <> ?)`,
+      )
+      .get(ownerId, schedulerEpoch) as { count: number };
+    return row.count;
   }
 
   transitionState(input: StateTransitionInput): StateTransitionResult {
     assertRuntimeIdempotencyKey(input.idempotencyKey);
+    if (
+      input.aggregateType === "runtime-session" ||
+      input.eventType.startsWith("runtime.session.")
+    ) {
+      throw new AgentHostConflictError(
+        "The Runtime session aggregate and event namespace is reserved.",
+      );
+    }
     const method = "state.transition";
     const hash = payloadHash(input.commandPayload);
     const commandKey = durableCommandKey(input.idempotencyKey);
@@ -1504,6 +4462,616 @@ export class AgentHostDatabase {
     }));
   }
 
+  listTerminalRuntimeOutbox(
+    afterSequence = 0,
+    limit = 100,
+  ): OutboxEventRecord[] {
+    const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = this.database
+      .prepare(
+        `SELECT sequence, event_id, aggregate_type, aggregate_id, aggregate_version,
+                event_type, payload_json, created_at, published_at
+         FROM outbox_events
+         WHERE sequence > ?
+           AND aggregate_type = 'runtime-session'
+           AND event_type IN (
+             'runtime.session.completed',
+             'runtime.session.failed',
+             'runtime.session.cancelled',
+             'runtime.session.interrupted'
+           )
+         ORDER BY sequence ASC
+         LIMIT ?`,
+      )
+      .all(afterSequence, boundedLimit) as OutboxRow[];
+    return rows.map((row) => ({
+      sequence: row.sequence,
+      eventId: row.event_id,
+      aggregateType: row.aggregate_type,
+      aggregateId: row.aggregate_id,
+      aggregateVersion: row.aggregate_version,
+      eventType: row.event_type,
+      payload: JSON.parse(row.payload_json),
+      createdAt: row.created_at,
+      ...(row.published_at ? { publishedAt: row.published_at } : {}),
+    }));
+  }
+
+  claimRuntimeTerminalDeliveries(
+    input: RuntimeTerminalClaimDueInput,
+  ): RuntimeTerminalClaimDueResult {
+    assertRuntimeTerminalConsumerId(input.consumerId);
+    assertRuntimeIdentifier(
+      input.workerOwnerId,
+      "Runtime terminal worker owner ID",
+    );
+    const limit = input.limit ?? 25;
+    if (!Number.isSafeInteger(limit) || limit < 2 || limit > 100) {
+      throw new AgentHostConflictError(
+        "The runtime terminal claim page size is invalid.",
+      );
+    }
+    const claimLeaseMs = input.claimLeaseMs ?? 30_000;
+    if (
+      !Number.isSafeInteger(claimLeaseMs) ||
+      claimLeaseMs < 1_000 ||
+      claimLeaseMs > 5 * 60 * 1_000
+    ) {
+      throw new AgentHostConflictError(
+        "The runtime terminal claim lease is invalid.",
+      );
+    }
+    const nowMs = input.nowMs ?? Date.now();
+    assertNonnegativeInteger(
+      nowMs,
+      "Runtime terminal claim timestamp",
+    );
+
+    return this.database.transaction(() => {
+      const consumer = this.runtimeTerminalConsumerRow(
+        input.consumerId,
+      );
+      if (!consumer) {
+        throw new AgentHostIntegrityError(
+          "The runtime terminal consumer is unavailable.",
+        );
+      }
+      if (consumer.state !== "active") {
+        throw new AgentHostConflictError(
+          "The runtime terminal consumer is paused.",
+        );
+      }
+
+      const scanLimit = Math.min(
+        1_000,
+        Math.max(100, limit * 8),
+      );
+      const candidates = this.runtimeTerminalCandidates(
+        input.consumerId,
+        consumer.scan_after_sequence,
+        scanLimit,
+        nowMs,
+      );
+      const claims: RuntimeTerminalClaimDueResult["deliveries"] = [];
+      let scanAfterSequence = consumer.scan_after_sequence;
+      const now = new Date(nowMs).toISOString();
+
+      for (const candidate of candidates) {
+        scanAfterSequence = candidate.sequence;
+        const delivery = this.runtimeTerminalDeliveryRow(
+          input.consumerId,
+          candidate.sequence,
+        );
+        if (!delivery) {
+          throw new AgentHostIntegrityError(
+            "The runtime terminal delivery could not be materialized.",
+          );
+        }
+        assertRuntimeTerminalTuple(
+          delivery,
+          candidate,
+        );
+        assertPersistedRuntimeTerminalClaimStructure(
+          delivery,
+          candidate,
+        );
+        const claimable =
+          (
+            (
+              delivery.state === "pending" ||
+              delivery.state === "deferred"
+            ) &&
+            delivery.next_attempt_at_ms <= nowMs
+          ) ||
+          (
+            delivery.state === "claimed" &&
+            delivery.claim_expires_at_ms !== null &&
+            delivery.claim_expires_at_ms <= nowMs
+          );
+        if (!claimable) continue;
+
+        let safePayload: RuntimeTerminalClaimDueResult["deliveries"][number]["payload"];
+        try {
+          const parsed =
+            runtimeTerminalEventPayloadSchema.parse(
+              candidate.payload_json === null
+                ? undefined
+                : JSON.parse(candidate.payload_json),
+            );
+          if (
+            candidate.event_type !==
+              `runtime.session.${parsed.state}` ||
+            candidate.aggregate_id !== parsed.sessionId
+          ) {
+            throw new Error("terminal tuple mismatch");
+          }
+          safePayload = parsed;
+        } catch {
+          this.quarantineMalformedRuntimeTerminalDelivery(
+            delivery,
+            nowMs,
+            now,
+          );
+          continue;
+        }
+
+        const claimNonce = randomUUID();
+        const claimNonceHash = runtimeTerminalClaimNonceHash(
+          claimNonce,
+        );
+        const claimExpiresAtMs = nowMs + claimLeaseMs;
+        const updated = this.database
+          .prepare(
+            `UPDATE runtime_terminal_deliveries
+             SET state = 'claimed',
+                 claim_owner_id = ?,
+                 claim_nonce_hash = ?,
+                 claim_expires_at_ms = ?,
+                 transition_owner_id = NULL,
+                 transition_nonce_hash = NULL,
+                 transition_claim_version = NULL,
+                 attempt_count = MIN(attempt_count + 1, 1000000),
+                 next_attempt_at_ms = 0,
+                 failure_code = NULL,
+                 acknowledged_at = NULL,
+                 updated_at = ?,
+                 version = version + 1
+             WHERE consumer_id = ?
+               AND outbox_sequence = ?
+               AND version = ?
+               AND (
+                 (
+                   state IN ('pending', 'deferred')
+                   AND next_attempt_at_ms <= ?
+                 )
+                 OR
+                 (
+                   state = 'claimed'
+                   AND claim_expires_at_ms <= ?
+                 )
+               )`,
+          )
+          .run(
+            input.workerOwnerId,
+            claimNonceHash,
+            claimExpiresAtMs,
+            now,
+            input.consumerId,
+            candidate.sequence,
+            delivery.version,
+            nowMs,
+            nowMs,
+          );
+        if (updated.changes !== 1) {
+          continue;
+        }
+        const claimed = this.runtimeTerminalDeliveryRow(
+          input.consumerId,
+          candidate.sequence,
+        );
+        if (
+          !claimed ||
+          claimed.state !== "claimed" ||
+          claimed.claim_owner_id !== input.workerOwnerId ||
+          claimed.claim_nonce_hash !== claimNonceHash ||
+          claimed.claim_expires_at_ms !== claimExpiresAtMs
+        ) {
+          throw new AgentHostIntegrityError(
+            "The runtime terminal claim could not be verified.",
+          );
+        }
+        claims.push({
+          protocolVersion:
+            RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+          consumerId: input.consumerId,
+          outboxSequence: candidate.sequence,
+          eventId: candidate.event_id,
+          aggregateId: candidate.aggregate_id,
+          aggregateVersion: candidate.aggregate_version,
+          claimOwnerId: input.workerOwnerId,
+          claimNonce,
+          deliveryVersion: claimed.version,
+          eventType: candidate.event_type,
+          payload: safePayload,
+          resultConsumer: "ari-runtime-chat-v1",
+          claimExpiresAt: new Date(claimExpiresAtMs).toISOString(),
+          attemptCount: claimed.attempt_count,
+        });
+        if (claims.length >= limit) break;
+      }
+
+      let consumerVersion = consumer.version;
+      if (scanAfterSequence !== consumer.scan_after_sequence) {
+        const advanced = this.database
+          .prepare(
+            `UPDATE runtime_terminal_consumers
+             SET scan_after_sequence = ?,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE consumer_id = ? AND version = ?`,
+          )
+          .run(
+            scanAfterSequence,
+            now,
+            input.consumerId,
+            consumer.version,
+          );
+        if (advanced.changes !== 1) {
+          throw new AgentHostConflictError(
+            "The runtime terminal consumer cursor changed.",
+          );
+        }
+        consumerVersion += 1;
+      }
+      return {
+        protocolVersion:
+          RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+        consumerId: input.consumerId,
+        consumerVersion,
+        deliveries: claims,
+      };
+    }).immediate();
+  }
+
+  acknowledgeRuntimeTerminalDelivery(
+    input: RuntimeTerminalClaimTupleInput,
+  ): RuntimeTerminalAckResult {
+    assertRuntimeTerminalClaimTupleInput(input);
+    const nowMs = input.nowMs ?? Date.now();
+    assertNonnegativeInteger(
+      nowMs,
+      "Runtime terminal acknowledgement timestamp",
+    );
+    const nonceHash = runtimeTerminalClaimNonceHash(
+      input.claimNonce,
+    );
+    return this.database.transaction(() => {
+      const current = this.requiredRuntimeTerminalDelivery(
+        input.consumerId,
+        input.outboxSequence,
+      );
+      assertExactRuntimeTerminalClaimTuple(current, input);
+      if (current.state === "acknowledged") {
+        assertRuntimeTerminalTransitionReplay(
+          current,
+          input,
+          nonceHash,
+        );
+        return {
+          acknowledged: true as const,
+          replayed: true,
+          deliveryVersion: current.version,
+        };
+      }
+      assertCurrentRuntimeTerminalClaim(
+        current,
+        input,
+        nowMs,
+      );
+      const now = new Date(nowMs).toISOString();
+      const updated = this.database
+        .prepare(
+          `UPDATE runtime_terminal_deliveries
+           SET state = 'acknowledged',
+               claim_owner_id = NULL,
+               claim_nonce_hash = NULL,
+               claim_expires_at_ms = NULL,
+               transition_owner_id = ?,
+               transition_nonce_hash = ?,
+               transition_claim_version = ?,
+               next_attempt_at_ms = 0,
+               failure_code = NULL,
+               acknowledged_at = ?,
+               updated_at = ?,
+               version = version + 1
+           WHERE consumer_id = ?
+             AND outbox_sequence = ?
+             AND state = 'claimed'
+             AND version = ?
+             AND claim_owner_id = ?
+             AND claim_nonce_hash = ?
+             AND claim_expires_at_ms > ?`,
+        )
+        .run(
+          input.claimOwnerId,
+          nonceHash,
+          input.deliveryVersion,
+          now,
+          now,
+          input.consumerId,
+          input.outboxSequence,
+          input.deliveryVersion,
+          input.claimOwnerId,
+          nonceHash,
+          nowMs,
+        );
+      if (updated.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The runtime terminal claim changed before acknowledgement.",
+        );
+      }
+      return {
+        acknowledged: true as const,
+        replayed: false,
+        deliveryVersion: input.deliveryVersion + 1,
+      };
+    }).immediate();
+  }
+
+  deferRuntimeTerminalDelivery(
+    input: RuntimeTerminalDeferInput,
+  ): RuntimeTerminalDeferResult {
+    assertRuntimeTerminalClaimTupleInput(input);
+    assertRuntimeTerminalFailureCode(input.failureCode);
+    const nowMs = input.nowMs ?? Date.now();
+    assertNonnegativeInteger(
+      nowMs,
+      "Runtime terminal defer timestamp",
+    );
+    const nonceHash = runtimeTerminalClaimNonceHash(
+      input.claimNonce,
+    );
+    return this.database.transaction(() => {
+      const current = this.requiredRuntimeTerminalDelivery(
+        input.consumerId,
+        input.outboxSequence,
+      );
+      assertExactRuntimeTerminalClaimTuple(current, input);
+      if (current.state === "deferred") {
+        assertRuntimeTerminalTransitionReplay(
+          current,
+          input,
+          nonceHash,
+        );
+        if (current.failure_code !== input.failureCode) {
+          throw new AgentHostConflictError(
+            "The runtime terminal defer replay changed failure class.",
+          );
+        }
+        return {
+          deferred: true as const,
+          replayed: true,
+          deliveryVersion: current.version,
+          attemptCount: current.attempt_count,
+          nextAttemptAt: new Date(
+            current.next_attempt_at_ms,
+          ).toISOString(),
+          failureCode: current.failure_code,
+        };
+      }
+      assertCurrentRuntimeTerminalClaim(
+        current,
+        input,
+        nowMs,
+      );
+      const nextAttemptAtMs =
+        nowMs + runtimeTerminalRetryDelayMs(
+          current.attempt_count,
+        );
+      const now = new Date(nowMs).toISOString();
+      const updated = this.database
+        .prepare(
+          `UPDATE runtime_terminal_deliveries
+           SET state = 'deferred',
+               claim_owner_id = NULL,
+               claim_nonce_hash = NULL,
+               claim_expires_at_ms = NULL,
+               transition_owner_id = ?,
+               transition_nonce_hash = ?,
+               transition_claim_version = ?,
+               next_attempt_at_ms = ?,
+               failure_code = ?,
+               acknowledged_at = NULL,
+               updated_at = ?,
+               version = version + 1
+           WHERE consumer_id = ?
+             AND outbox_sequence = ?
+             AND state = 'claimed'
+             AND version = ?
+             AND claim_owner_id = ?
+             AND claim_nonce_hash = ?
+             AND claim_expires_at_ms > ?`,
+        )
+        .run(
+          input.claimOwnerId,
+          nonceHash,
+          input.deliveryVersion,
+          nextAttemptAtMs,
+          input.failureCode,
+          now,
+          input.consumerId,
+          input.outboxSequence,
+          input.deliveryVersion,
+          input.claimOwnerId,
+          nonceHash,
+          nowMs,
+        );
+      if (updated.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The runtime terminal claim changed before defer.",
+        );
+      }
+      return {
+        deferred: true as const,
+        replayed: false,
+        deliveryVersion: input.deliveryVersion + 1,
+        attemptCount: current.attempt_count,
+        nextAttemptAt: new Date(nextAttemptAtMs).toISOString(),
+        failureCode: input.failureCode,
+      };
+    }).immediate();
+  }
+
+  runtimeTerminalConsumerStatus(
+    input: RuntimeTerminalConsumerStatusInput,
+  ): RuntimeTerminalConsumerStatusResult {
+    assertRuntimeTerminalConsumerId(input.consumerId);
+    const nowMs = input.nowMs ?? Date.now();
+    assertNonnegativeInteger(
+      nowMs,
+      "Runtime terminal status timestamp",
+    );
+    const consumer = this.runtimeTerminalConsumerRow(
+      input.consumerId,
+    );
+    if (!consumer) {
+      throw new AgentHostIntegrityError(
+        "The runtime terminal consumer is unavailable.",
+      );
+    }
+    const rows = this.database
+      .prepare(
+        `SELECT state, COUNT(*) AS count
+         FROM runtime_terminal_deliveries
+         WHERE consumer_id = ?
+         GROUP BY state`,
+      )
+      .all(input.consumerId) as Array<{
+        state: RuntimeTerminalDeliveryRow["state"];
+        count: number;
+      }>;
+    const counts = {
+      pending: 0,
+      claimed: 0,
+      deferred: 0,
+      acknowledged: 0,
+    };
+    for (const row of rows) counts[row.state] = row.count;
+
+    const missing = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM outbox_events o
+         JOIN runtime_sessions s
+           ON s.session_id = o.aggregate_id
+         LEFT JOIN runtime_terminal_deliveries d
+           ON d.consumer_id = ?
+          AND d.outbox_sequence = o.sequence
+         WHERE s.result_consumer = ?
+           AND o.aggregate_type = 'runtime-session'
+           AND o.event_type IN (
+             'runtime.session.completed',
+             'runtime.session.failed',
+             'runtime.session.cancelled',
+             'runtime.session.interrupted'
+           )
+           AND d.outbox_sequence IS NULL`,
+      )
+      .get(input.consumerId, input.consumerId) as {
+        count: number;
+      };
+    if (missing.count > 0) {
+      throw new AgentHostIntegrityError(
+        "A Runtime Chat terminal event is missing its durable delivery.",
+      );
+    }
+
+    const failureCounts = {
+      binding_missing: 0,
+      malformed_payload: 0,
+      provenance_mismatch: 0,
+      store_io_transient: 0,
+      version_mismatch: 0,
+    };
+    const failureRows = this.database
+      .prepare(
+        `SELECT failure_code, COUNT(*) AS count
+         FROM runtime_terminal_deliveries
+         WHERE consumer_id = ? AND failure_code IS NOT NULL
+         GROUP BY failure_code`,
+      )
+      .all(input.consumerId) as Array<{
+        failure_code: RuntimeTerminalFailureCode;
+        count: number;
+      }>;
+    for (const row of failureRows) {
+      failureCounts[row.failure_code] = row.count;
+    }
+
+    const schedule = this.database
+      .prepare(
+        `SELECT
+           MIN(
+             CASE
+               WHEN state = 'pending' THEN created_at
+               WHEN state = 'deferred'
+                 AND next_attempt_at_ms <= ? THEN created_at
+               WHEN state = 'claimed'
+                 AND claim_expires_at_ms <= ? THEN created_at
+             END
+           ) AS oldest_due_created_at,
+           MIN(
+             CASE
+               WHEN state = 'deferred'
+                 AND next_attempt_at_ms > ? THEN next_attempt_at_ms
+               WHEN state = 'claimed'
+                 AND claim_expires_at_ms > ? THEN claim_expires_at_ms
+             END
+           ) AS next_retry_at_ms
+         FROM runtime_terminal_deliveries
+         WHERE consumer_id = ?`,
+      )
+      .get(
+        nowMs,
+        nowMs,
+        nowMs,
+        nowMs,
+        input.consumerId,
+      ) as {
+        oldest_due_created_at: string | null;
+        next_retry_at_ms: number | null;
+      };
+    const oldestDueCreatedAt =
+      schedule.oldest_due_created_at ?? undefined;
+    const oldestDueAtMs = oldestDueCreatedAt
+      ? Date.parse(oldestDueCreatedAt)
+      : Number.NaN;
+    return {
+      protocolVersion:
+        RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+      consumerId: input.consumerId,
+      consumerState: consumer.state,
+      consumerVersion: consumer.version,
+      counts,
+      failureCounts,
+      ...(Number.isFinite(oldestDueAtMs)
+        ? {
+            oldestDueAgeMs: Math.max(
+              0,
+              nowMs - oldestDueAtMs,
+            ),
+          }
+        : {}),
+      ...(schedule.next_retry_at_ms !== null
+        ? {
+            nextRetryAt: new Date(
+              schedule.next_retry_at_ms,
+            ).toISOString(),
+          }
+        : {}),
+    };
+  }
+
   acknowledgeOutbox(sequence: number, timestamp = new Date().toISOString()): boolean {
     return (
       this.database
@@ -1653,12 +5221,35 @@ export class AgentHostDatabase {
   }
 
   close(): void {
-    if (!this.database.open) return;
-    this.database.pragma("wal_checkpoint(TRUNCATE)");
-    this.database.close();
+    try {
+      if (this.database.open) {
+        try {
+          this.database.pragma("wal_checkpoint(TRUNCATE)");
+        } finally {
+          this.database.close();
+        }
+      }
+    } finally {
+      this.releaseOwnedDatabaseLock();
+    }
   }
 
-  private applyMigrations(databasePath: string): number {
+  private releaseOwnedDatabaseLock(): void {
+    if (
+      this.databaseLockReleased ||
+      !this.releaseDatabaseLockOnClose
+    ) {
+      return;
+    }
+    releaseOnlineWriterLease(this.databaseLock as OnlineWriterLease);
+    this.databaseLockReleased = true;
+  }
+
+  private applyMigrations(
+    databasePath: string,
+    options: AgentHostDatabaseOptions,
+    targetSchemaVersion: AgentHostMigrationId,
+  ): number {
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
@@ -1671,21 +5262,23 @@ export class AgentHostDatabase {
       .get() as { version: number };
     if (
       row.version > 0 &&
-      row.version < AGENT_HOST_SCHEMA_VERSION
+      row.version < targetSchemaVersion &&
+      options.migrationPermit === undefined
     ) {
       this.ensurePreMigrationBackup(
         databasePath,
         row.version,
-        AGENT_HOST_SCHEMA_VERSION,
+        targetSchemaVersion,
       );
     }
-    if (row.version > AGENT_HOST_SCHEMA_VERSION) {
+    if (row.version > targetSchemaVersion) {
       throw new AgentHostIntegrityError(
         "The Agent Host database was created by a newer schema version.",
       );
     }
 
     for (const migration of MIGRATIONS) {
+      if (migration.version > targetSchemaVersion) break;
       const existing = this.database
         .prepare("SELECT checksum FROM schema_migrations WHERE version = ?")
         .get(migration.version) as { checksum: string } | undefined;
@@ -1703,8 +5296,13 @@ export class AgentHostDatabase {
           )
           .run(migration.version, migration.checksum, new Date().toISOString());
       }).immediate();
+      if (options.testMigrationFailureAfterVersion === migration.version) {
+        throw new AgentHostIntegrityError(
+          "The coordinated Host database migration failed at an injected stage.",
+        );
+      }
     }
-    return AGENT_HOST_SCHEMA_VERSION;
+    return targetSchemaVersion;
   }
 
   private ensurePreMigrationBackup(
@@ -1714,33 +5312,49 @@ export class AgentHostDatabase {
   ): void {
     const destination =
       `${databasePath}.pre-v${fromVersion}-to-v${toVersion}.bak`;
+    const identityPath = `${destination}.identity.json`;
     if (!existsSync(destination)) {
       this.database.pragma("wal_checkpoint(FULL)");
+      const sourceIdentity = fileIdentity(databasePath);
       this.database.prepare("VACUUM INTO ?").run(destination);
+      const backupIdentity = fileIdentity(destination);
+      const temporaryIdentityPath =
+        `${identityPath}.${randomUUID()}.tmp`;
+      writeFileSync(
+        temporaryIdentityPath,
+        canonicalJson({
+          schemaVersion: 1,
+          sourceVersion: fromVersion,
+          targetVersion: toVersion,
+          sourceByteCount: sourceIdentity.byteCount,
+          sourceSha256: sourceIdentity.sha256,
+          backupByteCount: backupIdentity.byteCount,
+          backupSha256: backupIdentity.sha256,
+        }),
+        { encoding: "utf8", flag: "wx" },
+      );
+      renameSync(temporaryIdentityPath, identityPath);
+    } else if (!existsSync(identityPath)) {
+      throw new AgentHostIntegrityError(
+        "The pre-migration Agent Host backup identity is unavailable.",
+      );
     }
 
-    const backup = new Database(destination, {
-      readonly: true,
-      fileMustExist: true,
-    });
-    try {
-      const integrity = String(
-        backup.pragma("quick_check", { simple: true }),
+    const backupInspection = inspectExistingDatabaseBeforeWrite(destination);
+    const identity = verifiedBackupIdentity(
+      identityPath,
+      destination,
+      databasePath,
+      fromVersion,
+      toVersion,
+    );
+    if (
+      backupInspection.sourceSchemaVersion !== fromVersion ||
+      !identity
+    ) {
+      throw new AgentHostIntegrityError(
+        "The pre-migration Agent Host backup could not be verified.",
       );
-      const version = (
-        backup
-          .prepare(
-            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
-          )
-          .get() as { version: number }
-      ).version;
-      if (integrity !== "ok" || version !== fromVersion) {
-        throw new AgentHostIntegrityError(
-          "The pre-migration Agent Host backup could not be verified.",
-        );
-      }
-    } finally {
-      backup.close();
     }
   }
 
@@ -1760,6 +5374,205 @@ export class AgentHostDatabase {
     if (!row) throw new AgentHostConflictError("The scheduler lease fence is no longer valid.");
   }
 
+  private runtimeTerminalConsumerRow(
+    consumerId: RuntimeTerminalConsumerId,
+  ): RuntimeTerminalConsumerRow | undefined {
+    return this.database
+      .prepare(
+        `SELECT consumer_id, protocol_version,
+                scan_after_sequence, state, version,
+                created_at, updated_at
+         FROM runtime_terminal_consumers
+         WHERE consumer_id = ?`,
+      )
+      .get(consumerId) as RuntimeTerminalConsumerRow | undefined;
+  }
+
+  private runtimeTerminalDeliveryRow(
+    consumerId: RuntimeTerminalConsumerId,
+    outboxSequence: number,
+  ): RuntimeTerminalDeliveryRow | undefined {
+    return this.database
+      .prepare(
+        `SELECT ${RUNTIME_TERMINAL_DELIVERY_COLUMNS}
+         FROM runtime_terminal_deliveries
+         WHERE consumer_id = ? AND outbox_sequence = ?`,
+      )
+      .get(
+        consumerId,
+        outboxSequence,
+      ) as RuntimeTerminalDeliveryRow | undefined;
+  }
+
+  private requiredRuntimeTerminalDelivery(
+    consumerId: RuntimeTerminalConsumerId,
+    outboxSequence: number,
+  ): RuntimeTerminalDeliveryRow {
+    const row = this.runtimeTerminalDeliveryRow(
+      consumerId,
+      outboxSequence,
+    );
+    if (!row) {
+      throw new AgentHostConflictError(
+        "The runtime terminal delivery is unavailable.",
+      );
+    }
+    return row;
+  }
+
+  private runtimeTerminalCandidates(
+    consumerId: RuntimeTerminalConsumerId,
+    afterSequence: number,
+    limit: number,
+    nowMs: number,
+  ): RuntimeTerminalCandidateRow[] {
+    const select = (comparison: ">" | "<=", pageLimit: number) =>
+      this.database
+        .prepare(
+          `SELECT o.sequence, o.event_id, o.aggregate_id,
+                   o.aggregate_version, o.event_type,
+                   CASE
+                     WHEN length(CAST(o.payload_json AS BLOB)) <= ?
+                     THEN CASE
+                       WHEN json_valid(o.payload_json) = 1
+                       THEN o.payload_json
+                       ELSE NULL
+                     END
+                     ELSE NULL
+                   END AS payload_json,
+                   o.created_at
+           FROM runtime_terminal_deliveries d
+           JOIN outbox_events o
+             ON o.sequence = d.outbox_sequence
+            AND o.event_id = d.event_id
+            AND o.aggregate_id = d.aggregate_id
+            AND o.aggregate_version = d.aggregate_version
+           JOIN runtime_sessions s
+             ON s.session_id = o.aggregate_id
+           WHERE d.consumer_id = ?
+             AND s.result_consumer = d.consumer_id
+             AND (
+               (
+                 d.state IN ('pending', 'deferred')
+                 AND d.next_attempt_at_ms <= ?
+               )
+               OR
+               (
+                 d.state = 'claimed'
+                 AND d.claim_expires_at_ms <= ?
+               )
+             )
+             AND o.aggregate_type = 'runtime-session'
+             AND o.event_type IN (
+               'runtime.session.completed',
+               'runtime.session.failed',
+               'runtime.session.cancelled',
+               'runtime.session.interrupted'
+             )
+             AND o.sequence ${comparison} ?
+           ORDER BY o.sequence ASC
+           LIMIT ?`,
+         )
+         .all(
+          MAX_RUNTIME_TERMINAL_PAYLOAD_BYTES,
+          consumerId,
+          nowMs,
+          nowMs,
+          afterSequence,
+          pageLimit,
+        ) as RuntimeTerminalCandidateRow[];
+    if (afterSequence === 0) {
+      return select(">", limit);
+    }
+    const forward = select(
+      ">",
+      Math.ceil(limit / 2),
+    );
+    const wrapped = select(
+      "<=",
+      Math.floor(limit / 2),
+    );
+    const candidates: RuntimeTerminalCandidateRow[] = [];
+    const maximum = Math.max(
+      forward.length,
+      wrapped.length,
+    );
+    for (let index = 0; index < maximum; index += 1) {
+      const nextForward = forward[index];
+      if (nextForward) candidates.push(nextForward);
+      const nextWrapped = wrapped[index];
+      if (nextWrapped) candidates.push(nextWrapped);
+    }
+    return candidates;
+  }
+
+  private quarantineMalformedRuntimeTerminalDelivery(
+    delivery: RuntimeTerminalDeliveryRow,
+    nowMs: number,
+    timestamp: string,
+  ): void {
+    const nextAttemptAtMs =
+      nowMs + 5 * 60 * 1_000;
+    const quarantineProof = sha256(
+      canonicalJson({
+        domain: "ari-runtime-terminal-quarantine-v1",
+        consumerId: delivery.consumer_id,
+        outboxSequence: delivery.outbox_sequence,
+        eventId: delivery.event_id,
+        aggregateId: delivery.aggregate_id,
+        aggregateVersion: delivery.aggregate_version,
+        deliveryVersion: delivery.version,
+      }),
+    );
+    const updated = this.database
+      .prepare(
+        `UPDATE runtime_terminal_deliveries
+         SET state = 'deferred',
+             claim_owner_id = NULL,
+             claim_nonce_hash = NULL,
+             claim_expires_at_ms = NULL,
+             transition_owner_id = 'agent-host-integrity',
+             transition_nonce_hash = ?,
+             transition_claim_version = ?,
+             attempt_count = MAX(attempt_count, 1),
+             next_attempt_at_ms = ?,
+             failure_code = 'malformed_payload',
+             acknowledged_at = NULL,
+             updated_at = ?,
+             version = version + 1
+         WHERE consumer_id = ?
+           AND outbox_sequence = ?
+           AND version = ?
+           AND (
+             (
+               state IN ('pending', 'deferred')
+               AND next_attempt_at_ms <= ?
+             )
+             OR
+             (
+               state = 'claimed'
+               AND claim_expires_at_ms <= ?
+             )
+           )`,
+      )
+      .run(
+        quarantineProof,
+        delivery.version,
+        nextAttemptAtMs,
+        timestamp,
+        delivery.consumer_id,
+        delivery.outbox_sequence,
+        delivery.version,
+        nowMs,
+        nowMs,
+      );
+    if (updated.changes !== 1) {
+      throw new AgentHostConflictError(
+        "The malformed runtime terminal delivery changed during quarantine.",
+      );
+    }
+  }
+
   private runtimeSessionRow(
     sessionId: string,
   ): RuntimeSessionRow | undefined {
@@ -1769,6 +5582,50 @@ export class AgentHostDatabase {
          FROM runtime_sessions WHERE session_id = ?`,
       )
       .get(sessionId) as RuntimeSessionRow | undefined;
+  }
+
+  private runtimeTerminalCommitRow(
+    sessionId: string,
+  ): RuntimeTerminalCommitRow | undefined {
+    return this.database
+      .prepare(
+        `SELECT ${RUNTIME_TERMINAL_COMMIT_COLUMNS}
+         FROM runtime_terminal_commits WHERE session_id = ?`,
+      )
+      .get(sessionId) as RuntimeTerminalCommitRow | undefined;
+  }
+
+  private assertMatchingRuntimeTerminalCommit(
+    current: RuntimeSessionRow,
+    input: RuntimeSessionTransitionInput,
+    expectedHash: string,
+  ): void {
+    const row = this.runtimeTerminalCommitRow(input.sessionId);
+    if (!row) {
+      throw new AgentHostConflictError(
+        "The sealed runtime terminal result is unavailable.",
+      );
+    }
+    const commit = runtimeTerminalCommit(row);
+    const transitionHash = payloadHash(
+      runtimeTerminalCommitPayloadFromTransition(input),
+    );
+    if (
+      commit.payloadHash !== expectedHash ||
+      transitionHash !== expectedHash ||
+      commit.state !== "pending" ||
+      commit.sessionId !== current.session_id ||
+      commit.generation !== current.generation ||
+      commit.schedulerLeaseName !== input.schedulerLeaseName ||
+      commit.ownerId !== current.owner_id ||
+      commit.schedulerEpoch !== current.scheduler_epoch ||
+      commit.expectedVersion !== current.version ||
+      commit.expectedState !== current.state
+    ) {
+      throw new AgentHostConflictError(
+        "The sealed runtime terminal result does not match the transition.",
+      );
+    }
   }
 
   private replayRuntimeCommand<T>(
@@ -1833,6 +5690,27 @@ export class AgentHostDatabase {
     payload: unknown,
     timestamp: string,
   ): { eventId: string; sequence: number } {
+    if (!this.database.inTransaction) {
+      throw new AgentHostIntegrityError(
+        "Runtime session events require an active database transaction.",
+      );
+    }
+    let eventPayload = payload;
+    if (isRuntimeTerminalEventType(eventType)) {
+      const parsed =
+        runtimeTerminalEventPayloadSchema.safeParse(payload);
+      if (
+        !parsed.success ||
+        parsed.data.sessionId !== sessionId ||
+        eventType !==
+          `runtime.session.${parsed.data.state}`
+      ) {
+        throw new AgentHostIntegrityError(
+          "The runtime terminal event payload is invalid.",
+        );
+      }
+      eventPayload = parsed.data;
+    }
     const eventId = randomUUID();
     const result = this.database
       .prepare(
@@ -1846,10 +5724,41 @@ export class AgentHostDatabase {
         sessionId,
         aggregateVersion,
         eventType,
-        canonicalJson(payload),
+        canonicalJson(eventPayload),
         timestamp,
       );
-    return { eventId, sequence: Number(result.lastInsertRowid) };
+    const sequence = Number(result.lastInsertRowid);
+    if (isRuntimeTerminalEventType(eventType)) {
+      const session = this.runtimeSessionRow(sessionId);
+      if (!session) {
+        throw new AgentHostIntegrityError(
+          "The terminal runtime session is unavailable.",
+        );
+      }
+      if (session.result_consumer === "ari-runtime-chat-v1") {
+        this.database
+          .prepare(
+            `INSERT INTO runtime_terminal_deliveries(
+               consumer_id, outbox_sequence, event_id,
+               aggregate_id, aggregate_version, state,
+               attempt_count, next_attempt_at_ms,
+               created_at, updated_at, version
+             ) VALUES (
+               'ari-runtime-chat-v1', ?, ?, ?, ?,
+               'pending', 0, 0, ?, ?, 1
+             )`,
+          )
+          .run(
+            sequence,
+            eventId,
+            sessionId,
+            aggregateVersion,
+            timestamp,
+            timestamp,
+          );
+      }
+    }
+    return { eventId, sequence };
   }
 
   private finishJob(input: {
@@ -1946,7 +5855,8 @@ function runtimeSessionJobId(sessionId: string): string {
 }
 
 const RUNTIME_SESSION_COLUMNS = `
-  session_id, runtime_kind, runtime_profile_id, runtime_profile_revision,
+  session_id, runtime_kind, result_consumer,
+  runtime_profile_id, runtime_profile_revision,
   model_profile_id, model_profile_revision,
   project_id, thread_id, run_id, task_id, attempt_id, agent_session_id,
   workspace_binding_id, permission_policy_id, permission_policy_hash,
@@ -1958,6 +5868,29 @@ const RUNTIME_SESSION_COLUMNS = `
   output_checkpoint_sequence, output_checkpoint_hash, final_response_json,
   reported_usage_json, created_at, updated_at, started_at,
   cancel_requested_at, cancelled_at, interrupted_at, completed_at
+`;
+
+const RUNTIME_TERMINAL_COMMIT_COLUMNS = `
+  session_id, generation, scheduler_lease_name,
+  owner_id, scheduler_epoch, expected_session_version,
+  expected_state, next_state, exit_code,
+  failure_code, failure_detail, last_output_sequence,
+  output_checkpoint_sequence, output_checkpoint_hash,
+  terminal_frame_sequence, terminal_frame_hash,
+  final_response_json,
+  reported_usage_json, payload_hash, commit_state,
+  committed_session_version, outbox_sequence,
+  created_at, updated_at, committed_at
+`;
+
+const RUNTIME_TERMINAL_DELIVERY_COLUMNS = `
+  consumer_id, outbox_sequence, event_id,
+  aggregate_id, aggregate_version, state,
+  claim_owner_id, claim_nonce_hash, claim_expires_at_ms,
+  transition_owner_id, transition_nonce_hash,
+  transition_claim_version, attempt_count,
+  next_attempt_at_ms, failure_code, acknowledged_at,
+  created_at, updated_at, version
 `;
 
 const RUNTIME_REASONING_EFFORTS = new Set<RuntimeReasoningEffort>([
@@ -1988,6 +5921,7 @@ function runtimeSession(row: RuntimeSessionRow): RuntimeSessionRecord {
   return {
     sessionId: row.session_id,
     runtimeKind: row.runtime_kind,
+    resultConsumer: row.result_consumer,
     runtimeProfileId: row.runtime_profile_id,
     runtimeProfileRevision: row.runtime_profile_revision,
     modelProfileId: row.model_profile_id,
@@ -2052,6 +5986,259 @@ function runtimeSession(row: RuntimeSessionRow): RuntimeSessionRecord {
   };
 }
 
+function runtimeTerminalCommit(
+  row: RuntimeTerminalCommitRow,
+): RuntimeTerminalCommitRecord {
+  let finalResponse: RuntimeFinalResponse | undefined;
+  let reportedUsage: RuntimeReportedUsage;
+  try {
+    finalResponse = row.final_response_json
+      ? (JSON.parse(row.final_response_json) as RuntimeFinalResponse)
+      : undefined;
+    reportedUsage = JSON.parse(
+      row.reported_usage_json,
+    ) as RuntimeReportedUsage;
+  } catch {
+    throw new AgentHostIntegrityError(
+      "A sealed runtime terminal result is not valid JSON.",
+    );
+  }
+  const candidate: RuntimeTerminalCommitRecord = {
+    sessionId: row.session_id,
+    generation: row.generation,
+    schedulerLeaseName: row.scheduler_lease_name,
+    ownerId: row.owner_id,
+    schedulerEpoch: row.scheduler_epoch,
+    expectedVersion: row.expected_session_version,
+    expectedState: row.expected_state,
+    nextState: row.next_state,
+    exitCode: row.exit_code,
+    ...(row.failure_code ? { failureCode: row.failure_code } : {}),
+    ...(row.failure_detail
+      ? { sanitizedFailureDetail: row.failure_detail }
+      : {}),
+    lastOutputSequence: row.last_output_sequence,
+    outputCheckpoint: {
+      sequence: row.output_checkpoint_sequence,
+      ...(row.output_checkpoint_hash
+        ? { hash: row.output_checkpoint_hash }
+        : {}),
+    },
+    ...(row.terminal_frame_sequence !== null
+      ? { terminalFrameSequence: row.terminal_frame_sequence }
+      : {}),
+    ...(row.terminal_frame_hash
+      ? { terminalFrameHash: row.terminal_frame_hash }
+      : {}),
+    ...(finalResponse
+      ? { sanitizedFinalResponse: finalResponse }
+      : {}),
+    sanitizedReportedUsage: reportedUsage,
+    payloadHash: row.payload_hash,
+    state: row.commit_state,
+    ...(row.committed_session_version !== null
+      ? {
+          committedSessionVersion:
+            row.committed_session_version,
+        }
+      : {}),
+    ...(row.outbox_sequence !== null
+      ? { outboxSequence: row.outbox_sequence }
+      : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ...(row.committed_at
+      ? { committedAt: row.committed_at }
+      : {}),
+  };
+  try {
+    assertRuntimeTerminalCommitInput(candidate);
+  } catch {
+    throw new AgentHostIntegrityError(
+      "A sealed runtime terminal result is invalid.",
+    );
+  }
+  if (
+    !/^[a-f0-9]{64}$/u.test(candidate.payloadHash) ||
+    payloadHash(runtimeTerminalCommitPayload(candidate)) !==
+      candidate.payloadHash
+  ) {
+    throw new AgentHostIntegrityError(
+      "A sealed runtime terminal result failed its integrity check.",
+    );
+  }
+  return candidate;
+}
+
+function runtimeTerminalCommitPayload(
+  input: Omit<RuntimeTerminalCommitInput, "nowMs">,
+): Record<string, unknown> {
+  return {
+    sessionId: input.sessionId,
+    generation: input.generation,
+    schedulerLeaseName: input.schedulerLeaseName,
+    ownerId: input.ownerId,
+    schedulerEpoch: input.schedulerEpoch,
+    expectedVersion: input.expectedVersion,
+    expectedState: input.expectedState,
+    nextState: input.nextState,
+    exitCode: input.exitCode,
+    ...(input.failureCode
+      ? { failureCode: input.failureCode }
+      : {}),
+    ...(input.sanitizedFailureDetail
+      ? {
+          sanitizedFailureDetail:
+            input.sanitizedFailureDetail,
+        }
+      : {}),
+    lastOutputSequence: input.lastOutputSequence,
+    outputCheckpoint: {
+      sequence: input.outputCheckpoint.sequence,
+      ...(input.outputCheckpoint.hash
+        ? { hash: input.outputCheckpoint.hash }
+        : {}),
+    },
+    ...(input.terminalFrameSequence !== undefined
+      ? {
+          terminalFrameSequence:
+            input.terminalFrameSequence,
+        }
+      : {}),
+    ...(input.terminalFrameHash !== undefined
+      ? { terminalFrameHash: input.terminalFrameHash }
+      : {}),
+    ...(input.sanitizedFinalResponse
+      ? {
+          sanitizedFinalResponse:
+            input.sanitizedFinalResponse,
+        }
+      : {}),
+    sanitizedReportedUsage: input.sanitizedReportedUsage,
+  };
+}
+
+function runtimeTerminalCommitPayloadFromTransition(
+  input: RuntimeSessionTransitionInput,
+): Record<string, unknown> {
+  if (
+    !isSealableRuntimeState(input.expectedState) ||
+    !isSealedTerminalState(input.nextState) ||
+    input.expectedVersion === undefined ||
+    input.exitCode === undefined ||
+    input.lastOutputSequence === undefined ||
+    !input.outputCheckpoint ||
+    !input.sanitizedReportedUsage
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal transition is not complete.",
+    );
+  }
+  return runtimeTerminalCommitPayload({
+    sessionId: input.sessionId,
+    generation: input.generation,
+    schedulerLeaseName: input.schedulerLeaseName,
+    ownerId: input.ownerId,
+    schedulerEpoch: input.schedulerEpoch,
+    expectedVersion: input.expectedVersion,
+    expectedState: input.expectedState,
+    nextState: input.nextState,
+    exitCode: input.exitCode,
+    ...(input.failureCode
+      ? { failureCode: input.failureCode }
+      : {}),
+    ...(input.sanitizedFailureDetail
+      ? {
+          sanitizedFailureDetail:
+            input.sanitizedFailureDetail,
+        }
+      : {}),
+    lastOutputSequence: input.lastOutputSequence,
+    outputCheckpoint: input.outputCheckpoint,
+    ...(input.terminalFrameSequence !== undefined
+      ? {
+          terminalFrameSequence:
+            input.terminalFrameSequence,
+        }
+      : {}),
+    ...(input.terminalFrameHash !== undefined
+      ? { terminalFrameHash: input.terminalFrameHash }
+      : {}),
+    ...(input.sanitizedFinalResponse
+      ? {
+          sanitizedFinalResponse:
+            input.sanitizedFinalResponse,
+        }
+      : {}),
+    sanitizedReportedUsage: input.sanitizedReportedUsage,
+  });
+}
+
+function terminalTransitionInput(
+  input: RuntimeTerminalCommitInput,
+): RuntimeSessionTransitionInput {
+  return {
+    sessionId: input.sessionId,
+    expectedState: input.expectedState,
+    nextState: input.nextState,
+    schedulerLeaseName: input.schedulerLeaseName,
+    ownerId: input.ownerId,
+    schedulerEpoch: input.schedulerEpoch,
+    generation: input.generation,
+    expectedVersion: input.expectedVersion,
+    idempotencyKey: "sealed-terminal-validation",
+    exitCode: input.exitCode,
+    ...(input.failureCode
+      ? { failureCode: input.failureCode }
+      : {}),
+    ...(input.sanitizedFailureDetail
+      ? {
+          sanitizedFailureDetail:
+            input.sanitizedFailureDetail,
+        }
+      : {}),
+    lastOutputSequence: input.lastOutputSequence,
+    outputCheckpoint: input.outputCheckpoint,
+    ...(input.terminalFrameSequence !== undefined
+      ? {
+          terminalFrameSequence:
+            input.terminalFrameSequence,
+        }
+      : {}),
+    ...(input.terminalFrameHash !== undefined
+      ? { terminalFrameHash: input.terminalFrameHash }
+      : {}),
+    ...(input.sanitizedFinalResponse
+      ? {
+          sanitizedFinalResponse:
+            input.sanitizedFinalResponse,
+        }
+      : {}),
+    sanitizedReportedUsage: input.sanitizedReportedUsage,
+    terminalJobState: input.nextState,
+    terminalCommitHash: "0".repeat(64),
+  };
+}
+
+function runtimeCancellationIntentPayload(
+  input: RuntimeCancellationIntentInput,
+): Record<string, unknown> {
+  return {
+    sessionId: input.sessionId,
+    generation: input.generation,
+    ...(input.expectedAgentSessionId
+      ? {
+          expectedAgentSessionId:
+            input.expectedAgentSessionId,
+        }
+      : {}),
+    expectedPermissionPolicyHash:
+      input.expectedPermissionPolicyHash,
+    expectedWorkspaceBindingId:
+      input.expectedWorkspaceBindingId,
+  };
+}
+
 function assertRuntimeSessionStartInput(
   input: RuntimeSessionStartInput,
 ): void {
@@ -2059,6 +6246,22 @@ function assertRuntimeSessionStartInput(
   if (input.runtimeKind !== "codex-cli") {
     throw new AgentHostConflictError(
       "Only the Codex CLI runtime is supported by this schema.",
+    );
+  }
+  if (
+    input.resultConsumer !== "ari-runtime-chat-v1" &&
+    input.resultConsumer !== "none"
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime result consumer is invalid.",
+    );
+  }
+  if (
+    input.resultConsumer === "ari-runtime-chat-v1" &&
+    (!input.attemptId || !input.agentSessionId)
+  ) {
+    throw new AgentHostConflictError(
+      "Runtime Chat delivery requires attempt and Agent session provenance.",
     );
   }
   assertRuntimeIdentifier(input.runtimeProfileId, "Runtime profile ID");
@@ -2090,6 +6293,15 @@ function assertRuntimeSessionStartInput(
     input.permissionPolicyHash,
     "Permission policy hash",
   );
+  normalizedRuntimeToolGrant(input.toolGrant);
+  if (
+    input.resultConsumer === "ari-runtime-chat-v1" &&
+    input.toolGrant?.length
+  ) {
+    throw new AgentHostConflictError(
+      "The current Runtime Chat policy does not grant tools.",
+    );
+  }
   if (input.effectiveSandbox !== "read-only") {
     throw new AgentHostConflictError(
       "The effective runtime sandbox must be read-only.",
@@ -2122,6 +6334,23 @@ function assertRuntimeSessionStartInput(
   assertRuntimeIdempotencyKey(input.idempotencyKey);
 }
 
+function normalizedRuntimeToolGrant(
+  value: RuntimeSessionStartInput["toolGrant"],
+): "web-search"[] {
+  if (value === undefined) return [];
+  if (
+    !Array.isArray(value) ||
+    value.length > 1 ||
+    value.some((item) => item !== "web-search") ||
+    new Set(value).size !== value.length
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime tool grant is invalid.",
+    );
+  }
+  return [...value];
+}
+
 function assertRuntimeSessionTransitionInput(
   input: RuntimeSessionTransitionInput,
 ): void {
@@ -2130,6 +6359,12 @@ function assertRuntimeSessionTransitionInput(
   assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
   assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
   assertPositiveInteger(input.generation, "Runtime generation");
+  if (input.expectedVersion !== undefined) {
+    assertPositiveInteger(
+      input.expectedVersion,
+      "Runtime session version",
+    );
+  }
   assertRuntimeIdempotencyKey(input.idempotencyKey);
   if (input.processId !== undefined) {
     assertPositiveInteger(input.processId, "Runtime process ID");
@@ -2176,6 +6411,34 @@ function assertRuntimeSessionTransitionInput(
       );
     }
   }
+  if (input.terminalFrameSequence !== undefined) {
+    assertPositiveInteger(
+      input.terminalFrameSequence,
+      "Runtime terminal frame sequence",
+    );
+  }
+  if (input.terminalFrameHash !== undefined) {
+    assertRuntimeHash(
+      input.terminalFrameHash,
+      "Runtime terminal frame hash",
+    );
+  }
+  if (
+    (input.terminalFrameSequence === undefined) !==
+    (input.terminalFrameHash === undefined)
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal frame proof is incomplete.",
+    );
+  }
+  if (
+    input.terminalFrameSequence !== undefined &&
+    input.terminalCommitHash === undefined
+  ) {
+    throw new AgentHostConflictError(
+      "Runtime terminal frame proof requires a sealed terminal result.",
+    );
+  }
   if (input.sanitizedFinalResponse) {
     assertExactObjectKeys(
       input.sanitizedFinalResponse,
@@ -2187,6 +6450,11 @@ function assertRuntimeSessionTransitionInput(
       "The sanitized final response",
       256 * 1024,
     );
+    if (!input.sanitizedFinalResponse.text.trim()) {
+      throw new AgentHostConflictError(
+        "The sanitized final response cannot be blank.",
+      );
+    }
     if (
       !["stop", "length", "error", "cancelled"].includes(
         input.sanitizedFinalResponse.finishReason,
@@ -2208,6 +6476,146 @@ function assertRuntimeSessionTransitionInput(
   ) {
     throw new AgentHostConflictError(
       "The runtime terminal job state is invalid.",
+    );
+  }
+  if (input.terminalCommitHash !== undefined) {
+    assertRuntimeHash(
+      input.terminalCommitHash,
+      "Runtime terminal commit hash",
+    );
+    if (
+      !isSealableRuntimeState(input.expectedState) ||
+      !isSealedTerminalState(input.nextState) ||
+      input.expectedVersion === undefined ||
+      input.terminalJobState !== input.nextState
+    ) {
+      throw new AgentHostConflictError(
+        "A sealed runtime terminal result can only authorize a terminal transition.",
+      );
+    }
+  } else if (isSealedTerminalState(input.nextState)) {
+    throw new AgentHostConflictError(
+      "A terminal runtime transition requires a sealed result.",
+    );
+  }
+}
+
+function assertRuntimeCancellationIntentInput(
+  input: RuntimeCancellationIntentInput,
+): void {
+  assertRuntimeSessionTransitionInput({
+    sessionId: input.sessionId,
+    expectedState: "running",
+    nextState: "cancelling",
+    schedulerLeaseName: input.schedulerLeaseName,
+    ownerId: input.ownerId,
+    schedulerEpoch: input.schedulerEpoch,
+    generation: input.generation,
+    expectedVersion: input.expectedVersion,
+    idempotencyKey: input.idempotencyKey,
+    lastOutputSequence: input.lastOutputSequence,
+    outputCheckpoint: input.outputCheckpoint,
+  });
+  if (input.expectedAgentSessionId) {
+    assertRuntimeIdentifier(
+      input.expectedAgentSessionId,
+      "Expected Agent session ID",
+    );
+  }
+  assertRuntimeHash(
+    input.expectedPermissionPolicyHash,
+    "Expected permission policy hash",
+  );
+  assertRuntimeIdentifier(
+    input.expectedWorkspaceBindingId,
+    "Expected workspace binding ID",
+  );
+}
+
+function assertRuntimeTerminalCommitInput(
+  input: RuntimeTerminalCommitInput,
+): void {
+  const transition = terminalTransitionInput(input);
+  assertRuntimeSessionTransitionInput(transition);
+  if (!isSealableRuntimeState(input.expectedState)) {
+    throw new AgentHostConflictError(
+      "The runtime terminal result has an invalid expected state.",
+    );
+  }
+  if (!isSealedTerminalState(input.nextState)) {
+    throw new AgentHostConflictError(
+      "The runtime terminal result has an invalid next state.",
+    );
+  }
+  if (input.nextState !== transition.terminalJobState) {
+    throw new AgentHostConflictError(
+      "The runtime terminal result has an invalid job state.",
+    );
+  }
+  if (
+    input.lastOutputSequence !== input.outputCheckpoint.sequence
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal checkpoint must cover all durable output.",
+    );
+  }
+  if (
+    input.terminalFrameSequence !== undefined &&
+    (
+      input.terminalFrameSequence !==
+        input.outputCheckpoint.sequence ||
+      input.terminalFrameHash !== input.outputCheckpoint.hash
+    )
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal frame does not match its checkpoint.",
+    );
+  }
+  if (
+    input.terminalFrameSequence === undefined &&
+    !(
+      input.expectedState === "starting" &&
+      input.nextState === "failed" &&
+      input.exitCode === -1 &&
+      input.failureCode === "runtime_output_failed" &&
+      input.lastOutputSequence === 0 &&
+      input.outputCheckpoint.sequence === 0 &&
+      input.outputCheckpoint.hash === undefined &&
+      input.sanitizedFinalResponse === undefined &&
+      input.sanitizedReportedUsage.source === "unavailable" &&
+      input.sanitizedReportedUsage.inputTokens === undefined &&
+      input.sanitizedReportedUsage.outputTokens === undefined &&
+      input.sanitizedReportedUsage.totalTokens === undefined &&
+      input.sanitizedReportedUsage.cachedInputTokens === undefined &&
+      input.sanitizedReportedUsage.reasoningTokens === undefined
+    )
+  ) {
+    throw new AgentHostConflictError(
+      "A terminal result without a frame must be an exact empty pre-spawn failure.",
+    );
+  }
+  if (
+    input.nextState === "completed" &&
+    !input.sanitizedFinalResponse
+  ) {
+    throw new AgentHostConflictError(
+      "A completed runtime terminal result requires a final response.",
+    );
+  }
+  if (
+    input.nextState !== "completed" &&
+    input.sanitizedFinalResponse
+  ) {
+    throw new AgentHostConflictError(
+      "Only a completed runtime terminal result can include a final response.",
+    );
+  }
+  if (
+    input.nextState === "cancelled" &&
+    input.expectedState !== "cancelling"
+  ) {
+    throw new AgentHostConflictError(
+      "A cancelled runtime terminal result must follow cancellation intent.",
     );
   }
 }
@@ -2341,6 +6749,288 @@ function isTerminalRuntimeState(state: RuntimeSessionState): boolean {
     state === "failed" ||
     state === "cancelled" ||
     state === "interrupted"
+  );
+}
+
+function isSealableRuntimeState(
+  state: RuntimeSessionState,
+): state is RuntimeTerminalCommitInput["expectedState"] {
+  return (
+    state === "starting" ||
+    state === "running" ||
+    state === "cancelling"
+  );
+}
+
+function isSealedTerminalState(
+  state: RuntimeSessionState,
+): state is RuntimeTerminalCommitInput["nextState"] {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "cancelled"
+  );
+}
+
+function isRuntimeTerminalEventType(
+  eventType: string,
+): eventType is RuntimeTerminalCandidateRow["event_type"] {
+  return (
+    eventType === "runtime.session.completed" ||
+    eventType === "runtime.session.failed" ||
+    eventType === "runtime.session.cancelled" ||
+    eventType === "runtime.session.interrupted"
+  );
+}
+
+function assertRuntimeTerminalConsumerId(
+  value: string,
+): asserts value is RuntimeTerminalConsumerId {
+  if (value !== "ari-runtime-chat-v1") {
+    throw new AgentHostConflictError(
+      "The runtime terminal consumer ID is invalid.",
+    );
+  }
+}
+
+function assertRuntimeTerminalFailureCode(
+  value: string,
+): asserts value is RuntimeTerminalFailureCode {
+  if (
+    ![
+      "binding_missing",
+      "malformed_payload",
+      "provenance_mismatch",
+      "store_io_transient",
+      "version_mismatch",
+    ].includes(value)
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal failure code is invalid.",
+    );
+  }
+}
+
+function assertRuntimeTerminalClaimTupleInput(
+  input: RuntimeTerminalClaimTupleInput,
+): void {
+  assertRuntimeTerminalConsumerId(input.consumerId);
+  assertPositiveInteger(
+    input.outboxSequence,
+    "Runtime terminal outbox sequence",
+  );
+  assertRuntimeTerminalIdentifier(
+    input.eventId,
+    "Runtime terminal event ID",
+  );
+  assertRuntimeTerminalIdentifier(
+    input.aggregateId,
+    "Runtime terminal aggregate ID",
+  );
+  assertPositiveInteger(
+    input.aggregateVersion,
+    "Runtime terminal aggregate version",
+  );
+  assertRuntimeIdentifier(
+    input.claimOwnerId,
+    "Runtime terminal claim owner ID",
+  );
+  assertRuntimeIdentifier(
+    input.claimNonce,
+    "Runtime terminal claim nonce",
+  );
+  assertPositiveInteger(
+    input.deliveryVersion,
+    "Runtime terminal delivery version",
+  );
+}
+
+function assertRuntimeTerminalTuple(
+  delivery: RuntimeTerminalDeliveryRow,
+  event: RuntimeTerminalCandidateRow,
+): void {
+  if (
+    delivery.outbox_sequence !== event.sequence ||
+    delivery.event_id !== event.event_id ||
+    delivery.aggregate_id !== event.aggregate_id ||
+    delivery.aggregate_version !== event.aggregate_version
+  ) {
+    throw new AgentHostIntegrityError(
+      "The runtime terminal delivery tuple does not match its outbox event.",
+    );
+  }
+}
+
+function assertPersistedRuntimeTerminalClaimStructure(
+  delivery: RuntimeTerminalDeliveryRow,
+  event: RuntimeTerminalCandidateRow,
+): void {
+  if (
+    !isPositiveSafeInteger(event.sequence) ||
+    !isRuntimeTerminalIdentifier(event.event_id) ||
+    !isRuntimeTerminalIdentifier(event.aggregate_id) ||
+    !isPositiveSafeInteger(event.aggregate_version) ||
+    !isRuntimeTerminalEventType(event.event_type) ||
+    !isPersistedTimestamp(event.created_at) ||
+    !isPositiveSafeInteger(delivery.outbox_sequence) ||
+    !isPositiveSafeInteger(delivery.aggregate_version) ||
+    !isPositiveSafeInteger(delivery.version) ||
+    !isNonnegativeSafeInteger(delivery.attempt_count) ||
+    !isDateRangeInteger(delivery.next_attempt_at_ms) ||
+    (
+      delivery.claim_expires_at_ms !== null &&
+      !isDateRangeInteger(delivery.claim_expires_at_ms)
+    )
+  ) {
+    throw new AgentHostIntegrityError(
+      "A Runtime terminal claim candidate is invalid.",
+    );
+  }
+}
+
+function assertExactRuntimeTerminalClaimTuple(
+  delivery: RuntimeTerminalDeliveryRow,
+  input: RuntimeTerminalClaimTupleInput,
+): void {
+  if (
+    delivery.consumer_id !== input.consumerId ||
+    delivery.outbox_sequence !== input.outboxSequence ||
+    delivery.event_id !== input.eventId ||
+    delivery.aggregate_id !== input.aggregateId ||
+    delivery.aggregate_version !== input.aggregateVersion
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal delivery tuple changed.",
+    );
+  }
+}
+
+function assertCurrentRuntimeTerminalClaim(
+  delivery: RuntimeTerminalDeliveryRow,
+  input: RuntimeTerminalClaimTupleInput,
+  nowMs: number,
+): void {
+  if (
+    delivery.state !== "claimed" ||
+    delivery.version !== input.deliveryVersion ||
+    delivery.claim_owner_id !== input.claimOwnerId ||
+    delivery.claim_nonce_hash !==
+      runtimeTerminalClaimNonceHash(input.claimNonce) ||
+    delivery.claim_expires_at_ms === null ||
+    delivery.claim_expires_at_ms <= nowMs
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal claim is stale.",
+    );
+  }
+}
+
+function assertRuntimeTerminalTransitionReplay(
+  delivery: RuntimeTerminalDeliveryRow,
+  input: RuntimeTerminalClaimTupleInput,
+  nonceHash: string,
+): void {
+  if (
+    delivery.transition_owner_id !== input.claimOwnerId ||
+    delivery.transition_nonce_hash !== nonceHash ||
+    delivery.transition_claim_version !==
+      input.deliveryVersion
+  ) {
+    throw new AgentHostConflictError(
+      "The runtime terminal transition replay is stale.",
+    );
+  }
+}
+
+function runtimeTerminalClaimNonceHash(
+  claimNonce: string,
+): string {
+  return sha256(
+    `ari-runtime-terminal-claim-v1\0${claimNonce}`,
+  );
+}
+
+function runtimeTerminalRetryDelayMs(
+  attemptCount: number,
+): number {
+  const exponent = Math.min(
+    6,
+    Math.max(0, attemptCount - 1),
+  );
+  return Math.min(
+    5 * 60 * 1_000,
+    5_000 * 2 ** exponent,
+  );
+}
+
+function assertRuntimeTerminalIdentifier(
+  value: string,
+  label: string,
+): void {
+  if (
+    typeof value !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(
+      value,
+    )
+  ) {
+    throw new AgentHostConflictError(`${label} is invalid.`);
+  }
+}
+
+function isRuntimeTerminalIdentifier(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(value)
+  );
+}
+
+function isRuntimeIdentifier(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(value)
+  );
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0
+  );
+}
+
+function isNonnegativeSafeInteger(
+  value: unknown,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+  );
+}
+
+function isDateRangeInteger(value: unknown): value is number {
+  return (
+    isNonnegativeSafeInteger(value) &&
+    value <= MAX_JAVASCRIPT_DATE_MS
+  );
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[a-f0-9]{64}$/.test(value)
+  );
+}
+
+function isPersistedTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 64 &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(
+      value,
+    ) &&
+    Number.isFinite(Date.parse(value))
   );
 }
 
@@ -2492,6 +7182,535 @@ function durableCommandKey(idempotencyKey: string): string {
   return sha256(`ari-idempotency-v1\0${idempotencyKey}`);
 }
 
+interface ExistingDatabaseInspection {
+  sourceSchemaVersion: number;
+  canonicalPath: string;
+  state: DatabaseFileState;
+  identity: {
+    byteCount: number;
+    sha256: string;
+  };
+}
+
+export interface AgentHostDatabaseImageInspection {
+  schemaVersion: number;
+  identity: {
+    byteCount: number;
+    sha256: string;
+  };
+}
+
+export function inspectAgentHostDatabaseImage(
+  databasePath: string,
+): AgentHostDatabaseImageInspection {
+  const inspection = inspectExistingDatabaseBeforeWrite(
+    path.resolve(databasePath),
+  );
+  return Object.freeze({
+    schemaVersion: inspection.sourceSchemaVersion,
+    identity: Object.freeze({ ...inspection.identity }),
+  });
+}
+
+function canonicalDatabasePath(databasePath: string): string {
+  try {
+    return realpathSync(databasePath);
+  } catch {
+    // Some restricted Windows runtimes deny parent traversal to realpath even
+    // when the already-open target itself is readable. The exact dev/ino and
+    // timestamps below remain the authoritative replacement guard.
+    return path.resolve(databasePath);
+  }
+}
+
+function inspectExistingDatabaseBeforeWrite(
+  databasePath: string,
+): ExistingDatabaseInspection {
+  const canonicalPath = canonicalDatabasePath(databasePath);
+  const before = statSync(databasePath, { bigint: true });
+  if (
+    !before.isFile() ||
+    before.nlink !== 1n ||
+    before.size < 1n ||
+    before.size > BigInt(512 * 1024 * 1024)
+  ) {
+    throw new AgentHostIntegrityError(
+      "The existing Agent Host database cannot be inspected safely.",
+    );
+  }
+  let image: Buffer;
+  try {
+    image = readFileSync(databasePath);
+  } catch {
+    throw new AgentHostIntegrityError(
+      "The existing Agent Host database cannot be inspected safely.",
+    );
+  }
+  const originalHash = createHash("sha256").update(image).digest("hex");
+  const byteCount = image.byteLength;
+  const after = statSync(databasePath, { bigint: true });
+  if (
+    byteCount !== Number(before.size) ||
+    !sameDatabaseFileState(before, after) ||
+    canonicalDatabasePath(databasePath) !== canonicalPath
+  ) {
+    image.fill(0);
+    throw new AgentHostIntegrityError(
+      "The existing Agent Host database changed before it could be opened.",
+    );
+  }
+
+  if (image.byteLength >= 20 && image[18] === 2 && image[19] === 2) {
+    image[18] = 1;
+    image[19] = 1;
+  }
+  let inspection: Database.Database | undefined;
+  try {
+    inspection = new Database(image, {
+      readonly: true,
+      fileMustExist: true,
+      timeout: 0,
+    });
+    if (
+      !inspection.readonly ||
+      String(inspection.pragma("quick_check", { simple: true })) !== "ok" ||
+      String(inspection.pragma("integrity_check", { simple: true })) !== "ok" ||
+      (inspection.pragma("foreign_key_check") as unknown[]).length !== 0
+    ) {
+      throw new AgentHostIntegrityError(
+        "The existing Agent Host database failed its read-only integrity check.",
+      );
+    }
+    const migrationTable = inspection
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM sqlite_master
+         WHERE type = 'table' AND name = 'schema_migrations'`,
+      )
+      .get() as { count: number };
+    if (migrationTable.count === 0) {
+      const applicationObjects = inspection
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM sqlite_master
+           WHERE name NOT LIKE 'sqlite_%'`,
+        )
+        .get() as { count: number };
+      if (applicationObjects.count !== 0) {
+        throw new AgentHostIntegrityError(
+          "The existing Agent Host database has no migration manifest.",
+        );
+      }
+      return {
+        sourceSchemaVersion: 0,
+        canonicalPath,
+        state: databaseFileState(after),
+        identity: { byteCount, sha256: originalHash },
+      };
+    }
+
+    const rows = inspection
+      .prepare(
+        "SELECT version, checksum FROM schema_migrations ORDER BY version",
+      )
+      .all() as Array<{ version: unknown; checksum: unknown }>;
+    if (rows.length === 0) {
+      return {
+        sourceSchemaVersion: 0,
+        canonicalPath,
+        state: databaseFileState(after),
+        identity: { byteCount, sha256: originalHash },
+      };
+    }
+    const lastVersion = rows.at(-1)?.version;
+    if (
+      typeof lastVersion !== "number" ||
+      !Number.isSafeInteger(lastVersion) ||
+      lastVersion < 1 ||
+      lastVersion > AGENT_HOST_SCHEMA_VERSION
+    ) {
+      throw new AgentHostIntegrityError(
+        "The Agent Host database was created by a newer schema version.",
+      );
+    }
+    if (rows.length !== lastVersion) {
+      throw new AgentHostIntegrityError(
+        "The applied Agent Host migration manifest is incomplete.",
+      );
+    }
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      const expected = AGENT_HOST_MIGRATION_CHECKSUM_MANIFEST[index];
+      if (
+        !row ||
+        !expected ||
+        row.version !== expected.id ||
+        row.checksum !== expected.checksum
+      ) {
+        throw new AgentHostIntegrityError(
+          "An applied Agent Host migration checksum changed.",
+        );
+      }
+    }
+    const expectedSchema =
+      AGENT_HOST_MIGRATION_CHECKSUM_MANIFEST[lastVersion - 1];
+    if (
+      !expectedSchema ||
+      sqliteApplicationSchemaFingerprint(inspection) !==
+        expectedSchema.schemaChecksum
+    ) {
+      throw new AgentHostIntegrityError(
+        "The Agent Host database schema manifest changed.",
+      );
+    }
+    return {
+      sourceSchemaVersion: lastVersion,
+      canonicalPath,
+      state: databaseFileState(after),
+      identity: { byteCount, sha256: originalHash },
+    };
+  } catch (error) {
+    if (error instanceof AgentHostError) throw error;
+    throw new AgentHostIntegrityError(
+      "The existing Agent Host database cannot be inspected safely.",
+    );
+  } finally {
+    if (inspection?.open) inspection.close();
+    image.fill(0);
+  }
+}
+
+function validateMigrationPermitRecord(
+  record: AgentHostMigrationPermitRecord,
+  resolvedPath: string,
+  inspection: ExistingDatabaseInspection,
+): void {
+  if (
+    record.resolvedPath !== resolvedPath ||
+    record.canonicalPath !== inspection.canonicalPath ||
+    record.sourceSchemaVersion !== inspection.sourceSchemaVersion ||
+    record.byteCount !== inspection.identity.byteCount ||
+    record.sha256 !== inspection.identity.sha256 ||
+    !sameDatabaseFileState(record.state, inspection.state) ||
+    !sameDatabaseSidecarState(
+      record.sidecars,
+      inspectOfflineDatabaseSidecars(resolvedPath),
+    ) ||
+    !sameDatabaseFileState(
+      record.ariStoreState,
+      inspectSingleLinkFileState(record.ariStorePath),
+    )
+  ) {
+    throw migrationPreflightRequired();
+  }
+  try {
+    assertMigrationPathTopology(resolvedPath);
+    assertMigrationPathTopology(record.ariStorePath);
+    assertOfflineMaintenanceLockOwned(
+      record.maintenanceLock,
+      resolvedPath,
+    );
+    assertOfflineMaintenanceLockOwned(
+      record.ariStoreMaintenanceLock,
+      record.ariStorePath,
+    );
+  } catch {
+    throw migrationPreflightRequired();
+  }
+}
+
+function claimMigrationPermit(
+  permit: AgentHostMigrationPermit | undefined,
+  resolvedPath: string,
+): AgentHostMigrationPermitRecord | undefined {
+  if (permit === undefined) return undefined;
+  if (!permit || typeof permit !== "object") {
+    throw migrationPreflightRequired();
+  }
+  const record = migrationPermits.get(permit);
+  migrationPermits.delete(permit);
+  if (!record || record.resolvedPath !== resolvedPath) {
+    throw migrationPreflightRequired();
+  }
+  try {
+    assertMigrationPathTopology(resolvedPath);
+    assertMigrationPathTopology(record.ariStorePath);
+    assertOfflineMaintenanceLockOwned(
+      record.maintenanceLock,
+      resolvedPath,
+    );
+    assertOfflineMaintenanceLockOwned(
+      record.ariStoreMaintenanceLock,
+      record.ariStorePath,
+    );
+    if (
+      !sameDatabaseFileState(
+        record.ariStoreState,
+        inspectSingleLinkFileState(record.ariStorePath),
+      )
+    ) {
+      throw migrationPreflightRequired();
+    }
+    return record;
+  } catch {
+    throw migrationPreflightRequired();
+  }
+}
+
+function migrationPreflightRequired(): AgentHostError {
+  return new AgentHostError(
+    "migration_preflight_required",
+    "A coordinated migration preflight is required before upgrading the Host database.",
+    409,
+  );
+}
+
+function isUncOrDeviceNamespacePath(filePath: string): boolean {
+  const windowsPath = filePath.replaceAll("/", "\\");
+  return (
+    windowsPath.startsWith("\\\\") ||
+    windowsPath.startsWith("\\?\\") ||
+    windowsPath.startsWith("\\.\\")
+  );
+}
+
+function sameLexicalPath(left: string, right: string): boolean {
+  const normalize = (value: string) =>
+    path.normalize(value).replace(/[\\/]+$/u, "");
+  const normalizedLeft = normalize(left);
+  const normalizedRight = normalize(right);
+  return process.platform === "win32"
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+function isPathMetadataAccessDenied(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    ["EACCES", "EPERM"].includes(
+      String((error as NodeJS.ErrnoException).code),
+    )
+  );
+}
+
+function sameMigrationIdentity(
+  left: { byteCount: number; sha256: string },
+  right: { byteCount: number; sha256: string },
+): boolean {
+  return left.byteCount === right.byteCount && left.sha256 === right.sha256;
+}
+
+interface DatabaseFileState {
+  dev: bigint;
+  ino: bigint;
+  nlink: bigint;
+  mode: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+type OptionalDatabaseSidecarState =
+  | { exists: false }
+  | { exists: true; state: DatabaseFileState };
+
+interface DatabaseSidecarState {
+  wal: OptionalDatabaseSidecarState;
+  shm: OptionalDatabaseSidecarState;
+  journal: OptionalDatabaseSidecarState;
+}
+
+function databaseFileState(state: DatabaseFileState): DatabaseFileState {
+  return {
+    dev: state.dev,
+    ino: state.ino,
+    nlink: state.nlink,
+    mode: state.mode,
+    size: state.size,
+    mtimeNs: state.mtimeNs,
+    ctimeNs: state.ctimeNs,
+  };
+}
+
+function inspectSingleLinkFileState(filePath: string): DatabaseFileState {
+  let state;
+  try {
+    state = statSync(filePath, { bigint: true });
+  } catch {
+    throw migrationPreflightRequired();
+  }
+  if (!state.isFile() || state.nlink !== 1n || state.size < 1n) {
+    throw migrationPreflightRequired();
+  }
+  return databaseFileState(state);
+}
+
+function sameDatabaseFileState(
+  left: DatabaseFileState,
+  right: DatabaseFileState,
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.nlink === right.nlink &&
+    left.mode === right.mode &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function inspectOfflineDatabaseSidecars(
+  databasePath: string,
+): DatabaseSidecarState {
+  return {
+    wal: inspectOfflineDatabaseSidecar(`${databasePath}-wal`),
+    shm: inspectOfflineDatabaseSidecar(`${databasePath}-shm`),
+    journal: inspectOfflineDatabaseSidecar(`${databasePath}-journal`),
+  };
+}
+
+function inspectOfflineDatabaseSidecar(
+  sidecarPath: string,
+): OptionalDatabaseSidecarState {
+  let before;
+  try {
+    before = statSync(sidecarPath, { bigint: true });
+  } catch (error) {
+    if (isMissingFileError(error)) return { exists: false };
+    throw migrationPreflightRequired();
+  }
+  if (!before.isFile() || before.nlink !== 1n || before.size !== 0n) {
+    throw migrationPreflightRequired();
+  }
+  let after;
+  try {
+    after = statSync(sidecarPath, { bigint: true });
+  } catch {
+    throw migrationPreflightRequired();
+  }
+  if (!sameDatabaseFileState(before, after)) {
+    throw migrationPreflightRequired();
+  }
+  return { exists: true, state: databaseFileState(after) };
+}
+
+function sameDatabaseSidecarState(
+  left: DatabaseSidecarState,
+  right: DatabaseSidecarState,
+): boolean {
+  return (
+    sameOptionalDatabaseSidecarState(left.wal, right.wal) &&
+    sameOptionalDatabaseSidecarState(left.shm, right.shm) &&
+    sameOptionalDatabaseSidecarState(left.journal, right.journal)
+  );
+}
+
+function sameOptionalDatabaseSidecarState(
+  left: OptionalDatabaseSidecarState,
+  right: OptionalDatabaseSidecarState,
+): boolean {
+  if (left.exists !== right.exists) return false;
+  if (!left.exists || !right.exists) return true;
+  return sameDatabaseFileState(left.state, right.state);
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    (error as NodeJS.ErrnoException).code === "ENOENT"
+  );
+}
+
+function fileIdentity(filePath: string): {
+  byteCount: number;
+  sha256: string;
+} {
+  const descriptor = openSync(filePath, "r");
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  let byteCount = 0;
+  try {
+    for (;;) {
+      const bytesRead = readSync(
+        descriptor,
+        buffer,
+        0,
+        buffer.byteLength,
+        null,
+      );
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      byteCount += bytesRead;
+    }
+  } finally {
+    buffer.fill(0);
+    closeSync(descriptor);
+  }
+  if (statSync(filePath).size !== byteCount) {
+    throw new AgentHostIntegrityError(
+      "The pre-migration backup changed while its identity was calculated.",
+    );
+  }
+  return {
+    byteCount,
+    sha256: hash.digest("hex"),
+  };
+}
+
+function verifiedBackupIdentity(
+  identityPath: string,
+  backupPath: string,
+  sourcePath: string,
+  sourceVersion: number,
+  targetVersion: number,
+): boolean {
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(
+      readFileSync(identityPath, "utf8"),
+    );
+  } catch {
+    return false;
+  }
+  if (
+    !candidate ||
+    typeof candidate !== "object" ||
+    Array.isArray(candidate) ||
+    Object.keys(candidate).length !== 7
+  ) {
+    return false;
+  }
+  const identity = candidate as Record<string, unknown>;
+  if (
+    identity.schemaVersion !== 1 ||
+    identity.sourceVersion !== sourceVersion ||
+    identity.targetVersion !== targetVersion ||
+    typeof identity.sourceByteCount !== "number" ||
+    !Number.isSafeInteger(identity.sourceByteCount) ||
+    identity.sourceByteCount < 1 ||
+    typeof identity.sourceSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(identity.sourceSha256) ||
+    typeof identity.backupByteCount !== "number" ||
+    !Number.isSafeInteger(identity.backupByteCount) ||
+    identity.backupByteCount < 1 ||
+    typeof identity.backupSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(identity.backupSha256)
+  ) {
+    return false;
+  }
+  const source = fileIdentity(sourcePath);
+  const backup = fileIdentity(backupPath);
+  return (
+    source.byteCount === identity.sourceByteCount &&
+    source.sha256 === identity.sourceSha256 &&
+    backup.byteCount === identity.backupByteCount &&
+    backup.sha256 === identity.backupSha256
+  );
+}
+
 function prepareJsonMigration(sourceText: string) {
   let value: unknown;
   try {
@@ -2505,8 +7724,8 @@ function prepareJsonMigration(sourceText: string) {
     throw new AgentHostIntegrityError("The JSON migration source must be an object.");
   }
   const root = value as Record<string, unknown>;
-  if (root.version !== 3) {
-    throw new AgentHostIntegrityError("Only validated Ari JSON schema version 3 can be imported.");
+  if (root.version !== 4) {
+    throw new AgentHostIntegrityError("Only validated Ari JSON schema version 4 can be imported.");
   }
   const requiredCollections = [
     "projects",
@@ -2518,6 +7737,7 @@ function prepareJsonMigration(sourceText: string) {
     "usageEntries",
     "providerStatuses",
     "providerConnections",
+    "forgeConnections",
     "modelProfiles",
     "runtimeProfiles",
     "agentDefinitions",
@@ -2528,12 +7748,12 @@ function prepareJsonMigration(sourceText: string) {
   for (const collection of requiredCollections) {
     if (!Array.isArray(root[collection])) {
       throw new AgentHostIntegrityError(
-        `Ari JSON v3 collection '${collection}' is missing or invalid.`,
+        `Ari JSON v4 collection '${collection}' is missing or invalid.`,
       );
     }
   }
   if (!root.settings || typeof root.settings !== "object" || Array.isArray(root.settings)) {
-    throw new AgentHostIntegrityError("Ari JSON v3 settings are missing or invalid.");
+    throw new AgentHostIntegrityError("Ari JSON v4 settings are missing or invalid.");
   }
   const snapshot = canonicalJson(root);
   const collectionCounts: Record<string, number> = {};
@@ -2573,7 +7793,7 @@ function prepareJsonMigration(sourceText: string) {
     snapshot,
     records,
     summary: {
-      sourceVersion: 3,
+      sourceVersion: 4,
       sourceHash: hash,
       importedHash: hash,
       sourceSizeBytes: Buffer.byteLength(sourceText, "utf8"),

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 
 import type { WorkspaceBinding } from "@/core/registry";
 import type { AriJsonStore } from "../store";
@@ -13,6 +14,20 @@ const DOWNLOAD_LIMIT = 50 * 1024 * 1024;
 const SEARCH_FILE_LIMIT = 500;
 const SEARCH_RESULT_LIMIT = 100;
 const TREE_PAGE_LIMIT = 200;
+const RUNTIME_WORKSPACE_IDENTIFIER =
+  /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const MANAGED_RUNTIME_WORKSPACE_CLAIM_TOKEN = Symbol(
+  "managed-runtime-workspace-claim",
+);
+const MANAGED_RUNTIME_WORKSPACE_INPUT_KEYS = new Set([
+  "workspaceId",
+  "revision",
+  "projectId",
+]);
+const GIT_REPOSITORY_WORKSPACE_INPUT_KEYS = new Set([
+  ...MANAGED_RUNTIME_WORKSPACE_INPUT_KEYS,
+  "relativePath",
+]);
 
 export type PreviewKind = "text" | "markdown" | "json" | "image" | "pdf" | "unsupported";
 
@@ -24,6 +39,7 @@ export interface PublicWorkspaceBinding {
   access: WorkspaceBinding["access"];
   status: WorkspaceBinding["status"];
   enabled: boolean;
+  managedBy: WorkspaceBinding["managedBy"];
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -62,6 +78,67 @@ export class WorkspaceHttpError extends Error {
   }
 }
 
+export interface ManagedRuntimeWorkspaceRequest {
+  workspaceId: string;
+  revision: number;
+  projectId: string;
+}
+
+export interface GitRepositoryWorkspaceRequest
+  extends ManagedRuntimeWorkspaceRequest {
+  relativePath: string;
+}
+
+/**
+ * Server-only, one-shot access to a verified managed workspace root.
+ *
+ * The raw path lives only in a private field and is omitted from JSON, object
+ * spread and Node inspection. Runtime dispatch must take it once and pass it
+ * directly to the Host stage boundary without logging or returning it.
+ */
+export class ManagedRuntimeWorkspaceClaim {
+  #canonicalRoot: string | undefined;
+
+  constructor(
+    token: typeof MANAGED_RUNTIME_WORKSPACE_CLAIM_TOKEN,
+    canonicalRoot: string,
+  ) {
+    if (
+      token !== MANAGED_RUNTIME_WORKSPACE_CLAIM_TOKEN ||
+      typeof canonicalRoot !== "string" ||
+      !path.isAbsolute(canonicalRoot)
+    ) {
+      throw managedRuntimeWorkspaceError();
+    }
+    this.#canonicalRoot = canonicalRoot;
+  }
+
+  takeCanonicalRoot(): string {
+    const canonicalRoot = this.#canonicalRoot;
+    if (!canonicalRoot) {
+      throw new StoreConflictError(
+        "The managed Runtime workspace claim is no longer available.",
+      );
+    }
+    this.#canonicalRoot = undefined;
+    return canonicalRoot;
+  }
+
+  toJSON(): {
+    kind: "managed-runtime-workspace-claim";
+    available: boolean;
+  } {
+    return {
+      kind: "managed-runtime-workspace-claim",
+      available: this.#canonicalRoot !== undefined,
+    };
+  }
+
+  [inspect.custom](): ReturnType<ManagedRuntimeWorkspaceClaim["toJSON"]> {
+    return this.toJSON();
+  }
+}
+
 export interface WorkspaceBackend {
   list(projectId?: string): Promise<PublicWorkspaceBinding[]>;
   bindProject(input: {
@@ -88,15 +165,24 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
     private readonly store: AriJsonStore,
     options: { workspaceRoot?: string } = {},
   ) {
+    const configuredRoot =
+      options.workspaceRoot ??
+      (process.env.ARI_WORKSPACE_ROOT?.trim() ||
+        path.join(os.homedir(), ".ari", "workspaces"));
     this.configuredRoot = path.resolve(
-      options.workspaceRoot ?? (process.env.ARI_WORKSPACE_ROOT?.trim() || path.join(os.homedir(), ".ari", "workspaces")),
+      /*turbopackIgnore: true*/ configuredRoot,
     );
   }
 
   async list(projectId?: string): Promise<PublicWorkspaceBinding[]> {
     const registry = await this.store.registrySnapshot();
     return registry.workspaceBindings
-      .filter((item) => item.enabled && (!projectId || item.projectId === projectId))
+      .filter(
+        (item) =>
+          item.enabled &&
+          !item.userDisabled &&
+          (!projectId || item.projectId === projectId),
+      )
       .map(toPublicWorkspaceBinding)
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
@@ -283,6 +369,126 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
     return results;
   }
 
+  /**
+   * Resolves only an exact, current managed binding for Host Runtime staging.
+   * This is intentionally absent from the public WorkspaceBackend interface.
+   */
+  async resolveManagedRuntimeWorkspace(
+    input: ManagedRuntimeWorkspaceRequest,
+  ): Promise<ManagedRuntimeWorkspaceClaim> {
+    const request = parseManagedRuntimeWorkspaceRequest(input);
+    const registry = await this.store.registrySnapshot();
+    const binding = registry.workspaceBindings.find(
+      (item) => item.id === request.workspaceId,
+    );
+    if (
+      !binding ||
+      binding.revision !== request.revision ||
+      binding.projectId !== request.projectId ||
+      !binding.enabled ||
+      binding.userDisabled ||
+      binding.status !== "ready" ||
+      binding.kind !== "managed" ||
+      binding.managedBy !== "system" ||
+      !path.isAbsolute(binding.rootPath)
+    ) {
+      throw managedRuntimeWorkspaceError();
+    }
+
+    let canonicalManagedRoot: string;
+    let canonicalBindingRoot: string;
+    try {
+      [canonicalManagedRoot, canonicalBindingRoot] = await Promise.all([
+        realpath(this.configuredRoot),
+        realpath(binding.rootPath),
+      ]);
+      const [managedRootInfo, bindingRootInfo] = await Promise.all([
+        stat(canonicalManagedRoot),
+        stat(canonicalBindingRoot),
+      ]);
+      if (!managedRootInfo.isDirectory() || !bindingRootInfo.isDirectory()) {
+        throw managedRuntimeWorkspaceError();
+      }
+    } catch {
+      throw managedRuntimeWorkspaceError();
+    }
+
+    const relative = path.relative(
+      canonicalManagedRoot,
+      canonicalBindingRoot,
+    );
+    const expectedRelative = path.join("projects", request.projectId);
+    if (
+      relative === "" ||
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative) ||
+      runtimePathComparisonKey(relative) !==
+        runtimePathComparisonKey(expectedRelative)
+    ) {
+      throw managedRuntimeWorkspaceError();
+    }
+
+    return new ManagedRuntimeWorkspaceClaim(
+      MANAGED_RUNTIME_WORKSPACE_CLAIM_TOKEN,
+      canonicalBindingRoot,
+    );
+  }
+
+  /**
+   * Resolves one user-selected workspace-relative repository for the private
+   * Host Git push stage. The browser supplies only binding identity and a
+   * safe relative path; the absolute path remains inside this one-shot claim.
+   */
+  async resolveGitRepositoryWorkspace(
+    input: GitRepositoryWorkspaceRequest,
+  ): Promise<ManagedRuntimeWorkspaceClaim> {
+    const request = parseGitRepositoryWorkspaceRequest(input);
+    const registry = await this.store.registrySnapshot();
+    const binding = registry.workspaceBindings.find(
+      (item) => item.id === request.workspaceId,
+    );
+    if (
+      !binding ||
+      binding.revision !== request.revision ||
+      binding.projectId !== request.projectId ||
+      !binding.enabled ||
+      binding.userDisabled ||
+      binding.status !== "ready" ||
+      !["managed", "linked-folder", "git-worktree"].includes(
+        binding.kind,
+      ) ||
+      !path.isAbsolute(binding.rootPath)
+    ) {
+      throw managedRuntimeWorkspaceError();
+    }
+    let canonicalRoot: string;
+    let canonicalRepository: string;
+    try {
+      canonicalRoot = await realpath(binding.rootPath);
+      canonicalRepository = await realpath(
+        path.join(
+          canonicalRoot,
+          ...request.relativePath.split("/").filter(Boolean),
+        ),
+      );
+      assertInside(canonicalRoot, canonicalRepository);
+      if (!(await stat(canonicalRepository)).isDirectory()) {
+        throw managedRuntimeWorkspaceError();
+      }
+      if (binding.kind === "managed") {
+        const canonicalManagedRoot = await realpath(this.configuredRoot);
+        assertInside(canonicalManagedRoot, canonicalRoot);
+      }
+    } catch {
+      throw managedRuntimeWorkspaceError();
+    }
+    return new ManagedRuntimeWorkspaceClaim(
+      MANAGED_RUNTIME_WORKSPACE_CLAIM_TOKEN,
+      canonicalRepository,
+    );
+  }
+
   private async ensureManagedRoot() {
     await mkdir(this.configuredRoot, { recursive: true });
     const root = await realpath(this.configuredRoot);
@@ -337,7 +543,7 @@ export function validateRelativePath(value: string) {
   return segments.join("/");
 }
 
-function toPublicWorkspaceBinding(binding: WorkspaceBinding): PublicWorkspaceBinding {
+export function toPublicWorkspaceBinding(binding: WorkspaceBinding): PublicWorkspaceBinding {
   return {
     id: binding.id,
     projectId: binding.projectId,
@@ -345,7 +551,8 @@ function toPublicWorkspaceBinding(binding: WorkspaceBinding): PublicWorkspaceBin
     kind: binding.kind,
     access: binding.access,
     status: binding.status,
-    enabled: binding.enabled,
+    enabled: binding.enabled && !binding.userDisabled,
+    managedBy: binding.managedBy,
     revision: binding.revision,
     createdAt: binding.createdAt,
     updatedAt: binding.updatedAt,
@@ -376,6 +583,87 @@ function assertInside(root: string, candidate: string) {
   if (relative.startsWith("..") || path.isAbsolute(relative)) {
     throw new WorkspaceHttpError(403, "The requested workspace path is outside the allowed root.");
   }
+}
+
+function parseManagedRuntimeWorkspaceRequest(
+  value: unknown,
+): ManagedRuntimeWorkspaceRequest {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !==
+      MANAGED_RUNTIME_WORKSPACE_INPUT_KEYS.size ||
+    Object.keys(value).some(
+      (key) => !MANAGED_RUNTIME_WORKSPACE_INPUT_KEYS.has(key),
+    )
+  ) {
+    throw managedRuntimeWorkspaceError();
+  }
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.workspaceId !== "string" ||
+    !RUNTIME_WORKSPACE_IDENTIFIER.test(candidate.workspaceId) ||
+    typeof candidate.projectId !== "string" ||
+    !RUNTIME_WORKSPACE_IDENTIFIER.test(candidate.projectId) ||
+    typeof candidate.revision !== "number" ||
+    !Number.isSafeInteger(candidate.revision) ||
+    candidate.revision < 1
+  ) {
+    throw managedRuntimeWorkspaceError();
+  }
+  return {
+    workspaceId: candidate.workspaceId,
+    revision: candidate.revision,
+    projectId: candidate.projectId,
+  };
+}
+
+function parseGitRepositoryWorkspaceRequest(
+  value: unknown,
+): GitRepositoryWorkspaceRequest {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !==
+      GIT_REPOSITORY_WORKSPACE_INPUT_KEYS.size ||
+    Object.keys(value).some(
+      (key) => !GIT_REPOSITORY_WORKSPACE_INPUT_KEYS.has(key),
+    )
+  ) {
+    throw managedRuntimeWorkspaceError();
+  }
+  const candidate = value as Record<string, unknown>;
+  const request = parseManagedRuntimeWorkspaceRequest({
+    workspaceId: candidate.workspaceId,
+    revision: candidate.revision,
+    projectId: candidate.projectId,
+  });
+  if (typeof candidate.relativePath !== "string") {
+    throw managedRuntimeWorkspaceError();
+  }
+  try {
+    return {
+      ...request,
+      relativePath: validateRelativePath(candidate.relativePath),
+    };
+  } catch {
+    throw managedRuntimeWorkspaceError();
+  }
+}
+
+function runtimePathComparisonKey(value: string): string {
+  const normalized = path.normalize(value);
+  return process.platform === "win32"
+    ? normalized.toLocaleLowerCase("en-US")
+    : normalized;
+}
+
+function managedRuntimeWorkspaceError(): StoreConflictError {
+  return new StoreConflictError(
+    "The managed Runtime workspace binding could not be authorized.",
+  );
 }
 
 function joinRelative(parent: string, name: string) {

@@ -78,6 +78,9 @@ describe("provider connection discovery", () => {
       "b200/minimax-m3",
       "b200/qwen-3.6-27b",
     ]);
+    expect(result.models.every((model) =>
+      model.capabilities.includes("chat") && model.capabilities.includes("json"),
+    )).toBe(true);
     expect(result.excludedModels).toEqual([
       expect.objectContaining({ modelId: "b200/bge-m3", category: "embedding" }),
       expect.objectContaining({ modelId: "b200/jina-v4-retrieval", category: "embedding" }),

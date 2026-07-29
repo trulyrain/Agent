@@ -134,6 +134,14 @@ AC-01C의 서버 내부 구현은 `WorkspaceBackend` 뒤의 임시 bootstrap ada
 
 목표: Codex, Gemini CLI, Antigravity/custom Agent를 독립 terminal에서 지속 실행하고 Web에서 재연결한다.
 
+**AC-03B Host-owned Shell Terminal은 2026-07-25 완료했다.** AC-03A의
+비대화형 Codex JSONL Runtime을 보존하면서 protocol v3/schema v6, private
+workspace staging, durable TerminalSession/controller journal, framed output,
+Host RPC/Gateway와 xterm attach surface를 정식 승격했다. 설치형
+`ARI2TERM0`/`ARTM` Broker에서 ConPTY/Job, 2세션 병렬, 동일 PID warm attach,
+secret redaction, restart respawn 0, terminate와 Host crash orphan 0을 실제
+검증했다. 상세 evidence는 `ac03b-shell-terminal-execution-spec.md`를 따른다.
+
 순서:
 
 1. shell terminal
@@ -226,7 +234,7 @@ AC-01C의 서버 내부 구현은 `WorkspaceBackend` 뒤의 임시 bootstrap ada
 
 첫 기준 Run:
 
-- local LLM researcher
+- 등록된 Research Agent provider(All4land 또는 실제 local-only provider)
 - Codex coding Agent
 - verifier
 - 별도 terminal/worktree

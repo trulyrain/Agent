@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { apiError } from "@/server/http";
+import { toPublicProject } from "@/server/public-projection";
 import { ariRuntime, resolveSensitivity } from "@/server/runtime";
 
 export const runtime = "nodejs";
@@ -38,7 +39,10 @@ export async function PATCH(
         ? { pinnedAt: input.pinned ? new Date().toISOString() : undefined }
         : {}),
     });
-    return NextResponse.json({ project }, { headers: { "cache-control": "no-store" } });
+    return NextResponse.json(
+      { project: toPublicProject(project) },
+      { headers: { "cache-control": "no-store" } },
+    );
   } catch (error) {
     return apiError(error);
   }

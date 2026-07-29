@@ -49,10 +49,16 @@ export function apiError(error: unknown) {
     );
   }
   if (error instanceof ProviderError) {
-    const status = error.code === "aborted" ? 504 : error.retryable || error.code === "not_ready" || error.code === "circuit_open" ? 503 : 502;
+    const status = error.code === "aborted" ? 499 : error.retryable || error.code === "not_ready" || error.code === "circuit_open" ? 503 : 502;
     return NextResponse.json(
       { error: redactText(error.message).slice(0, 800), provider: error.provider, code: error.code },
       { status },
+    );
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return NextResponse.json(
+      { error: "응답 생성을 중지했습니다.", code: "aborted" },
+      { status: 499 },
     );
   }
   const message = error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";

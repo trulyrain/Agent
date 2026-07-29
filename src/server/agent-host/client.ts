@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 
+import { z } from "zod";
+
 import {
   AGENT_HOST_PROTOCOL_VERSION,
+  agentHostSafeHealthSchema,
+  outboxAckParamsSchema,
+  outboxAckResultSchema,
+  outboxListParamsSchema,
+  outboxListResultSchema,
   rpcResponseSchema,
   runtimeSessionCancelParamsSchema,
   runtimeSessionCancelResultSchema,
@@ -11,7 +18,19 @@ import {
   runtimeSessionOutputResultSchema,
   runtimeSessionStartParamsSchema,
   runtimeSessionStartResultSchema,
+  runtimeTerminalAckParamsSchema,
+  runtimeTerminalAckResultSchema,
+  runtimeTerminalClaimDueParamsSchema,
+  runtimeTerminalClaimDueResultSchema,
+  runtimeTerminalConsumerStatusParamsSchema,
+  runtimeTerminalConsumerStatusResultSchema,
+  runtimeTerminalDeferParamsSchema,
+  runtimeTerminalDeferResultSchema,
   type AgentHostSafeHealth,
+  type OutboxAckParams,
+  type OutboxAckResult,
+  type OutboxListParams,
+  type OutboxListResult,
   type RpcMethod,
   type RuntimeSessionCancelParams,
   type RuntimeSessionCancelResult,
@@ -21,9 +40,283 @@ import {
   type RuntimeSessionOutputResult,
   type RuntimeSessionStartParams,
   type RuntimeSessionStartResultDto,
+  type RuntimeTerminalAckParams,
+  type RuntimeTerminalAckResult,
+  type RuntimeTerminalClaimDueParams,
+  type RuntimeTerminalClaimDueResult,
+  type RuntimeTerminalConsumerStatusParams,
+  type RuntimeTerminalConsumerStatusResult,
+  type RuntimeTerminalDeferParams,
+  type RuntimeTerminalDeferResult,
 } from "@/agent-host/protocol";
+import { payloadHash, sha256 } from "@/agent-host/canonical";
+import {
+  encodeRuntimeStageEnvelope,
+  RUNTIME_STAGE_CONTENT_TYPE,
+  RUNTIME_STAGE_ENDPOINT,
+} from "@/agent-host/runtime/stage-envelope";
+import {
+  runtimeStageDiscardParamsSchema,
+  runtimeStageDiscardResultSchema,
+  runtimeStageMetadataSchema,
+  runtimeStageResultSchema,
+  type RuntimeStageDiscardParams,
+  type RuntimeStageDiscardResult,
+  type RuntimeStageMetadata,
+  type RuntimeStageResult,
+} from "@/agent-host/runtime/stage-coordinator";
+import {
+  TERMINAL_SESSION_PROTOCOL_VERSION,
+  terminalSessionAttachParamsSchema,
+  terminalSessionAttachResultSchema,
+  terminalSessionCreateParamsSchema,
+  terminalSessionCreateResultSchema,
+  terminalSessionDetachParamsSchema,
+  terminalSessionDetachResultSchema,
+  terminalSessionGetParamsSchema,
+  terminalSessionGetResultSchema,
+  terminalSessionInputResultSchema,
+  terminalSessionListParamsSchema,
+  terminalSessionListResultSchema,
+  terminalSessionResizeParamsSchema,
+  terminalSessionResizeResultSchema,
+  terminalSessionSignalParamsSchema,
+  terminalSessionSignalResultSchema,
+  terminalSessionTerminateParamsSchema,
+  terminalSessionTerminateResultSchema,
+  terminalSessionTransientInputParamsSchema,
+  terminalStatusParamsSchema,
+  terminalStatusResultSchema,
+  type TerminalSessionAttachResult,
+  type TerminalSessionCreateParams,
+  type TerminalSessionResizeParams,
+  type TerminalSessionSignalParams,
+  type TerminalSessionTerminateParams,
+  type TerminalSessionTransientInputParams,
+} from "@/agent-host/terminal/terminal-protocol";
+import {
+  encodeTerminalStageEnvelope,
+  TERMINAL_STAGE_CONTENT_TYPE,
+  TERMINAL_STAGE_ENDPOINT,
+  terminalStageDiscardParamsSchema,
+  terminalStageDiscardResultSchema,
+  terminalStageResultSchema,
+  type TerminalStageDiscardParams,
+  type TerminalStageDiscardResult,
+  type TerminalStageResult,
+} from "@/agent-host/terminal/terminal-stage-envelope";
+import type { SafeTerminalLaunchSpec } from "@/agent-host/terminal/terminal-supervisor";
+import {
+  artifactCaptureParamsSchema,
+  artifactCaptureResultSchema,
+  repositoryRegisterParamsSchema,
+  repositoryRegisterResultSchema,
+  worktreeCreateParamsSchema,
+  worktreeCreateResultSchema,
+  worktreeGetParamsSchema,
+  worktreeGetResultSchema,
+  worktreeMaterializeParamsSchema,
+  worktreeMaterializeResultSchema,
+  type ArtifactCaptureParams,
+  type ArtifactCaptureResult,
+  type RepositoryRegisterParams,
+  type RepositoryRegisterResult,
+  type WorktreeCreateParams,
+  type WorktreeCreateResult,
+  type WorktreeGetParams,
+  type WorktreeGetResult,
+  type WorktreeMaterializeParams,
+  type WorktreeMaterializeResult,
+} from "@/agent-host/workspace/git-protocol";
+import {
+  GIT_EDIT_STAGE_CONTENT_TYPE,
+  GIT_EDIT_STAGE_ENDPOINT,
+  gitEditStageParamsSchema,
+  gitEditStageResultSchema,
+  type GitEditStageParams,
+  type GitEditStageResult,
+} from "@/agent-host/workspace/git-edit-stage";
+import {
+  GIT_REPOSITORY_STAGE_CONTENT_TYPE,
+  GIT_REPOSITORY_STAGE_ENDPOINT,
+  gitRepositoryStageParamsSchema,
+  gitRepositoryStageResultSchema,
+  type GitRepositoryStageResult,
+} from "@/agent-host/workspace/git-repository-stage";
+import {
+  orchestrationCommandParamsSchema,
+  orchestrationSnapshotParamsSchema,
+  orchestrationThreadHistoryParamsSchema,
+  type OrchestrationHostCommand,
+} from "@/agent-host/orchestration/orchestration-host-protocol";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@/agent-host/orchestration/orchestration-protocol-v1";
+import {
+  forgeActionExecuteParamsSchema,
+  forgeActionExecuteResultSchema,
+  forgeActionGetParamsSchema,
+  forgeActionGetResultSchema,
+  type ForgeActionExecuteParams,
+  type ForgeActionExecuteResult,
+  type ForgeActionGetParams,
+  type ForgeActionGetResult,
+} from "@/agent-host/forge/forge-host-protocol";
+import {
+  GIT_PUSH_STAGE_CONTENT_TYPE,
+  GIT_PUSH_STAGE_ENDPOINT,
+  gitPushStageParamsSchema,
+  gitPushStageResultSchema,
+  type GitPushStageParams,
+  type GitPushStageResult,
+} from "@/agent-host/forge/git-push-stage";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+const internalStageResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: runtimeStageResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalGitStageResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: gitRepositoryStageResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalGitEditStageResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: gitEditStageResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalGitPushStageResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: gitPushStageResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalStageDiscardResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: runtimeStageDiscardResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalTerminalStageResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: terminalStageResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+const internalTerminalStageDiscardResponseSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: terminalStageDiscardResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(false),
+      error: z
+        .object({
+          code: z.string().trim().min(1).max(160),
+          message: z.string().trim().min(1).max(1_000),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
 
 export class AgentHostClientError extends Error {
   constructor(
@@ -65,7 +358,18 @@ export class AgentHostClient {
 
   async health(): Promise<AgentHostSafeHealth> {
     const response = await this.request("/health", { method: "GET" });
-    return (await response.json()) as AgentHostSafeHealth;
+    let candidate: unknown;
+    try {
+      candidate = await response.json();
+    } catch (error) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a non-JSON health response.",
+        502,
+        { cause: error },
+      );
+    }
+    return parseHostResult(agentHostSafeHealthSchema, candidate);
   }
 
   async rpc<T>(
@@ -108,13 +412,24 @@ export class AgentHostClient {
       );
     }
     const payload = parsed.data;
-    if (!payload.ok) {
-      throw new AgentHostClientError(payload.error.code, payload.error.message, response.status);
-    }
     if (payload.requestId !== requestId) {
       throw new AgentHostClientError("protocol_error", "Agent Host response request ID did not match.");
     }
-    return payload.result as T;
+    if (payload.ok !== response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host HTTP status did not match its RPC response envelope.",
+        502,
+      );
+    }
+    if (!payload.ok) {
+      throw new AgentHostClientError(payload.error.code, payload.error.message, response.status);
+    }
+    const result =
+      method === "host.status"
+        ? parseHostResult(agentHostSafeHealthSchema, payload.result)
+        : payload.result;
+    return result as T;
   }
 
   async startRuntimeSession(
@@ -128,6 +443,512 @@ export class AgentHostClient {
       idempotencyKey,
     );
     return parseHostResult(runtimeSessionStartResultSchema, result);
+  }
+
+  /**
+   * Sends a private, bounded binary hand-off directly to Agent Host.
+   *
+   * The returned wire Buffer is zeroized on every path. The caller retains
+   * ownership of promptBytes and should zeroize its own buffer after the
+   * complete Store → stage → start control-plane operation settles.
+   */
+  async stageRuntimeSession(
+    metadata: RuntimeStageMetadata,
+    promptBytes: Uint8Array,
+  ): Promise<RuntimeStageResult> {
+    const metadataSnapshot = runtimeStageMetadataSnapshot(metadata);
+    const envelope = encodeRuntimeStageEnvelope(
+      metadataSnapshot,
+      promptBytes,
+    );
+    try {
+      const body = runtimeStageRequestBody(envelope);
+      const response = await this.request(RUNTIME_STAGE_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": RUNTIME_STAGE_CONTENT_TYPE,
+          "Content-Length": String(envelope.byteLength),
+        },
+        body,
+      });
+      let candidate: unknown;
+      try {
+        candidate = await response.json();
+      } catch (error) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned a non-JSON Runtime stage response.",
+          response.status,
+          { cause: error },
+        );
+      }
+      const parsed = internalStageResponseSchema.safeParse(candidate);
+      if (!parsed.success) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned an invalid Runtime stage response.",
+          response.status,
+        );
+      }
+      if (!parsed.data.ok) {
+        if (response.ok) {
+          throw new AgentHostClientError(
+            "protocol_error",
+            "Agent Host returned a Runtime stage error with a success status.",
+            response.status,
+          );
+        }
+        throw new AgentHostClientError(
+          parsed.data.error.code,
+          parsed.data.error.message,
+          response.status,
+        );
+      }
+      if (!response.ok) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned a successful Runtime stage payload with an error status.",
+          response.status,
+        );
+      }
+      assertRuntimeStageReceiptMatches(
+        parsed.data.result,
+        metadataSnapshot,
+      );
+      return parsed.data.result;
+    } finally {
+      envelope.fill(0);
+    }
+  }
+
+  async discardRuntimeStage(
+    params: RuntimeStageDiscardParams,
+  ): Promise<RuntimeStageDiscardResult> {
+    const input = parseClientInput(runtimeStageDiscardParamsSchema, params);
+    const response = await this.request(RUNTIME_STAGE_ENDPOINT, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    let candidate: unknown;
+    try {
+      candidate = await response.json();
+    } catch (error) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a non-JSON Runtime stage response.",
+        response.status,
+        { cause: error },
+      );
+    }
+    const parsed = internalStageDiscardResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid Runtime stage response.",
+        response.status,
+      );
+    }
+    if (!parsed.data.ok) {
+      if (response.ok) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned a Runtime stage error with a success status.",
+          response.status,
+        );
+      }
+      throw new AgentHostClientError(
+        parsed.data.error.code,
+        parsed.data.error.message,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a successful Runtime stage payload with an error status.",
+        response.status,
+      );
+    }
+    return parsed.data.result;
+  }
+
+  async stageTerminalWorkspace(
+    launch: SafeTerminalLaunchSpec,
+    workspacePath: string,
+  ): Promise<TerminalStageResult> {
+    const envelope = encodeTerminalStageEnvelope(launch, workspacePath);
+    try {
+      const response = await this.request(TERMINAL_STAGE_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": TERMINAL_STAGE_CONTENT_TYPE,
+          "Content-Length": String(envelope.byteLength),
+        },
+        body: runtimeStageRequestBody(envelope),
+      });
+      const candidate = await readInternalJsonResponse(
+        response,
+        "terminal stage",
+      );
+      const parsed =
+        internalTerminalStageResponseSchema.safeParse(candidate);
+      if (!parsed.success) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned an invalid terminal stage response.",
+          response.status,
+        );
+      }
+      if (!parsed.data.ok) {
+        if (response.ok) {
+          throw new AgentHostClientError(
+            "protocol_error",
+            "Agent Host returned a terminal stage error with a success status.",
+            response.status,
+          );
+        }
+        throw new AgentHostClientError(
+          parsed.data.error.code,
+          parsed.data.error.message,
+          response.status,
+        );
+      }
+      if (!response.ok) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned a successful terminal stage payload with an error status.",
+          response.status,
+        );
+      }
+      assertTerminalStageReceiptMatches(
+        parsed.data.result,
+        launch,
+        workspacePath,
+      );
+      return parsed.data.result;
+    } finally {
+      envelope.fill(0);
+    }
+  }
+
+  async discardTerminalStage(
+    params: TerminalStageDiscardParams,
+  ): Promise<TerminalStageDiscardResult> {
+    const input = parseClientInput(
+      terminalStageDiscardParamsSchema,
+      params,
+    );
+    const response = await this.request(TERMINAL_STAGE_ENDPOINT, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    const candidate = await readInternalJsonResponse(
+      response,
+      "terminal stage",
+    );
+    const parsed =
+      internalTerminalStageDiscardResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid terminal stage response.",
+        response.status,
+      );
+    }
+    if (!parsed.data.ok) {
+      if (response.ok) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned a terminal stage error with a success status.",
+          response.status,
+        );
+      }
+      throw new AgentHostClientError(
+        parsed.data.error.code,
+        parsed.data.error.message,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a successful terminal stage payload with an error status.",
+        response.status,
+      );
+    }
+    return parsed.data.result;
+  }
+
+  async stageGitRepository(input: {
+    registration: RepositoryRegisterParams;
+    repositoryPath: string;
+  }): Promise<GitRepositoryStageResult> {
+    const body = gitRepositoryStageParamsSchema.parse({
+      protocolVersion: input.registration.protocolVersion,
+      registration: input.registration,
+      repositoryPath: input.repositoryPath,
+    });
+    const response = await this.request(GIT_REPOSITORY_STAGE_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": GIT_REPOSITORY_STAGE_CONTENT_TYPE,
+      },
+      body: JSON.stringify(body),
+    });
+    const candidate = await readInternalJsonResponse(
+      response,
+      "Git repository stage",
+    );
+    const parsed = internalGitStageResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid Git repository stage response.",
+        response.status,
+      );
+    }
+    if (!parsed.data.ok) {
+      throw new AgentHostClientError(
+        parsed.data.error.code,
+        parsed.data.error.message,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a Git stage success payload with an error status.",
+        response.status,
+      );
+    }
+    return parsed.data.result;
+  }
+
+  async stageGitEdit(
+    input: GitEditStageParams,
+  ): Promise<GitEditStageResult> {
+    const body = gitEditStageParamsSchema.parse(input);
+    const response = await this.request(GIT_EDIT_STAGE_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": GIT_EDIT_STAGE_CONTENT_TYPE,
+      },
+      body: JSON.stringify(body),
+    });
+    const candidate = await readInternalJsonResponse(
+      response,
+      "Git edit stage",
+    );
+    const parsed =
+      internalGitEditStageResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid Git edit stage response.",
+        response.status,
+      );
+    }
+    if (!parsed.data.ok) {
+      throw new AgentHostClientError(
+        parsed.data.error.code,
+        parsed.data.error.message,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a Git edit stage success payload with an error status.",
+        response.status,
+      );
+    }
+    return parsed.data.result;
+  }
+
+  async stageForgeGitPush(
+    input: GitPushStageParams,
+  ): Promise<GitPushStageResult> {
+    const body = gitPushStageParamsSchema.parse(input);
+    const response = await this.request(GIT_PUSH_STAGE_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": GIT_PUSH_STAGE_CONTENT_TYPE,
+      },
+      body: JSON.stringify(body),
+    });
+    const candidate = await readInternalJsonResponse(
+      response,
+      "Forge Git push stage",
+    );
+    const parsed =
+      internalGitPushStageResponseSchema.safeParse(candidate);
+    if (!parsed.success) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid Forge Git push stage response.",
+        response.status,
+      );
+    }
+    if (!parsed.data.ok) {
+      throw new AgentHostClientError(
+        parsed.data.error.code,
+        parsed.data.error.message,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned a Forge Git push stage success payload with an error status.",
+        response.status,
+      );
+    }
+    return parsed.data.result;
+  }
+
+  async registerGitRepository(
+    params: RepositoryRegisterParams,
+  ): Promise<RepositoryRegisterResult> {
+    const input = parseClientInput(
+      repositoryRegisterParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "git.repository.register",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(repositoryRegisterResultSchema, result);
+  }
+
+  async createGitWorktree(
+    params: WorktreeCreateParams,
+  ): Promise<WorktreeCreateResult> {
+    const input = parseClientInput(worktreeCreateParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "git.worktree.create",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(worktreeCreateResultSchema, result);
+  }
+
+  async getGitWorktree(
+    params: WorktreeGetParams,
+  ): Promise<WorktreeGetResult> {
+    const input = parseClientInput(worktreeGetParamsSchema, params);
+    const result = await this.rpc<unknown>("git.worktree.get", input);
+    return parseHostResult(worktreeGetResultSchema, result);
+  }
+
+  async materializeGitWorktree(
+    params: WorktreeMaterializeParams,
+  ): Promise<WorktreeMaterializeResult> {
+    const input = parseClientInput(
+      worktreeMaterializeParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "git.worktree.materialize",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(
+      worktreeMaterializeResultSchema,
+      result,
+    );
+  }
+
+  async captureGitArtifact(
+    params: ArtifactCaptureParams,
+  ): Promise<ArtifactCaptureResult> {
+    const input = parseClientInput(artifactCaptureParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "git.artifact.capture",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(artifactCaptureResultSchema, result);
+  }
+
+  async executeForgeAction(
+    params: ForgeActionExecuteParams,
+  ): Promise<ForgeActionExecuteResult> {
+    const input = parseClientInput(
+      forgeActionExecuteParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "forge.action.execute",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(
+      forgeActionExecuteResultSchema,
+      result,
+    );
+  }
+
+  async getForgeAction(
+    params: ForgeActionGetParams,
+  ): Promise<ForgeActionGetResult> {
+    const input = parseClientInput(
+      forgeActionGetParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "forge.action.get",
+      input,
+    );
+    return parseHostResult(forgeActionGetResultSchema, result);
+  }
+
+  async orchestrationCommand(
+    command: OrchestrationHostCommand,
+    idempotencyKey: string,
+  ): Promise<unknown> {
+    const input = parseClientInput(orchestrationCommandParamsSchema, {
+      protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+      idempotencyKey,
+      command,
+    });
+    return this.rpc(
+      "orchestration.command",
+      input,
+      idempotencyKey,
+    );
+  }
+
+  async orchestrationSnapshot(runId: string): Promise<unknown> {
+    const input = parseClientInput(orchestrationSnapshotParamsSchema, {
+      protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+      runId,
+    });
+    return this.rpc("orchestration.snapshot", input);
+  }
+
+  async orchestrationThreadHistory(threadId: string): Promise<unknown> {
+    const input = parseClientInput(
+      orchestrationThreadHistoryParamsSchema,
+      {
+        protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+        threadId,
+      },
+    );
+    return this.rpc("orchestration.threadHistory", input);
   }
 
   async getRuntimeSession(
@@ -148,10 +969,202 @@ export class AgentHostClient {
 
   async cancelRuntimeSession(
     params: RuntimeSessionCancelParams,
+    idempotencyKey: string,
   ): Promise<RuntimeSessionCancelResult> {
     const input = parseClientInput(runtimeSessionCancelParamsSchema, params);
-    const result = await this.rpc<unknown>("runtime.session.cancel", input);
+    const result = await this.rpc<unknown>(
+      "runtime.session.cancel",
+      input,
+      idempotencyKey,
+    );
     return parseHostResult(runtimeSessionCancelResultSchema, result);
+  }
+
+  async createTerminalSession(params: TerminalSessionCreateParams) {
+    const input = parseClientInput(terminalSessionCreateParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "terminal.session.create",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(terminalSessionCreateResultSchema, result);
+  }
+
+  async getTerminalSession(terminalSessionId: string) {
+    const input = parseClientInput(terminalSessionGetParamsSchema, {
+      protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+      terminalSessionId,
+    });
+    const result = await this.rpc<unknown>("terminal.session.get", input);
+    return parseHostResult(terminalSessionGetResultSchema, result);
+  }
+
+  async listTerminalSessions(projectId: string, limit = 100) {
+    const input = parseClientInput(terminalSessionListParamsSchema, {
+      protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+      projectId,
+      limit,
+    });
+    const result = await this.rpc<unknown>("terminal.session.list", input);
+    return parseHostResult(terminalSessionListResultSchema, result);
+  }
+
+  async terminalStatus() {
+    const input = parseClientInput(terminalStatusParamsSchema, {
+      protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+    });
+    const result = await this.rpc<unknown>("terminal.status", input);
+    return parseHostResult(terminalStatusResultSchema, result);
+  }
+
+  async attachTerminalSession(
+    params: unknown,
+  ): Promise<TerminalSessionAttachResult> {
+    const input = parseClientInput(terminalSessionAttachParamsSchema, params);
+    const result = await this.rpc<unknown>("terminal.session.attach", input);
+    return parseHostResult(terminalSessionAttachResultSchema, result);
+  }
+
+  async detachTerminalSession(params: unknown) {
+    const input = parseClientInput(terminalSessionDetachParamsSchema, params);
+    const result = await this.rpc<unknown>("terminal.session.detach", input);
+    return parseHostResult(terminalSessionDetachResultSchema, result);
+  }
+
+  async sendTerminalInput(params: TerminalSessionTransientInputParams) {
+    const input = parseClientInput(
+      terminalSessionTransientInputParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "terminal.session.input",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(terminalSessionInputResultSchema, result);
+  }
+
+  async resizeTerminalSession(params: TerminalSessionResizeParams) {
+    const input = parseClientInput(terminalSessionResizeParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "terminal.session.resize",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(terminalSessionResizeResultSchema, result);
+  }
+
+  async signalTerminalSession(params: TerminalSessionSignalParams) {
+    const input = parseClientInput(terminalSessionSignalParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "terminal.session.signal",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(terminalSessionSignalResultSchema, result);
+  }
+
+  async terminateTerminalSession(params: TerminalSessionTerminateParams) {
+    const input = parseClientInput(
+      terminalSessionTerminateParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "terminal.session.terminate",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(terminalSessionTerminateResultSchema, result);
+  }
+
+  async listOutbox(
+    params: OutboxListParams = {},
+  ): Promise<OutboxListResult> {
+    const input = parseClientInput(outboxListParamsSchema, params);
+    const result = await this.rpc<unknown>("outbox.list", input);
+    return parseHostResult(outboxListResultSchema, result);
+  }
+
+  async listTerminalRuntimeOutbox(
+    params: OutboxListParams = {},
+  ): Promise<OutboxListResult> {
+    const input = parseClientInput(outboxListParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "runtime.outbox.listTerminal",
+      input,
+    );
+    return parseHostResult(outboxListResultSchema, result);
+  }
+
+  async claimDueRuntimeTerminalDeliveries(
+    params: RuntimeTerminalClaimDueParams,
+  ): Promise<RuntimeTerminalClaimDueResult> {
+    const input = parseClientInput(
+      runtimeTerminalClaimDueParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "runtime.terminal.claimDue",
+      input,
+    );
+    return parseHostResult(
+      runtimeTerminalClaimDueResultSchema,
+      result,
+    );
+  }
+
+  async acknowledgeRuntimeTerminalDelivery(
+    params: RuntimeTerminalAckParams,
+  ): Promise<RuntimeTerminalAckResult> {
+    const input = parseClientInput(
+      runtimeTerminalAckParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "runtime.terminal.ack",
+      input,
+    );
+    return parseHostResult(runtimeTerminalAckResultSchema, result);
+  }
+
+  async deferRuntimeTerminalDelivery(
+    params: RuntimeTerminalDeferParams,
+  ): Promise<RuntimeTerminalDeferResult> {
+    const input = parseClientInput(
+      runtimeTerminalDeferParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "runtime.terminal.defer",
+      input,
+    );
+    return parseHostResult(
+      runtimeTerminalDeferResultSchema,
+      result,
+    );
+  }
+
+  async getRuntimeTerminalConsumerStatus(
+    params: RuntimeTerminalConsumerStatusParams,
+  ): Promise<RuntimeTerminalConsumerStatusResult> {
+    const input = parseClientInput(
+      runtimeTerminalConsumerStatusParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "runtime.terminal.consumerStatus",
+      input,
+    );
+    return parseHostResult(
+      runtimeTerminalConsumerStatusResultSchema,
+      result,
+    );
+  }
+
+  async ackOutbox(params: OutboxAckParams): Promise<OutboxAckResult> {
+    const input = parseClientInput(outboxAckParamsSchema, params);
+    const result = await this.rpc<unknown>("outbox.ack", input);
+    return parseHostResult(outboxAckResultSchema, result);
   }
 
   private async request(pathname: string, init: RequestInit): Promise<Response> {
@@ -205,7 +1218,7 @@ function parseHostResult<T>(
   if (!parsed.success) {
     throw new AgentHostClientError(
       "protocol_error",
-      "Agent Host returned an invalid runtime result.",
+      "Agent Host returned an invalid RPC result.",
       502,
     );
   }
@@ -259,11 +1272,72 @@ export async function safeAgentHostStatus(
     return {
       configured: true,
       status: "unavailable",
-      reason:
-        error instanceof AgentHostClientError
-          ? error.message
-          : "Agent Host status could not be checked.",
+      reason: safeAgentHostUnavailableReason(error),
     };
+  }
+}
+
+export async function safeAgentHostTerminalStatus(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<
+  | {
+      protocolVersion: typeof TERMINAL_SESSION_PROTOCOL_VERSION;
+      status: "ready";
+    }
+  | {
+      protocolVersion: typeof TERMINAL_SESSION_PROTOCOL_VERSION;
+      status: "disabled";
+      reasonCode:
+        | "agent_host_not_configured"
+        | "agent_host_unavailable"
+        | "runtime_not_activated"
+        | "process_supervisor_unavailable";
+    }
+> {
+  try {
+    const client = createAgentHostClient(env);
+    if (!client) {
+      return {
+        protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+        status: "disabled",
+        reasonCode: "agent_host_not_configured",
+      };
+    }
+    const status = await client.terminalStatus();
+    if (status.status === "ready") {
+      return {
+        protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+        status: "ready",
+      };
+    }
+    return {
+      protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+      status: "disabled",
+      reasonCode:
+        status.reasonCode ?? "runtime_not_activated",
+    };
+  } catch {
+    return {
+      protocolVersion: TERMINAL_SESSION_PROTOCOL_VERSION,
+      status: "disabled",
+      reasonCode: "agent_host_unavailable",
+    };
+  }
+}
+
+function safeAgentHostUnavailableReason(error: unknown): string {
+  if (!(error instanceof AgentHostClientError)) {
+    return "Agent Host status could not be checked.";
+  }
+  switch (error.code) {
+    case "invalid_configuration":
+      return "Agent Host configuration is invalid.";
+    case "unavailable":
+      return "Agent Host is unavailable on the configured loopback endpoint.";
+    case "protocol_error":
+      return "Agent Host protocol or schema is incompatible with this Ari server.";
+    default:
+      return "Agent Host status could not be checked.";
   }
 }
 
@@ -296,4 +1370,118 @@ function positiveInteger(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function runtimeStageRequestBody(
+  envelope: Buffer,
+): Uint8Array<ArrayBuffer> {
+  const backing = envelope.buffer;
+  if (!(backing instanceof ArrayBuffer)) {
+    throw new AgentHostClientError(
+      "protocol_error",
+      "The Runtime stage request buffer is not supported.",
+      500,
+    );
+  }
+  return new Uint8Array(
+    backing,
+    envelope.byteOffset,
+    envelope.byteLength,
+  );
+}
+
+function runtimeStageMetadataSnapshot(
+  metadata: RuntimeStageMetadata,
+): RuntimeStageMetadata {
+  const parsed = parseClientInput(runtimeStageMetadataSchema, metadata);
+  const snapshot = structuredClone(parsed);
+  delete snapshot.start.runId;
+  delete snapshot.start.taskId;
+  delete snapshot.start.attemptId;
+  delete snapshot.start.agentSessionId;
+  if (parsed.start.runId !== undefined) {
+    snapshot.start.runId = parsed.start.runId;
+  }
+  if (parsed.start.taskId !== undefined) {
+    snapshot.start.taskId = parsed.start.taskId;
+  }
+  if (parsed.start.attemptId !== undefined) {
+    snapshot.start.attemptId = parsed.start.attemptId;
+  }
+  if (parsed.start.agentSessionId !== undefined) {
+    snapshot.start.agentSessionId = parsed.start.agentSessionId;
+  }
+  Object.freeze(snapshot.start);
+  return Object.freeze(snapshot);
+}
+
+function assertRuntimeStageReceiptMatches(
+  result: RuntimeStageResult,
+  metadata: RuntimeStageMetadata,
+): void {
+  const receipt = result.receipt;
+  if (
+    receipt.sessionId !== metadata.start.sessionId ||
+    receipt.responseId !== metadata.responseId ||
+    receipt.generation !== metadata.generation ||
+    receipt.agentDefinitionId !== metadata.agentDefinitionId ||
+    receipt.agentDefinitionRevision !==
+      metadata.agentDefinitionRevision ||
+    receipt.workspaceBindingId !==
+      metadata.start.workspaceBindingId ||
+    receipt.workspaceBindingRevision !==
+      metadata.workspaceBindingRevision ||
+    receipt.metadataHash !== payloadHash(metadata) ||
+    receipt.promptHash !== metadata.start.promptHash ||
+    receipt.promptByteCount !== metadata.start.promptByteCount ||
+    receipt.canonicalWorkspaceHash !== sha256(metadata.workspacePath) ||
+    receipt.canonicalWorkspaceByteCount !==
+      Buffer.byteLength(metadata.workspacePath, "utf8")
+  ) {
+    throw new AgentHostClientError(
+      "protocol_error",
+      "Agent Host Runtime stage receipt did not match the request.",
+      502,
+    );
+  }
+}
+
+async function readInternalJsonResponse(
+  response: Response,
+  boundary: string,
+): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new AgentHostClientError(
+      "protocol_error",
+      `Agent Host returned a non-JSON ${boundary} response.`,
+      response.status,
+      { cause: error },
+    );
+  }
+}
+
+function assertTerminalStageReceiptMatches(
+  result: TerminalStageResult,
+  launch: SafeTerminalLaunchSpec,
+  workspacePath: string,
+): void {
+  const receipt = result.receipt;
+  if (
+    receipt.terminalSessionId !== launch.terminalSessionId ||
+    receipt.generation !== launch.generation ||
+    receipt.workspaceBindingId !== launch.workspaceBindingId ||
+    receipt.workspaceBindingRevision !==
+      launch.workspaceBindingRevision ||
+    receipt.canonicalWorkspaceHash !== sha256(workspacePath) ||
+    receipt.canonicalWorkspaceByteCount !==
+      Buffer.byteLength(workspacePath, "utf8")
+  ) {
+    throw new AgentHostClientError(
+      "protocol_error",
+      "Agent Host terminal stage receipt did not match the request.",
+      502,
+    );
+  }
 }

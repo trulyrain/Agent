@@ -45,6 +45,8 @@ export interface CompleteRequest {
   temperature?: number;
   requestId?: string;
   workspaceDir?: string;
+  /** Server-validated tool identifiers frozen from the selected Agent revision. */
+  toolAllowlist?: readonly string[];
   signal?: AbortSignal;
 }
 

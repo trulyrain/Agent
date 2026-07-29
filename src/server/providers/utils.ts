@@ -75,6 +75,10 @@ export function makeResponse(options: {
   usage?: ModelUsage;
   usageSource?: UsageSource;
   costSource?: CostSource;
+  usageEstimate?: ModelResponse["usageEstimate"];
+  costEstimate?: ModelResponse["costEstimate"];
+  evidence?: ModelResponse["evidence"];
+  runtimeSession?: ModelResponse["runtimeSession"];
   raw?: unknown;
 }): ModelResponse {
   return {
@@ -86,6 +90,12 @@ export function makeResponse(options: {
     usage: options.usage || emptyUsage(),
     usageSource: options.usageSource ?? "unavailable",
     costSource: options.costSource ?? "unavailable",
+    ...(options.usageEstimate
+      ? { usageEstimate: options.usageEstimate }
+      : {}),
+    ...(options.costEstimate ? { costEstimate: options.costEstimate } : {}),
+    ...(options.evidence?.length ? { evidence: options.evidence } : {}),
+    ...(options.runtimeSession ? { runtimeSession: options.runtimeSession } : {}),
     raw: options.raw,
   };
 }
@@ -112,12 +122,17 @@ export async function fetchJson<T>(options: {
   secretValues?: readonly (string | undefined)[];
 }): Promise<{ response: Response; body: T }> {
   const controller = new AbortController();
+  let timedOut = false;
   const timeout = setTimeout(
-    () => controller.abort(new Error("Provider request timed out.")),
+    () => {
+      timedOut = true;
+      controller.abort(new Error("Provider request timed out."));
+    },
     options.timeoutMs,
   );
   const abort = () => controller.abort(options.signal?.reason);
-  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
+  else options.signal?.addEventListener("abort", abort, { once: true });
 
   try {
     const response = await fetch(options.url, {
@@ -157,13 +172,16 @@ export async function fetchJson<T>(options: {
   } catch (cause) {
     if (cause instanceof ProviderError) throw cause;
     const aborted = controller.signal.aborted;
+    const externallyAborted = options.signal?.aborted ?? false;
     throw new ProviderError({
       provider: options.provider,
-      code: aborted ? "aborted" : "network_error",
-      message: aborted
-        ? `${options.provider} request was aborted or timed out.`
+      code: externallyAborted ? "aborted" : timedOut ? "timeout" : "network_error",
+      message: externallyAborted
+        ? `${options.provider} request was cancelled.`
+        : timedOut
+          ? `${options.provider} request timed out.`
         : `${options.provider} could not be reached.`,
-      retryable: true,
+      retryable: !externallyAborted && (timedOut || !aborted),
       cause,
     });
   } finally {

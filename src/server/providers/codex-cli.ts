@@ -1,4 +1,6 @@
 import path from "node:path";
+import os from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 
 import { spawnServerOwnedCli } from "../cli/server-owned-cli";
 import { childProcessEnvironment, redactText } from "../security";
@@ -6,6 +8,7 @@ import { reasoningEffortsForModels } from "./reasoning";
 import type { ProviderEnvironment } from "./types";
 import type { ReasoningEffort } from "@/core/types";
 import {
+  ALL_ROLES,
   type CompleteRequest,
   type ModelProvider,
   type ModelUsage,
@@ -47,11 +50,15 @@ export class CodexCliProvider implements ModelProvider {
       costClass: 1,
       maxSensitivity: config.maxSensitivity,
       capabilities: new Set(["text", "json", "workspace"]),
-      roles: new Set(["main", "coder", "verifier"]),
+      roles: new Set(ALL_ROLES),
       qualityByRole: {
         main: 88,
+        planner: 90,
+        researcher: 84,
         coder: 100,
+        analyst: 88,
         verifier: 94,
+        synthesizer: 92,
       },
       reasoningEfforts: identity.reasoningEfforts ?? reasoningEffortsForModels("codex", config.models),
     };
@@ -110,13 +117,6 @@ export class CodexCliProvider implements ModelProvider {
   }
 
   async complete(request: CompleteRequest) {
-    if (request.role !== "main" && request.role !== "coder" && request.role !== "verifier") {
-      throw new ProviderError({
-        provider: this.descriptor.id,
-        code: "unsupported_role",
-        message: `Codex CLI supports Chat, coder, and verifier roles, not '${request.role}'.`,
-      });
-    }
     const cwd = this.safeWorkspace(request.workspaceDir);
     const model =
       request.model && request.model !== "codex-default"
@@ -138,32 +138,56 @@ export class CodexCliProvider implements ModelProvider {
       });
     }
 
-    const prompt = codexPrompt(request);
-    const args = [
-      "exec",
-      "--json",
-      "--ephemeral",
-      "--color",
-      "never",
-      "--sandbox",
-      "read-only",
-      "--skip-git-repo-check",
-      "-C",
-      cwd,
-      ...(model ? ["--model", model] : []),
-      ...(reasoningEffort ? ["-c", `model_reasoning_effort=${reasoningEffort}`] : []),
-      prompt,
-    ];
+    const promptBytes = Buffer.from(codexPrompt(request), "utf8");
+    let schemaDirectory: string | undefined;
     let result: ProcessResult;
     try {
+      let schemaPath: string | undefined;
+      if (request.responseFormat === "json" && request.schema) {
+        schemaDirectory = await mkdtemp(path.join(os.tmpdir(), "ari-codex-schema-"));
+        schemaPath = path.join(schemaDirectory, "output-schema.json");
+        await writeFile(schemaPath, JSON.stringify(request.schema), {
+          encoding: "utf8",
+          flag: "wx",
+          mode: 0o600,
+        });
+      }
+      const args = [
+        "exec",
+        "--json",
+        "--ephemeral",
+        "--color",
+        "never",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "-c",
+        'web_search="disabled"',
+        "-C",
+        cwd,
+        ...(model ? ["--model", model] : []),
+        ...(reasoningEffort ? ["-c", `model_reasoning_effort=${reasoningEffort}`] : []),
+        ...(schemaPath ? ["--output-schema", schemaPath] : []),
+        "-",
+      ];
       result = await runProcess({
         executable: this.config.executable,
         args,
         cwd,
         timeoutMs: this.config.timeoutMs,
         signal: request.signal,
+        stdin: promptBytes,
       });
     } catch (cause) {
+      if (request.signal?.aborted) {
+        throw new ProviderError({
+          provider: this.descriptor.id,
+          code: "aborted",
+          message: "Codex CLI response generation was cancelled.",
+          retryable: false,
+          cause,
+        });
+      }
       throw new ProviderError({
         provider: this.descriptor.id,
         code: "process_error",
@@ -171,6 +195,11 @@ export class CodexCliProvider implements ModelProvider {
         retryable: true,
         cause,
       });
+    } finally {
+      promptBytes.fill(0);
+      if (schemaDirectory) {
+        await rm(schemaDirectory, { recursive: true, force: true });
+      }
     }
     if (result.code !== 0) {
       throw new ProviderError({
@@ -286,12 +315,14 @@ function runProcess(options: {
   cwd: string;
   timeoutMs: number;
   signal?: AbortSignal;
+  stdin?: string | Uint8Array;
 }): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     const child = spawnServerOwnedCli("codex-cli", options.executable, options.args, {
       cwd: options.cwd,
       env: childProcessEnvironment(),
       environment: process.env,
+      stdin: options.stdin,
     });
     let stdout = "";
     let stderr = "";
@@ -313,6 +344,7 @@ function runProcess(options: {
     }, options.timeoutMs);
 
     options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) abort();
     child.on("error", (error) => finish(() => reject(error)));
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");

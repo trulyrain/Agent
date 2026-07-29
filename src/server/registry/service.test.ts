@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AriJsonStore, StoreConflictError } from "../store";
 import { toPublicRegistrySnapshot } from "./public";
 import {
+  agentPatchSchema,
   providerCreateSchema,
   RegistryService,
 } from "./service";
@@ -32,6 +33,12 @@ async function fixture() {
 }
 
 describe("RegistryService", () => {
+  it("does not inject create defaults into a partial Agent update", () => {
+    expect(
+      agentPatchSchema.parse({ workspaceAccess: "git-worktree" }),
+    ).toEqual({ workspaceAccess: "git-worktree" });
+  });
+
   it("creates, updates, disables, and soft-deletes user registry records atomically", async () => {
     const { store, service } = await fixture();
     const provider = await service.createProvider({
@@ -71,7 +78,7 @@ describe("RegistryService", () => {
       fallbackPolicy: "none",
       defaultReasoning: "medium",
       permissionPolicyId: "policy:default:ask",
-      workspaceAccess: "read",
+      workspaceAccess: "git-worktree",
       concurrency: 1,
       timeoutMs: 60_000,
       retryLimit: 0,
@@ -109,7 +116,25 @@ describe("RegistryService", () => {
       revision: 2,
       displayName: "My coding Agent v2",
       defaultReasoning: "low",
+      workspaceAccess: "git-worktree",
     });
+    await expect(
+      service.createAgent({
+        displayName: "Analyst with Coder worktree grant",
+        roles: ["analyst"],
+        enabled: true,
+        allowedRuntimeIds: [],
+        allowedModelIds: [],
+        requiredCapabilities: ["chat"],
+        fallbackPolicy: "policy-routed",
+        defaultReasoning: "auto",
+        permissionPolicyId: "policy:default:ask",
+        workspaceAccess: "git-worktree",
+        concurrency: 1,
+        timeoutMs: 60_000,
+        retryLimit: 0,
+      }),
+    ).rejects.toThrow("only available to a Coder Agent");
     expect(snapshot.registryEvents.map((event) => event.action)).toEqual(
       expect.arrayContaining(["created", "updated", "disabled", "versioned", "deleted"]),
     );
@@ -388,7 +413,70 @@ describe("RegistryService", () => {
     })).rejects.toBeInstanceOf(StoreConflictError);
   });
 
-  it("uses server-owned Runtime capabilities and rejects unsupported manual Agent roles", async () => {
+  it("versions a Research Agent Web Search grant and rejects unsafe role or capability combinations", async () => {
+    const { store, service } = await fixture();
+    const provider = await service.createProvider({
+      displayName: "Search provider",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      enabled: true,
+      networkPolicy: "local-only",
+      discovery: "configured",
+    });
+    const model = await service.createModel({
+      ownerType: "provider",
+      ownerId: provider.id,
+      modelId: "search-capable-model",
+      enabled: true,
+      capabilities: ["chat", "tools"],
+      reasoningEfforts: ["low"],
+    });
+    await store.mutateRegistry((registry) => {
+      registry.providerConnections.find((item) => item.id === provider.id)!.health = "ready";
+      registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
+    });
+    const common = {
+      enabled: true,
+      selectionMode: "manual" as const,
+      allowedRuntimeIds: [],
+      allowedModelIds: [model.id],
+      fallbackPolicy: "none" as const,
+      defaultReasoning: "low" as const,
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read" as const,
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    };
+
+    const agent = await service.createAgent({
+      ...common,
+      displayName: "Web Research Agent",
+      roles: ["researcher"],
+      requiredCapabilities: ["chat", "tools"],
+      toolAllowlist: ["web-search"],
+    });
+    expect(agent.toolAllowlist).toEqual(["web-search"]);
+    const next = await service.updateAgent(agent.id, { displayName: "Web Research Agent v2" });
+    expect(next).toMatchObject({ revision: 2, toolAllowlist: ["web-search"] });
+
+    await expect(service.createAgent({
+      ...common,
+      displayName: "Analyst with unsafe search grant",
+      roles: ["analyst"],
+      requiredCapabilities: ["chat", "tools"],
+      toolAllowlist: ["web-search"],
+    })).rejects.toThrow("researcher role");
+    await expect(service.createAgent({
+      ...common,
+      displayName: "Research without tools capability",
+      roles: ["researcher"],
+      requiredCapabilities: ["chat"],
+      toolAllowlist: ["web-search"],
+    })).rejects.toThrow("tools model capability");
+  });
+
+  it("uses server-owned Runtime capabilities and rejects unsupported custom Agent roles", async () => {
     const { store, service } = await fixture();
     const runtime = await service.createRuntime({
       displayName: "Codex test Runtime",
@@ -401,7 +489,7 @@ describe("RegistryService", () => {
       outputProtocol: "jsonl",
     });
     expect(runtime).toMatchObject({
-      supportedRoles: ["main", "coder", "verifier"],
+      supportedRoles: ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"],
       capabilities: ["chat", "json", "tools", "workspace-read"],
       workspaceMode: "scoped-folder",
       inputProtocol: "argv",
@@ -422,8 +510,8 @@ describe("RegistryService", () => {
       registry.modelProfiles.find((item) => item.id === model.id)!.availability = "verified";
     });
     await expect(service.createAgent({
-      displayName: "Unsupported planner",
-      roles: ["planner"],
+      displayName: "Unsupported custom Agent",
+      roles: ["custom"],
       enabled: true,
       selectionMode: "manual",
       allowedRuntimeIds: [runtime.id],

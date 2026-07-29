@@ -37,7 +37,7 @@ export function resolveExecutionSnapshot(
           candidate.revision === input.agentDefinitionRevision &&
           candidate.enabled &&
           candidate.isCurrent &&
-          candidate.roles.includes(input.role),
+          agentOwnsExecutionRole(candidate.roles, input.role),
       )
     : undefined;
   const runtimeId = runtimeIdForProvider(input.resolvedProviderId);
@@ -85,6 +85,15 @@ export function resolveExecutionSnapshot(
     toolGrant: [...new Set(input.toolGrant ?? [])].sort(),
     capturedAt: input.capturedAt ?? new Date().toISOString(),
   };
+}
+
+function agentOwnsExecutionRole(
+  roles: readonly string[],
+  role: Role,
+): boolean {
+  if (roles.includes(role)) return true;
+  return roles.includes("main") &&
+    (role === "planner" || role === "synthesizer");
 }
 
 function runtimeIdForProvider(providerId: ProviderId): string {

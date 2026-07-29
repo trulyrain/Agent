@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { apiError } from "@/server/http";
+import { toPublicRun } from "@/server/public-projection";
 import { ariRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
@@ -26,7 +27,10 @@ export async function POST(
       input.action === "revise"
         ? await ariRuntime.reviseRun(runId, input.feedback)
         : await ariRuntime.rejectRun(runId, input.feedback);
-    return NextResponse.json({ run }, { headers: { "cache-control": "no-store" } });
+    return NextResponse.json(
+      { run: toPublicRun(run) },
+      { headers: { "cache-control": "no-store" } },
+    );
   } catch (error) {
     return apiError(error);
   }

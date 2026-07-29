@@ -257,7 +257,20 @@ locality/privacy   5%
 
 ## 8. 현재 JSON 저장소
 
-현재 schema v3은 기존 aggregate와 함께 별도 versioned `ProviderConnection`, `ModelProfile`, `RuntimeProfile`, `AgentDefinition`, `AgentSession`, `WorkspaceBinding` collection을 둡니다. 실제 파일 content는 JSON에 넣지 않고 workspace에 두며, 모든 영속 변경은 같은 atomic mutation 경계를 통과합니다.
+현재 Ari JSON schema v4는 기존 aggregate와 함께 별도 versioned
+`ProviderConnection`, `ForgeConnection`, `ModelProfile`, `RuntimeProfile`,
+`AgentDefinition`, `AgentSession`, `WorkspaceBinding` collection을 둡니다.
+실제 파일 content는 JSON에 넣지 않고 workspace에 두며, 모든 영속 변경은
+같은 atomic mutation 경계를 통과합니다. Forge credential 원문은 JSON에
+넣지 않고 OS 계정에 묶인 비밀 저장소의 reference만 보존합니다.
+
+Forge write 실행은 브라우저가 credential이나 임의 command를 보내는 구조가
+아닙니다. Web Gateway는 완료된 Work에 대해 exact action과 payload hash를
+준비하고 사용자의 R2 승인을 받은 뒤, authenticated loopback Agent Host RPC에
+connection ID/revision과 action만 전달합니다. Agent Host가 Registry revision을
+다시 검사하고 Windows DPAPI credential을 직접 해제합니다. 현재
+credential-isolated Git push transport와 merge/deploy/delete는 fail-closed로
+비활성화되어 있습니다.
 
 JSON 저장소는 Repository 인터페이스 뒤에 둡니다. Route Handler나 Agent가 직접 파일을 열지 않게 해야 이후 저장 구현을 교체할 수 있습니다.
 
@@ -299,9 +312,13 @@ AC-02A는 JSON을 즉시 제거하거나 dual-write하지 않는다. 별도 Agen
 - durable queue의 claim/retry/timeout recovery
 - versioned aggregate state와 transactional outbox
 - method-scoped idempotency key와 canonical payload hash
-- JSON v3 dry-run/commit/rollback migration snapshot
+- JSON v4 dry-run/commit/rollback migration snapshot
 
-Web Gateway는 `ARI_AGENT_HOST_URL`의 loopback origin에 bearer token으로 RPC를 호출한다. token, DB 절대경로와 process environment는 browser 응답에 포함하지 않는다. JSON v3는 typed migration/cutover가 완료될 때까지 source of truth와 rollback 기준선으로 유지한다.
+Web Gateway는 `ARI_AGENT_HOST_URL`의 loopback origin에 bearer token으로 RPC를
+호출한다. token, DB 절대경로와 process environment는 browser 응답에 포함하지
+않는다. Ari JSON v4는 typed migration/cutover가 완료될 때까지 source of truth와
+rollback 기준선으로 유지한다. AC-02A 당시 v3 source는 Ari Store가 v4로
+명시적으로 migration한 뒤에만 현재 Agent Host preflight에 전달한다.
 
 ## 9. 인프로세스 Dispatcher
 

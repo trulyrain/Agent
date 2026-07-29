@@ -10,6 +10,7 @@ import type {
   RuntimeProfile,
   RuntimeProfileRecord,
 } from "@/core/registry";
+import { providerAdapterManifest } from "@/core/provider-manifests";
 import { readProviderEnvironment } from "../providers/env";
 import { reasoningEffortsForModel } from "../providers/reasoning";
 
@@ -113,7 +114,7 @@ export function createRegistrySeed(
       enabled: config.codex.enabled,
       kind: "codex-cli",
       commandRef: "server-command:codex",
-      supportedRoles: ["main", "coder", "verifier"],
+      supportedRoles: ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"],
       capabilities: ["chat", "json", "tools", "workspace-read", "shell", "git"],
       workspaceMode: "scoped-folder",
       inputProtocol: "stdin",
@@ -181,7 +182,7 @@ export function createRegistrySeed(
   });
   addProviderModel(models, {
     providerConnectionId: "provider:system:demo",
-    modelId: "demo-model",
+    modelId: "ari-demo-v1",
     enabled: config.demo.enabled,
     managedBy: "system",
     now,
@@ -205,6 +206,7 @@ export function createRegistrySeed(
       runtimeProfileId: "runtime:env:codex",
       modelId,
       enabled: config.codex.enabled,
+      capabilities: ["chat", "json", "tools"],
       reasoningEfforts: [...reasoningEffortsForModel("codex", modelId)],
       now,
     });
@@ -214,6 +216,7 @@ export function createRegistrySeed(
       runtimeProfileId: "runtime:env:antigravity",
       modelId: config.antigravity.model,
       enabled: config.antigravity.enabled,
+      capabilities: ["chat", "tools"],
       reasoningEfforts: [],
       now,
     });
@@ -223,6 +226,7 @@ export function createRegistrySeed(
       runtimeProfileId: "runtime:env:gemini-cli",
       modelId,
       enabled: environmentFlag(env.GEMINI_CLI_ENABLED),
+      capabilities: ["chat", "tools"],
       reasoningEfforts: [],
       now,
     });
@@ -232,6 +236,7 @@ export function createRegistrySeed(
       runtimeProfileId: "runtime:env:claude-code",
       modelId,
       enabled: environmentFlag(env.CLAUDE_CODE_ENABLED),
+      capabilities: ["chat", "tools"],
       reasoningEfforts: [],
       now,
     });
@@ -251,6 +256,7 @@ export function reconcileRegistryCollections(
   now = new Date().toISOString(),
 ): boolean {
   let changed = migrateSensitivityPolicies(collections, seed, now);
+  changed = reconcileUserRuntimeManifests(collections, now) || changed;
   changed = reconcileCollection(collections.providerConnections, seed.providerConnections, now) || changed;
   changed = reconcileCollection(collections.runtimeProfiles, seed.runtimeProfiles, now) || changed;
   changed = reconcileCollection(collections.agentDefinitions, seed.agentDefinitions, now) || changed;
@@ -271,6 +277,61 @@ export function reconcileRegistryCollections(
       model.updatedAt = now;
       changed = true;
     }
+  }
+  return changed;
+}
+
+function reconcileUserRuntimeManifests(
+  collections: RegistryCollections,
+  now: string,
+): boolean {
+  let changed = false;
+  for (const runtime of collections.runtimeProfiles) {
+    if (runtime.managedBy !== "user") continue;
+    const manifest = providerAdapterManifest(runtime.kind);
+    const preset = manifest?.runtimePreset;
+    if (!manifest?.commandRef || !preset) continue;
+    const next = {
+      commandRef: manifest.commandRef,
+      supportedRoles: [...new Set(preset.supportedRoles)],
+      capabilities: [...new Set(preset.capabilities)],
+      workspaceMode: preset.workspaceMode,
+      inputProtocol: preset.inputProtocol,
+      outputProtocol: preset.outputProtocol,
+    };
+    const current = {
+      commandRef: runtime.commandRef,
+      supportedRoles: runtime.supportedRoles,
+      capabilities: runtime.capabilities,
+      workspaceMode: runtime.workspaceMode,
+      inputProtocol: runtime.inputProtocol,
+      outputProtocol: runtime.outputProtocol,
+    };
+    if (JSON.stringify(current) === JSON.stringify(next)) continue;
+    const previousRevision = runtime.revision;
+    Object.assign(runtime, next, {
+      revision: previousRevision + 1,
+      updatedAt: now,
+    });
+    collections.registryEvents.push({
+      schemaVersion: 1,
+      id: `registry-event:${randomUUID()}`,
+      entityType: "runtime",
+      entityId: runtime.id,
+      action: "versioned",
+      fromRevision: previousRevision,
+      toRevision: previousRevision + 1,
+      changedFields: [
+        "commandRef",
+        "supportedRoles",
+        "capabilities",
+        "workspaceMode",
+        "inputProtocol",
+        "outputProtocol",
+      ],
+      createdAt: now,
+    });
+    changed = true;
   }
   return changed;
 }
@@ -474,6 +535,7 @@ function addProviderModel(
       ownerKind: "provider",
       modelId: input.modelId,
       enabled: input.enabled,
+      capabilities: ["chat", "json"],
       reasoningEfforts: [],
       managedBy: input.managedBy,
       now: input.now,
@@ -487,6 +549,7 @@ function addRuntimeModel(
     runtimeProfileId: string;
     modelId: string;
     enabled: boolean;
+    capabilities: ModelProfile["capabilities"];
     reasoningEfforts: ModelProfile["reasoningEfforts"];
     now: string;
   },
@@ -497,6 +560,7 @@ function addRuntimeModel(
       ownerKind: "runtime",
       modelId: input.modelId,
       enabled: input.enabled,
+      capabilities: input.capabilities,
       reasoningEfforts: input.reasoningEfforts,
       now: input.now,
     }),
@@ -508,6 +572,7 @@ function modelProfile(input: {
   ownerKind: "provider" | "runtime";
   modelId: string;
   enabled: boolean;
+  capabilities: ModelProfile["capabilities"];
   reasoningEfforts: ModelProfile["reasoningEfforts"];
   managedBy?: ModelProfile["managedBy"];
   now: string;
@@ -523,7 +588,7 @@ function modelProfile(input: {
       ? { providerConnectionId: input.ownerId }
       : { runtimeProfileId: input.ownerId }),
     modelId: input.modelId,
-    capabilities: ["chat"],
+    capabilities: input.capabilities,
     reasoningEfforts: input.reasoningEfforts,
     contextWindowSource: "unknown",
     availability: "configured",

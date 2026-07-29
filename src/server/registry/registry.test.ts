@@ -14,7 +14,7 @@ import { toPublicProviderConnection } from "./public";
 const now = "2026-07-16T00:00:00.000Z";
 
 describe("Agent Cloud registry contracts", () => {
-  it("keeps Provider, Model, Runtime, and Agent records separate and versioned", () => {
+  it("keeps Provider, Model, Runtime, Forge, and Agent records separate and versioned", () => {
     const seed = createRegistrySeed(
       {
         LOCAL_LLM_ENABLED: "true",
@@ -28,6 +28,7 @@ describe("Agent Cloud registry contracts", () => {
     );
     const parsed = registryCollectionsSchema.safeParse({
       ...seed,
+      forgeConnections: [],
       agentSessions: [],
       workspaceBindings: [],
       registryEvents: [],
@@ -44,6 +45,11 @@ describe("Agent Cloud registry contracts", () => {
       .toMatchObject({ maxSensitivity: "public" });
     expect(seed.runtimeProfiles.find((item) => item.kind === "codex-cli")).toBeDefined();
     expect(seed.modelProfiles.some((item) => item.modelId === "gpt-5.6-terra")).toBe(true);
+    expect(seed.modelProfiles.find((item) => item.modelId === "local-model-a")?.capabilities)
+      .toEqual(expect.arrayContaining(["chat", "json"]));
+    expect(seed.modelProfiles.find((item) =>
+      item.runtimeProfileId === "runtime:env:codex" && item.modelId === "gpt-5.6-terra")?.capabilities)
+      .toEqual(expect.arrayContaining(["chat", "json", "tools"]));
   });
 
   it("accepts legacy AgentDefinition v1 records while new definitions use v2", () => {
@@ -132,6 +138,7 @@ describe("Agent Cloud registry contracts", () => {
     );
     const collections = {
       ...structuredClone(first),
+      forgeConnections: [],
       agentSessions: [],
       workspaceBindings: [],
       registryEvents: [],
@@ -183,6 +190,7 @@ describe("Agent Cloud registry contracts", () => {
         legacySensitivityRecord(environmentProvider),
         legacySensitivityRecord(userProvider),
       ],
+      forgeConnections: [],
       modelProfiles: [],
       runtimeProfiles: [
         legacySensitivityRecord(environmentRuntime),
@@ -203,13 +211,52 @@ describe("Agent Cloud registry contracts", () => {
     expect(collections.providerConnections.find((item) => item.id === userProvider.id))
       .toMatchObject({ schemaVersion: 2, maxSensitivity: "internal", revision: 2 });
     expect(collections.runtimeProfiles.find((item) => item.id === userRuntime.id))
-      .toMatchObject({ schemaVersion: 2, maxSensitivity: "internal", revision: 2 });
-    expect(collections.registryEvents.filter((event) => event.action === "versioned"))
+      .toMatchObject({ schemaVersion: 2, maxSensitivity: "internal", revision: 3 });
+    const sensitivityEvents = collections.registryEvents.filter((event) =>
+      event.action === "versioned" && event.changedFields.includes("schemaVersion"));
+    expect(sensitivityEvents)
       .toHaveLength(4);
-    expect(collections.registryEvents.every((event) =>
+    expect(sensitivityEvents.every((event) =>
       event.changedFields.includes("schemaVersion") &&
       event.changedFields.includes("maxSensitivity")))
       .toBe(true);
+  });
+
+  it("reconciles existing user Codex Runtime capabilities from the server manifest", () => {
+    const seed = createRegistrySeed({}, now);
+    const codex = seed.runtimeProfiles.find((item) => item.kind === "codex-cli")!;
+    const collections = {
+      providerConnections: [],
+      forgeConnections: [],
+      modelProfiles: [],
+      runtimeProfiles: [{
+        ...codex,
+        id: "runtime:user:codex-existing",
+        managedBy: "user" as const,
+        revision: 4,
+        supportedRoles: ["main", "coder", "verifier"] as typeof codex.supportedRoles,
+      }],
+      agentDefinitions: [],
+      agentSessions: [],
+      workspaceBindings: [],
+      registryEvents: [],
+    } satisfies RegistryCollections;
+    const reconciledAt = "2026-07-16T02:00:00.000Z";
+
+    expect(reconcileRegistryCollections(collections, seed, reconciledAt)).toBe(true);
+    expect(collections.runtimeProfiles[0]).toMatchObject({
+      revision: 5,
+      supportedRoles: ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"],
+      updatedAt: reconciledAt,
+    });
+    expect(collections.registryEvents).toContainEqual(expect.objectContaining({
+      entityType: "runtime",
+      entityId: "runtime:user:codex-existing",
+      action: "versioned",
+      fromRevision: 4,
+      toRevision: 5,
+      changedFields: expect.arrayContaining(["supportedRoles"]),
+    }));
   });
 });
 

@@ -46,6 +46,22 @@
 | AC03-05 | process kill | cancel/terminate 뒤 child process와 handle orphan 0 | process audit |
 | AC03-06 | redaction | secret canary가 browser event, terminal log, server log에 없음 | secret scan |
 | AC03-07 | CLI dispatch | 활성 Codex/Gemini CLI/Claude Code/Antigravity가 독립 canary를 실제 실행하고 runtime/model revision을 기록 | runtime conformance/E2E |
+| AC03-08 | terminal settlement | generic outbox publish 여부와 무관하게 consumer별 claim 뒤 Store assistant/Usage commit을 먼저 하고 exact ack하며 crash/replay 10회에도 누락·중복 0 | failure injection/restart test |
+| AC03-09 | spawn closure | 검증된 immutable executable bundle만 spawn되고 Host crash/cancel 뒤 Job descendant와 controller handle orphan 0 | native process/handle audit |
+
+AC03-05/08/09의 AC-03A Codex slice는 2026-07-23 설치 서비스에서 실제 Codex
+launch/data/exit-ACK, cancel orphan 0, Host 강제 종료 orphan 0, controller empty,
+Store pending → assistant/Usage → terminal ack와 현재 Broker hash의 실제 Codex
+Broker 강제 종료/서비스 재시작 orphan 0을 통과했다. AC-03A는 완료다. 다만
+AC03-07의 Gemini/Claude/Antigravity parity, PTY와 다른 Runtime 전체는 후속
+AC-03 범위이므로 AC-03 전체 완료를 의미하지 않는다.
+
+AC03-01~06/09의 AC-03B Shell Terminal slice는 2026-07-25 설치 Broker hash
+`8E92E54FAD1132728C93B3BA025CBA3E5AF3A8D0EF9CDE7D7060A706CB3A32FD`에서
+서로 다른 workspace 2세션·distinct PID, 동일 PID warm attach와 연속 output,
+restart 상태 보존/자동 respawn 0, secret redaction, terminate controller empty,
+Host 강제 종료 exact root orphan 0을 통과했다. CLI parity 전체인 AC03-07은
+후속 adapter 범위다.
 | AC04-01 | worktree isolation | 동일 repo 3개 attempt의 변경/branch/cwd가 섞이지 않음 | Git assertions |
 | AC04-02 | ownership delete | main/external/nested/dirty worktree의 위험 삭제 전부 거부 | destructive negative test |
 | AC04-03 | base drift | stale base를 감지하고 policy에 따라 stop/rebase/replan | integration test |
@@ -61,7 +77,7 @@
 | AC05-03 | stale completion | 이전 attempt/dispatch/session/epoch의 완료가 Task 상태를 변경하지 않음 | replay test |
 | AC05-04 | failure recovery | Agent failure 후 허용된 runtime으로 재배정하고 evidence 유지 | E2E test |
 | AC05-05 | decision gate | gate가 열린 동안 downstream action 0, resolve 후 정확히 1회 진행 | state assertion |
-| AC05-06 | first Run | Local LLM 조사 + Codex 구현 + verifier + GitLab draft MR 전체 흐름 | acceptance run |
+| AC05-06 | first Run | 등록된 Research provider(All4land 또는 local-only) 조사 + Codex 구현 + verifier + GitLab draft MR 전체 흐름 | acceptance run |
 | AC05-07 | usage | 성공/실패/fallback/cancel attempt 모두 source와 함께 기록 | usage audit |
 | AC05-08 | budget | 예약+누적 budget 100%에서 다음 model/tool/remote action 차단 | boundary test |
 | AC05-09 | Agent model policy | manual 선택은 정확한 model을, auto 선택은 hard constraint를 만족하는 결정론적 model을 사용 | routing replay matrix |
@@ -77,6 +93,76 @@
 | AC06-07 | Agent editor | built-in/custom 역할과 manual/auto 모델 정책을 생성·version·disable·rollback | component/E2E test |
 | AC06-08 | mode UX | 새 대화에서만 Chat/Work를 선택하고 기존 대화에는 잠긴 mode가 명확히 표시 | E2E/a11y audit |
 | AC06-09 | Agent provenance | 우측 panel에서 모든 Agent의 역할, Provider/runtime/model/reasoning/status/elapsed/usage source 확인 | UI/data assertion |
+
+## AC-04/AC-05 현재 판정
+
+2026-07-27 기준 AC04-01~05/07~08/10과
+AC05-01~05/07~12는 local integration 또는 격리 conformance를 통과했다.
+AC-05의 Ari Web 경로도 specialist 2명, verifier, Main synthesizer를 Host
+Attempt로 실제 예약·정산하고 3회 연속 완료했으며, revision과 Host 재시작
+대화 이력을 검증했다. Run별 Host 원장은 Web Run의 project/thread/run
+ownership을 재검증하는 no-store allowlist API와 우측 실행 패널에 연결됐고,
+다른 Run 혼입 및 prompt/path/hash/fence 노출을 fail-closed 시험으로 차단했다.
+실제 remote canary의 선행 조건인 versioned ForgeConnection Registry,
+GitHub/GitLab 타입별 Settings 등록·편집, 서버 인증 probe, Windows DPAPI
+credential 저장과 browser redaction도 구현하고 회귀 검증했다. 완료 Work의
+exact R2 payload/hash를 검토하고 승인하는 Web UI와 Host-owned
+`forge.action.execute/get` RPC도 연결했으며, Host가 exact connection
+revision과 credential을 재검증한다. credential-isolated Git push도
+workspace-relative private stage, attested Git executable, fixed-origin
+credential child와 CAS lease로 연결했고 기본은 명시 opt-in 전까지 비활성이다.
+AC04-06은 실제 GitHub Draft PR #1 생성과 exact payload/idempotency replay
+중복 0을 통과했다. 최초 Web 응답이 503으로 유실된 뒤에도 Host 저널은
+`applied`였고, 동일 action/idempotency 재호출은 HTTP 200과 같은 외부 객체
+`#1`을 반환했다. 실제 Registry의 All4land Research와 Codex Terra Coder를
+독립 병렬 실행하고 Codex Luna Verifier, Codex Sol Main을 순서대로 거친
+revision 9 Work Run `234071a4-cd60-46e0-9366-c895def61f05`도 `completed`로
+수렴했다. Host 원장은 네 Attempt 모두 `completed`, 측정 token 합계 64,003개,
+cost telemetry는 미제공으로 기록했다.
+
+Coder 산출물 경계는 이후 보강했다. `git-worktree` 권한은 Coder 역할에만
+저장할 수 있고, 같은 Project의 ready managed workspace와 read-only source
+binding이 모두 없으면 dispatch/preflight가 fail closed한다. 격리 통합
+테스트에서 strict JSON Coder 제안을 authenticated Host RPC로 실제 임시 Git
+Attempt worktree에 commit하고 clean status·commit trailer·artifact hash와
+관리 workspace 미리보기를 확인했다. Verifier에는 exact
+`worktrees/attempts/<attemptId>/<artifact.path>` provenance만 전달된다.
+2026-07-28 실제 Codex canary Run
+`2db162d3-fc1a-4627-af13-473635171c0c`에서는 Terra Coder가 Host Attempt
+worktree에 83바이트 Markdown 한 개를 commit했고, 관리 workspace 재읽기
+SHA-256/byte count와 commit provenance를 명시적 Luna Verifier 및 독립
+Luna Verifier가 확인해 `completed / passed`로 수렴했다. 원본 checkout,
+remote, push와 PR 상태 변경은 0건이다.
+Settings 첫 화면은 이 운영 전 조건 중 Coder exact binding,
+system-managed+read-only source workspace, ready Forge credential을
+3개 readiness 항목으로 표시하고 각각의 실제 설정 화면으로 이동한다.
+현재 운영 target은 기존 GitHub HTTPS 연결이며, HTTP-only GitLab은 TLS
+정책을 낮추지 않고 HTTPS 전환 때까지 acceptance에서 제외한다.
+2026-07-29 재부팅 복구 canary에서는 stale RuntimeSession을 자동 재실행하지
+않고 controller/orphan 0으로 정규화한 뒤, 실제 All4land Research,
+Codex Terra Coder, Luna verifier 두 단계와 Sol synthesizer를 거친 Run
+`c478a3d6-45bb-4025-b2d7-72fcb126384c`가 완료됐다. Host-owned isolated
+worktree의 단일 4,099바이트 artifact는 worktree, content-addressed blob과
+Git commit에서 동일 SHA-256으로 재검증됐고 source checkout과 외부 remote
+write는 변경되지 않았다. 이 결과는 mixed-provider/local artifact와 복구
+경계를 보강하지만 external push + Draft PR/MR을 같은 Run에 연결하지
+않았으므로 production acceptance 완료를 의미하지 않는다.
+workspace root path는 browser projection에 포함되지 않으며
+desktop/tablet/mobile 레이아웃과 접근성 회귀를 통과했다. 이 UI는 blocker를
+해결하거나 외부 canary를 대신하지 않는다. 2026-07-28 실제 Registry에서는
+Coder v3의 Codex `gpt-5.6-terra` + `git-worktree`, 동일 Project의
+managed/source binding, ready GitHub connection이 모두 확인되어 GitHub
+parity preflight가 blocker 0으로 통과했다.
+AC04-09는 실제 Agent Host를 remote push 직후 강제 종료하는 격리 failure
+injection에서 remote push 1회, 중복 0, 재시작 후 `applied`, replay stable,
+credential/path RPC 노출 0으로 통과했다. Forge Web은 push와 Draft 변경
+요청을 각각 별도 exact R2로 승인하며 desktop/tablet/mobile E2E를 통과했다.
+
+다만 실제 외부 credential을 사용한 branch push와 AC05-06의 GitLab draft
+MR까지 같은 Run에 연결한 전체 흐름은 아직 완료되지 않았다. 따라서
+AC-04와 AC-05 production acceptance는
+아직 완료로 표시하지 않는다. 상세 evidence와 운영 전 절차는
+[AC-04/AC-05 구현 보고서](./ac04-ac05-implementation-report.md)를 따른다.
 | AC07-01 | unauthorized | 미인증/폐기 device가 metadata, transcript, file, action에 접근 0 | security test |
 | AC07-02 | revoke | device revoke 즉시 기존 token/WebSocket 모두 종료 | E2E security test |
 | AC07-03 | remote policy | 원격 `전체 권한`이 local/R3 제한을 우회하지 않음 | policy test |

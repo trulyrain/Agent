@@ -5,6 +5,7 @@ import { apiError } from "@/server/http";
 import { ariRuntime } from "@/server/runtime";
 import { publicRegistry } from "@/server/registry/api";
 import { secretStore } from "@/server/secrets/store";
+import { LocalWorkspaceBackend } from "@/server/workspaces/backend";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,12 +49,21 @@ const settingsPatchSchema = z
 export async function GET(request: Request) {
   try {
     await ariRuntime.initialize();
-    const [settings, providers, registry, modelCatalog, defaultModelSelection] = await Promise.all([
+    const workspaceBackend = new LocalWorkspaceBackend(ariRuntime.store);
+    const [
+      settings,
+      providers,
+      registry,
+      modelCatalog,
+      defaultModelSelection,
+      workspaces,
+    ] = await Promise.all([
       ariRuntime.store.getSettings(),
       ariRuntime.providerStatuses(),
       publicRegistry(ariRuntime),
       ariRuntime.selectableModelCatalog(),
       ariRuntime.defaultModelSelection(),
+      workspaceBackend.list(),
     ]);
     const requestHost = new URL(request.url).hostname.toLocaleLowerCase();
     const demoMode = ["1", "true", "yes", "on"].includes(
@@ -66,6 +76,7 @@ export async function GET(request: Request) {
         registry,
         modelCatalog,
         defaultModelSelection,
+        workspaces,
         diagnostics: {
           storage: {
             data: "Server-managed data directory",

@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { apiError, titleFromMessage } from "@/server/http";
+import {
+  toPublicMessage,
+  toPublicRun,
+} from "@/server/public-projection";
 import { ariRuntime } from "@/server/runtime";
 import { StoreConflictError, StoreNotFoundError } from "@/server/store";
 import { readSystemInfo, requestsSystemInfo, summarizeSystemInfo } from "@/server/tools/system-info";
@@ -11,6 +15,7 @@ export const maxDuration = 300;
 
 const messageSchema = z.object({
   content: z.string().trim().min(1, "메시지를 입력하세요.").max(100_000),
+  responseId: z.string().uuid().optional(),
   preferredProvider: z.string().trim().min(1).max(160).optional(),
   preferredModel: z.string().trim().min(1).max(300).optional(),
   reasoningEffort: z.enum(["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
@@ -84,7 +89,12 @@ export async function POST(
         model: "system.info",
         metadata: { completedAt: new Date().toISOString(), tool: "system.info", access: "read-only" },
       });
-      return NextResponse.json({ mode: "chat", message, provider: "server-tool", model: "system.info" });
+      return NextResponse.json({
+        mode: "chat",
+        message: toPublicMessage(message),
+        provider: "server-tool",
+        model: "system.info",
+      });
     }
 
     await ariRuntime.syncRegisteredProviders();
@@ -110,18 +120,42 @@ export async function POST(
       modelSelection.reasoningEffort,
       { mode: thread.mode, sensitivity },
     );
-    const agentDefinitionId = "source" in modelSelection && modelSelection.source === "agent" &&
+    let agentDefinitionId = "source" in modelSelection && modelSelection.source === "agent" &&
       "agentDefinitionId" in modelSelection && typeof modelSelection.agentDefinitionId === "string"
       ? modelSelection.agentDefinitionId
       : undefined;
-    const agentDefinitionRevision = "source" in modelSelection && modelSelection.source === "agent" &&
+    let agentDefinitionRevision = "source" in modelSelection && modelSelection.source === "agent" &&
       "agentDefinitionRevision" in modelSelection && typeof modelSelection.agentDefinitionRevision === "number"
       ? modelSelection.agentDefinitionRevision
       : undefined;
+    let agentDisplayName = "source" in modelSelection && modelSelection.source === "agent" &&
+      "agentDisplayName" in modelSelection && typeof modelSelection.agentDisplayName === "string"
+      ? modelSelection.agentDisplayName
+      : undefined;
+    let mainAgentSelection:
+      | Awaited<ReturnType<typeof ariRuntime.resolveAgentForModelSelection>>
+      | undefined;
+
+    if (thread.mode === "work") {
+      const mainAgent = await ariRuntime.resolveAgentForModelSelection(
+        "main",
+        modelSelection,
+        { mode: "work", sensitivity },
+      );
+      if (!mainAgent) {
+        throw new StoreConflictError(
+          "선택한 모델은 현재 활성화된 PM/Main Agent 정책에 연결할 수 없습니다. Agent 설정의 모델과 Runtime 범위를 확인하세요.",
+        );
+      }
+      agentDefinitionId = mainAgent.agentDefinitionId;
+      agentDefinitionRevision = mainAgent.agentDefinitionRevision;
+      agentDisplayName = mainAgent.agentDisplayName;
+      mainAgentSelection = mainAgent;
+    }
 
     if (thread.mode === "chat") {
       try {
-        const result = await ariRuntime.orchestrator.chat({
+        const result = await ariRuntime.executeChat({
           projectId: project.id,
           threadId: thread.id,
           userMessage: input.content,
@@ -134,14 +168,12 @@ export async function POST(
           agentDefinitionId,
           agentDefinitionRevision,
           trustedSystemContext,
-        });
+        }, input.responseId);
         return NextResponse.json({
           mode: "chat",
           message: result.message,
           provider: result.response.provider,
           model: result.response.model,
-          route: result.route,
-          executionSnapshot: result.executionSnapshot,
         });
       } catch (error) {
         if (!systemInfoFallback) throw error;
@@ -151,7 +183,12 @@ export async function POST(
         const message = failed
           ? await ariRuntime.store.updateMessage(failed.id, { content: systemInfoFallback, status: "completed", provider: "server-tool", model: "system.info", error: undefined })
           : await ariRuntime.store.appendMessage({ threadId: thread.id, role: "assistant", content: systemInfoFallback, status: "completed", provider: "server-tool", model: "system.info" });
-        return NextResponse.json({ mode: "chat", message, provider: "server-tool", model: "system.info" });
+        return NextResponse.json({
+          mode: "chat",
+          message: toPublicMessage(message),
+          provider: "server-tool",
+          model: "system.info",
+        });
       }
     }
 
@@ -171,10 +208,18 @@ export async function POST(
       preferredProvider: modelSelection?.providerId,
       preferredModel: modelSelection?.model,
       reasoningEffort: modelSelection?.reasoningEffort,
+      agentDefinitionId,
+      agentDefinitionRevision,
+      agentDisplayName,
+      mainAgentSelection,
     });
     await ariRuntime.store.updateMessage(userMessage.id, { runId: result.run.id });
     return NextResponse.json(
-      { mode: "work", run: result.run, plan: result.plan, route: result.route },
+      {
+        mode: "work",
+        run: toPublicRun(result.run),
+        plan: result.plan,
+      },
       { status: 201 },
     );
   } catch (error) {

@@ -1,14 +1,82 @@
 import { z } from "zod";
+import {
+  artifactCaptureParamsSchema,
+  repositoryRegisterParamsSchema,
+  worktreeCreateParamsSchema,
+  worktreeGetParamsSchema,
+  worktreeMaterializeParamsSchema,
+} from "./workspace/git-protocol";
 
-export const AGENT_HOST_PROTOCOL_VERSION = 2 as const;
-export const AGENT_HOST_SCHEMA_VERSION = 2 as const;
-export const AGENT_HOST_VERSION = "0.2.0-ac03a";
+import {
+  terminalSessionAttachParamsSchema,
+  terminalSessionCreateParamsSchema,
+  terminalSessionDetachParamsSchema,
+  terminalSessionGetParamsSchema,
+  terminalSessionListParamsSchema,
+  terminalSessionResizeParamsSchema,
+  terminalSessionSignalParamsSchema,
+  terminalSessionTerminateParamsSchema,
+  terminalSessionTransientInputParamsSchema,
+  terminalStatusParamsSchema,
+} from "./terminal/terminal-protocol";
+import {
+  orchestrationCommandParamsSchema,
+  orchestrationSnapshotParamsSchema,
+  orchestrationThreadHistoryParamsSchema,
+} from "./orchestration/orchestration-host-protocol";
+import {
+  forgeActionExecuteParamsSchema,
+  forgeActionGetParamsSchema,
+} from "./forge/forge-host-protocol";
+
+export const AGENT_HOST_PROTOCOL_VERSION = 3 as const;
+export const AGENT_HOST_SCHEMA_VERSION = 8 as const;
+export const AGENT_HOST_VERSION = "0.3.0-ac03a";
+export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
 const MAX_RUNTIME_FRAME_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_RUNTIME_FINAL_RESPONSE_BYTES = 256 * 1024;
 const MAX_RUNTIME_FAILURE_DETAIL_BYTES = 2_000;
 const MAX_RUNTIME_OUTPUT_PAGE_SIZE = 500;
+const MAX_OUTBOX_PAGE_SIZE = 500;
+const MAX_OUTBOX_PAYLOAD_BYTES = 64 * 1024;
+const MAX_OUTBOX_PAYLOAD_DEPTH = 8;
+const MAX_OUTBOX_PAYLOAD_NODES = 2_048;
+const MAX_OUTBOX_ARRAY_ITEMS = 256;
+const MAX_OUTBOX_OBJECT_PROPERTIES = 64;
+const MAX_OUTBOX_PROPERTY_NAME_LENGTH = 160;
+const MAX_OUTBOX_STRING_BYTES = 16 * 1024;
+const MAX_RUNTIME_TERMINAL_CLAIM_PAGE_SIZE = 100;
+const MAX_RUNTIME_TERMINAL_CLAIM_LEASE_MS = 5 * 60 * 1_000;
+
+const forbiddenOutboxPropertyNames = new Set([
+  "absolutepath",
+  "accesstoken",
+  "apikey",
+  "argv",
+  "authorization",
+  "command",
+  "content",
+  "credential",
+  "credentials",
+  "cwd",
+  "env",
+  "environment",
+  "executable",
+  "input",
+  "messages",
+  "password",
+  "path",
+  "privatekey",
+  "prompt",
+  "prompttext",
+  "rawprompt",
+  "refreshtoken",
+  "secret",
+  "token",
+  "workspacepath",
+]);
 
 const runtimeIdentifierSchema = z
   .string()
@@ -21,6 +89,10 @@ const runtimeModelSchema = z
   .max(300)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/);
 const sha256HexSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const runtimeToolGrantSchema = z
+  .array(z.literal("web-search"))
+  .max(1)
+  .refine((items) => new Set(items).size === items.length);
 const positiveSafeIntegerSchema = z
   .number()
   .int()
@@ -41,6 +113,369 @@ const timestampSchema = z
     (value) => Number.isFinite(Date.parse(value)),
     "Timestamp must be a valid ISO-8601 instant.",
   );
+
+export const runtimeResultConsumerSchema = z.enum([
+  "ari-runtime-chat-v1",
+  "none",
+  "legacy-unscoped",
+]);
+
+export type RuntimeResultConsumer = z.infer<
+  typeof runtimeResultConsumerSchema
+>;
+
+export const runtimeStartResultConsumerSchema = z
+  .enum(["ari-runtime-chat-v1", "none"]);
+
+export const runtimeTerminalConsumerIdSchema = z.literal(
+  "ari-runtime-chat-v1",
+);
+
+export type RuntimeTerminalConsumerId = z.infer<
+  typeof runtimeTerminalConsumerIdSchema
+>;
+
+export const runtimeTerminalDeliveryStateSchema = z.enum([
+  "pending",
+  "claimed",
+  "deferred",
+  "acknowledged",
+]);
+
+export type RuntimeTerminalDeliveryState = z.infer<
+  typeof runtimeTerminalDeliveryStateSchema
+>;
+
+export const runtimeTerminalFailureCodeSchema = z.enum([
+  "binding_missing",
+  "malformed_payload",
+  "provenance_mismatch",
+  "store_io_transient",
+  "version_mismatch",
+]);
+
+export type RuntimeTerminalFailureCode = z.infer<
+  typeof runtimeTerminalFailureCodeSchema
+>;
+
+export type OutboxSafeJson =
+  | null
+  | boolean
+  | number
+  | string
+  | OutboxSafeJson[]
+  | { [key: string]: OutboxSafeJson };
+
+/**
+ * A deliberately narrow event payload projection for RPC consumers. Outbox
+ * data stays Host-owned; this schema prevents arbitrary persisted structures
+ * such as prompts, local paths, process policy or credentials from crossing
+ * the RPC boundary.
+ */
+export const outboxSafeJsonSchema = z.custom<OutboxSafeJson>(
+  (value) => isBoundedOutboxJson(value),
+  "The outbox payload is not a bounded safe JSON value.",
+);
+
+export const outboxListParamsSchema = z
+  .object({
+    afterSequence: nonnegativeSafeIntegerSchema.default(0),
+    limit: z.number().int().min(1).max(MAX_OUTBOX_PAGE_SIZE).default(100),
+  })
+  .strict();
+
+export type OutboxListParams = z.input<typeof outboxListParamsSchema>;
+
+export const outboxAckParamsSchema = z
+  .object({
+    sequence: positiveSafeIntegerSchema,
+  })
+  .strict();
+
+export type OutboxAckParams = z.infer<typeof outboxAckParamsSchema>;
+
+const outboxIdentifierSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/);
+
+export const outboxEventRecordSchema = z
+  .object({
+    sequence: positiveSafeIntegerSchema,
+    eventId: outboxIdentifierSchema,
+    aggregateType: outboxIdentifierSchema,
+    aggregateId: outboxIdentifierSchema,
+    aggregateVersion: positiveSafeIntegerSchema,
+    eventType: outboxIdentifierSchema,
+    payload: outboxSafeJsonSchema,
+    createdAt: timestampSchema,
+    publishedAt: timestampSchema.optional(),
+  })
+  .strict();
+
+export type OutboxEventRecord = z.infer<typeof outboxEventRecordSchema>;
+
+/**
+ * Parsing is intentionally fail-closed for the whole page. If legacy or
+ * unrelated aggregate events contain an unsafe payload, callers must not skip
+ * them and advance the acknowledgement cursor; the Host service needs an
+ * explicit safe projection before those events can be consumed over RPC.
+ */
+export const outboxListResultSchema = z
+  .array(outboxEventRecordSchema)
+  .max(MAX_OUTBOX_PAGE_SIZE);
+
+export type OutboxListResult = z.infer<typeof outboxListResultSchema>;
+
+export const outboxAckResultSchema = z
+  .object({
+    acknowledged: z.boolean(),
+  })
+  .strict();
+
+export type OutboxAckResult = z.infer<typeof outboxAckResultSchema>;
+
+const runtimeTerminalClaimTupleSchema = z
+  .object({
+    consumerId: runtimeTerminalConsumerIdSchema,
+    outboxSequence: positiveSafeIntegerSchema,
+    eventId: outboxIdentifierSchema,
+    aggregateId: outboxIdentifierSchema,
+    aggregateVersion: positiveSafeIntegerSchema,
+    claimOwnerId: runtimeIdentifierSchema,
+    claimNonce: runtimeIdentifierSchema,
+    deliveryVersion: positiveSafeIntegerSchema,
+  })
+  .strict();
+
+export const runtimeTerminalClaimDueParamsSchema = z
+  .object({
+    consumerId: runtimeTerminalConsumerIdSchema,
+    workerOwnerId: runtimeIdentifierSchema,
+    limit: z
+      .number()
+      .int()
+      .min(2)
+      .max(MAX_RUNTIME_TERMINAL_CLAIM_PAGE_SIZE)
+      .default(25),
+    claimLeaseMs: z
+      .number()
+      .int()
+      .min(1_000)
+      .max(MAX_RUNTIME_TERMINAL_CLAIM_LEASE_MS)
+      .default(30_000),
+  })
+  .strict();
+
+export type RuntimeTerminalClaimDueParams = z.input<
+  typeof runtimeTerminalClaimDueParamsSchema
+>;
+
+const runtimeTerminalExitCodeSchema = z
+  .number()
+  .int()
+  .min(-2_147_483_648)
+  .max(2_147_483_647);
+const runtimeTerminalFailureIdentifierSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/);
+const runtimeTerminalPayloadBase = {
+  sessionId: runtimeIdentifierSchema,
+  generation: positiveSafeIntegerSchema,
+};
+
+export const runtimeTerminalEventPayloadSchema =
+  z.discriminatedUnion("state", [
+    z
+      .object({
+        ...runtimeTerminalPayloadBase,
+        state: z.literal("completed"),
+        exitCode: z.literal(0),
+      })
+      .strict(),
+    z
+      .object({
+        ...runtimeTerminalPayloadBase,
+        state: z.literal("failed"),
+        exitCode: runtimeTerminalExitCodeSchema.optional(),
+        failureCode: runtimeTerminalFailureIdentifierSchema,
+      })
+      .strict(),
+    z
+      .object({
+        ...runtimeTerminalPayloadBase,
+        state: z.literal("cancelled"),
+        exitCode: runtimeTerminalExitCodeSchema.optional(),
+        failureCode:
+          runtimeTerminalFailureIdentifierSchema.optional(),
+      })
+      .strict(),
+    z
+      .object({
+        ...runtimeTerminalPayloadBase,
+        state: z.literal("interrupted"),
+        exitCode: runtimeTerminalExitCodeSchema.optional(),
+        failureCode: runtimeTerminalFailureIdentifierSchema,
+      })
+      .strict(),
+  ]);
+
+export type RuntimeTerminalEventPayload = z.infer<
+  typeof runtimeTerminalEventPayloadSchema
+>;
+
+export const runtimeTerminalDeliveryClaimSchema =
+  runtimeTerminalClaimTupleSchema
+    .extend({
+      protocolVersion: z.literal(
+        RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+      ),
+      eventType: z.enum([
+        "runtime.session.completed",
+        "runtime.session.failed",
+        "runtime.session.cancelled",
+        "runtime.session.interrupted",
+      ]),
+      payload: runtimeTerminalEventPayloadSchema,
+      resultConsumer: z.literal("ari-runtime-chat-v1"),
+      claimExpiresAt: timestampSchema,
+      attemptCount: positiveSafeIntegerSchema,
+    })
+    .strict()
+    .superRefine((delivery, context) => {
+      if (
+        delivery.eventType !==
+        `runtime.session.${delivery.payload.state}`
+      ) {
+        context.addIssue({
+          code: "custom",
+          message:
+            "The runtime terminal event type does not match its payload state.",
+          path: ["eventType"],
+        });
+      }
+      if (
+        delivery.aggregateId !== delivery.payload.sessionId
+      ) {
+        context.addIssue({
+          code: "custom",
+          message:
+            "The runtime terminal aggregate does not match its payload session.",
+          path: ["aggregateId"],
+        });
+      }
+    });
+
+export type RuntimeTerminalDeliveryClaim = z.infer<
+  typeof runtimeTerminalDeliveryClaimSchema
+>;
+
+export const runtimeTerminalClaimDueResultSchema = z
+  .object({
+    protocolVersion: z.literal(
+      RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+    ),
+    consumerId: runtimeTerminalConsumerIdSchema,
+    consumerVersion: positiveSafeIntegerSchema,
+    deliveries: z
+      .array(runtimeTerminalDeliveryClaimSchema)
+      .max(MAX_RUNTIME_TERMINAL_CLAIM_PAGE_SIZE),
+  })
+  .strict();
+
+export type RuntimeTerminalClaimDueResult = z.infer<
+  typeof runtimeTerminalClaimDueResultSchema
+>;
+
+export const runtimeTerminalAckParamsSchema =
+  runtimeTerminalClaimTupleSchema;
+
+export type RuntimeTerminalAckParams = z.infer<
+  typeof runtimeTerminalAckParamsSchema
+>;
+
+export const runtimeTerminalAckResultSchema = z
+  .object({
+    acknowledged: z.literal(true),
+    replayed: z.boolean(),
+    deliveryVersion: positiveSafeIntegerSchema,
+  })
+  .strict();
+
+export type RuntimeTerminalAckResult = z.infer<
+  typeof runtimeTerminalAckResultSchema
+>;
+
+export const runtimeTerminalDeferParamsSchema =
+  runtimeTerminalClaimTupleSchema
+    .extend({
+      failureCode: runtimeTerminalFailureCodeSchema,
+    })
+    .strict();
+
+export type RuntimeTerminalDeferParams = z.infer<
+  typeof runtimeTerminalDeferParamsSchema
+>;
+
+export const runtimeTerminalDeferResultSchema = z
+  .object({
+    deferred: z.literal(true),
+    replayed: z.boolean(),
+    deliveryVersion: positiveSafeIntegerSchema,
+    attemptCount: positiveSafeIntegerSchema,
+    nextAttemptAt: timestampSchema,
+    failureCode: runtimeTerminalFailureCodeSchema,
+  })
+  .strict();
+
+export type RuntimeTerminalDeferResult = z.infer<
+  typeof runtimeTerminalDeferResultSchema
+>;
+
+export const runtimeTerminalConsumerStatusParamsSchema = z
+  .object({
+    consumerId: runtimeTerminalConsumerIdSchema,
+  })
+  .strict();
+
+export type RuntimeTerminalConsumerStatusParams = z.infer<
+  typeof runtimeTerminalConsumerStatusParamsSchema
+>;
+
+export const runtimeTerminalConsumerStatusResultSchema = z
+  .object({
+    protocolVersion: z.literal(
+      RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION,
+    ),
+    consumerId: runtimeTerminalConsumerIdSchema,
+    consumerState: z.enum(["active", "paused"]),
+    consumerVersion: positiveSafeIntegerSchema,
+    counts: z
+      .object({
+        pending: nonnegativeSafeIntegerSchema,
+        claimed: nonnegativeSafeIntegerSchema,
+        deferred: nonnegativeSafeIntegerSchema,
+        acknowledged: nonnegativeSafeIntegerSchema,
+      })
+      .strict(),
+    failureCounts: z
+      .object({
+        binding_missing: nonnegativeSafeIntegerSchema,
+        malformed_payload: nonnegativeSafeIntegerSchema,
+        provenance_mismatch: nonnegativeSafeIntegerSchema,
+        store_io_transient: nonnegativeSafeIntegerSchema,
+        version_mismatch: nonnegativeSafeIntegerSchema,
+      })
+      .strict(),
+    oldestDueAgeMs: nonnegativeSafeIntegerSchema.optional(),
+    nextRetryAt: timestampSchema.optional(),
+  })
+  .strict();
+
+export type RuntimeTerminalConsumerStatusResult = z.infer<
+  typeof runtimeTerminalConsumerStatusResultSchema
+>;
 
 export const runtimeReasoningEffortSchema = z.enum([
   "auto",
@@ -70,7 +505,7 @@ export const runtimeSessionStateSchema = z.enum([
 
 export type RuntimeSessionState = z.infer<typeof runtimeSessionStateSchema>;
 
-const runtimeProvenanceSchema = z
+const runtimeBaseProvenanceSchema = z
   .object({
     sessionId: runtimeIdentifierSchema,
     runtimeKind: z.literal("codex-cli"),
@@ -104,7 +539,35 @@ const runtimeProvenanceSchema = z
  * body, process policy, scheduler ownership, executable, argv, environment and
  * canonical workspace are deliberately absent and rejected by `.strict()`.
  */
-export const runtimeSessionStartParamsSchema = runtimeProvenanceSchema;
+export const runtimeSessionStartParamsSchema =
+  runtimeBaseProvenanceSchema.extend({
+    resultConsumer: runtimeStartResultConsumerSchema,
+    toolGrant: runtimeToolGrantSchema.optional(),
+  })
+    .strict()
+    .superRefine((session, context) => {
+      if (
+        session.resultConsumer === "ari-runtime-chat-v1" &&
+        (!session.attemptId || !session.agentSessionId)
+      ) {
+        context.addIssue({
+          code: "custom",
+          message:
+            "Runtime Chat delivery requires attempt and Agent session provenance.",
+          path: ["resultConsumer"],
+        });
+      }
+      if (
+        session.resultConsumer === "ari-runtime-chat-v1" &&
+        session.toolGrant?.length
+      ) {
+        context.addIssue({
+          code: "custom",
+          message: "The current Runtime Chat policy does not grant tools.",
+          path: ["toolGrant"],
+        });
+      }
+    });
 
 export type RuntimeSessionStartParams = z.infer<
   typeof runtimeSessionStartParamsSchema
@@ -142,6 +605,10 @@ export const runtimeSessionCancelParamsSchema = z
   .object({
     sessionId: runtimeIdentifierSchema,
     generation: positiveSafeIntegerSchema,
+    expectedVersion: positiveSafeIntegerSchema,
+    expectedAgentSessionId: runtimeIdentifierSchema.optional(),
+    expectedPermissionPolicyHash: sha256HexSchema,
+    expectedWorkspaceBindingId: runtimeIdentifierSchema,
   })
   .strict();
 
@@ -167,7 +634,10 @@ const runtimeOutputCheckpointSchema = z
 
 const runtimeFinalResponseSchema = z
   .object({
-    text: boundedUtf8Text(MAX_RUNTIME_FINAL_RESPONSE_BYTES),
+    text: boundedUtf8Text(MAX_RUNTIME_FINAL_RESPONSE_BYTES).refine(
+      (value) => value.trim().length > 0,
+      "Runtime final response text cannot be blank.",
+    ),
     finishReason: z.enum(["stop", "length", "error", "cancelled"]),
   })
   .strict();
@@ -212,8 +682,9 @@ const runtimeReportedUsageSchema = z
  * Safe Agent Host RPC projection. Host owner IDs and scheduler lease epochs are
  * intentionally not part of this client-visible record.
  */
-export const runtimeSessionRecordSchema = runtimeProvenanceSchema
+export const runtimeSessionRecordSchema = runtimeBaseProvenanceSchema
   .extend({
+    resultConsumer: runtimeResultConsumerSchema,
     generation: positiveSafeIntegerSchema,
     state: runtimeSessionStateSchema,
     version: positiveSafeIntegerSchema,
@@ -252,6 +723,26 @@ export const runtimeSessionRecordSchema = runtimeProvenanceSchema
         code: "custom",
         message: "A completed runtime session must have exit code 0.",
         path: ["exitCode"],
+      });
+    }
+    if (
+      session.state === "completed" &&
+      !session.sanitizedFinalResponse
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "A completed runtime session requires a final response.",
+        path: ["sanitizedFinalResponse"],
+      });
+    }
+    if (
+      session.state !== "completed" &&
+      session.sanitizedFinalResponse
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Only a completed runtime session can include a final response.",
+        path: ["sanitizedFinalResponse"],
       });
     }
     if (
@@ -297,6 +788,7 @@ export const framedLogKindSchema = z.enum([
   "stderr",
   "message",
   "usage",
+  "web-search",
   "terminal",
 ]);
 
@@ -334,6 +826,8 @@ const framedLogFrameSchema = framedLogCursorSchema
 const framedLogGapSchema = z
   .object({
     reason: z.enum([
+      "checkpoint-hash-mismatch",
+      "checkpoint-missing",
       "cursor-ahead",
       "generation-gap",
       "generation-mismatch",
@@ -349,6 +843,8 @@ const framedLogGapSchema = z
     actualGeneration: positiveSafeIntegerSchema.optional(),
     expectedSequence: nonnegativeSafeIntegerSchema.optional(),
     actualSequence: nonnegativeSafeIntegerSchema.optional(),
+    expectedHash: sha256HexSchema.optional(),
+    actualHash: sha256HexSchema.optional(),
     byteOffset: nonnegativeSafeIntegerSchema,
   })
   .strict();
@@ -439,6 +935,31 @@ export const rpcMethodSchema = z.enum([
   "runtime.session.get",
   "runtime.session.output",
   "runtime.session.cancel",
+  "runtime.outbox.listTerminal",
+  "runtime.terminal.claimDue",
+  "runtime.terminal.ack",
+  "runtime.terminal.defer",
+  "runtime.terminal.consumerStatus",
+  "terminal.status",
+  "terminal.session.create",
+  "terminal.session.get",
+  "terminal.session.list",
+  "terminal.session.attach",
+  "terminal.session.detach",
+  "terminal.session.input",
+  "terminal.session.resize",
+  "terminal.session.signal",
+  "terminal.session.terminate",
+  "git.repository.register",
+  "git.worktree.create",
+  "git.worktree.get",
+  "git.worktree.materialize",
+  "git.artifact.capture",
+  "forge.action.execute",
+  "forge.action.get",
+  "orchestration.command",
+  "orchestration.snapshot",
+  "orchestration.threadHistory",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -460,12 +981,35 @@ export const rpcRequestSchema = z
   .strict()
   .superRefine((request, context) => {
     if (
-      request.method === "runtime.session.start" &&
+      (
+        request.method === "runtime.session.start" ||
+        request.method === "runtime.session.cancel" ||
+        terminalMutationMethod(request.method) ||
+        gitMutationMethod(request.method) ||
+        request.method === "forge.action.execute" ||
+        request.method === "orchestration.command"
+      ) &&
       !request.idempotencyKey
     ) {
       context.addIssue({
         code: "custom",
-        message: "runtime.session.start requires an idempotency key.",
+        message: `${request.method} requires an idempotency key.`,
+        path: ["idempotencyKey"],
+      });
+    }
+    if (
+      (terminalMutationMethod(request.method) ||
+        gitMutationMethod(request.method) ||
+        request.method === "forge.action.execute" ||
+        request.method === "orchestration.command") &&
+      request.idempotencyKey &&
+      (!isRecord(request.params) ||
+        request.params.idempotencyKey !== request.idempotencyKey)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message:
+          "The mutation request and RPC idempotency keys must match.",
         path: ["idempotencyKey"],
       });
     }
@@ -531,8 +1075,89 @@ export interface AgentHostSafeHealth {
   lease: { held: boolean; epoch?: number; expiresAt?: string };
 }
 
+/**
+ * Exact Gateway/Host compatibility contract.
+ *
+ * Health is a browser-visible projection, so accepting it through a
+ * TypeScript assertion is not sufficient. Both the unauthenticated /health
+ * endpoint and authenticated host.status RPC must match the current Host
+ * implementation, protocol and SQLite schema before the Gateway can report
+ * the Host as ready.
+ */
+export const agentHostSafeHealthSchema = z
+  .object({
+    status: z.enum(["ok", "degraded"]),
+    hostVersion: z.literal(AGENT_HOST_VERSION),
+    protocolVersion: z.literal(AGENT_HOST_PROTOCOL_VERSION),
+    schemaVersion: z.literal(AGENT_HOST_SCHEMA_VERSION),
+    hostId: runtimeIdentifierSchema,
+    pid: positiveSafeIntegerSchema,
+    startedAt: timestampSchema,
+    database: z.enum(["ready", "degraded"]),
+    lease: z
+      .object({
+        held: z.boolean(),
+        epoch: positiveSafeIntegerSchema.optional(),
+        expiresAt: timestampSchema.optional(),
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((health, context) => {
+    if (
+      (health.status === "ok") !==
+      (health.database === "ready")
+    ) {
+      context.addIssue({
+        code: "custom",
+        message:
+          "Agent Host status and database readiness must agree.",
+        path: ["database"],
+      });
+    }
+    if (health.status === "ok" && !health.lease.held) {
+      context.addIssue({
+        code: "custom",
+        message: "A ready Agent Host must hold its scheduler lease.",
+        path: ["lease", "held"],
+      });
+    }
+    if (
+      health.lease.held &&
+      (
+        health.lease.epoch === undefined ||
+        health.lease.expiresAt === undefined
+      )
+    ) {
+      context.addIssue({
+        code: "custom",
+        message:
+          "A held Agent Host lease must include its epoch and expiry.",
+        path: ["lease"],
+      });
+    }
+    if (
+      !health.lease.held &&
+      (health.lease.epoch !== undefined ||
+        health.lease.expiresAt !== undefined)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message:
+          "An unheld Agent Host lease cannot expose an epoch or expiry.",
+        path: ["lease"],
+      });
+    }
+  });
+
 function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
   switch (method) {
+    case "outbox.list":
+      return outboxListParamsSchema;
+    case "outbox.ack":
+      return outboxAckParamsSchema;
+    case "runtime.outbox.listTerminal":
+      return outboxListParamsSchema;
     case "runtime.session.start":
       return runtimeSessionStartParamsSchema;
     case "runtime.session.get":
@@ -541,9 +1166,84 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return runtimeSessionOutputParamsSchema;
     case "runtime.session.cancel":
       return runtimeSessionCancelParamsSchema;
+    case "runtime.terminal.claimDue":
+      return runtimeTerminalClaimDueParamsSchema;
+    case "runtime.terminal.ack":
+      return runtimeTerminalAckParamsSchema;
+    case "runtime.terminal.defer":
+      return runtimeTerminalDeferParamsSchema;
+    case "runtime.terminal.consumerStatus":
+      return runtimeTerminalConsumerStatusParamsSchema;
+    case "terminal.status":
+      return terminalStatusParamsSchema;
+    case "terminal.session.create":
+      return terminalSessionCreateParamsSchema;
+    case "terminal.session.get":
+      return terminalSessionGetParamsSchema;
+    case "terminal.session.list":
+      return terminalSessionListParamsSchema;
+    case "terminal.session.attach":
+      return terminalSessionAttachParamsSchema;
+    case "terminal.session.detach":
+      return terminalSessionDetachParamsSchema;
+    case "terminal.session.input":
+      return terminalSessionTransientInputParamsSchema;
+    case "terminal.session.resize":
+      return terminalSessionResizeParamsSchema;
+    case "terminal.session.signal":
+      return terminalSessionSignalParamsSchema;
+    case "terminal.session.terminate":
+      return terminalSessionTerminateParamsSchema;
+    case "git.repository.register":
+      return repositoryRegisterParamsSchema;
+    case "git.worktree.create":
+      return worktreeCreateParamsSchema;
+    case "git.worktree.get":
+      return worktreeGetParamsSchema;
+    case "git.worktree.materialize":
+      return worktreeMaterializeParamsSchema;
+    case "git.artifact.capture":
+      return artifactCaptureParamsSchema;
+    case "forge.action.execute":
+      return forgeActionExecuteParamsSchema;
+    case "forge.action.get":
+      return forgeActionGetParamsSchema;
+    case "orchestration.command":
+      return orchestrationCommandParamsSchema;
+    case "orchestration.snapshot":
+      return orchestrationSnapshotParamsSchema;
+    case "orchestration.threadHistory":
+      return orchestrationThreadHistoryParamsSchema;
     default:
       return undefined;
   }
+}
+
+function terminalMutationMethod(method: RpcMethod): boolean {
+  return (
+    method === "terminal.session.create" ||
+    method === "terminal.session.input" ||
+    method === "terminal.session.resize" ||
+    method === "terminal.session.signal" ||
+    method === "terminal.session.terminate"
+  );
+}
+
+function gitMutationMethod(method: RpcMethod): boolean {
+  return (
+    method === "git.repository.register" ||
+    method === "git.worktree.create" ||
+    method === "git.worktree.materialize" ||
+    method === "git.artifact.capture"
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
 }
 
 function boundedUtf8Text(maximumBytes: number) {
@@ -554,4 +1254,97 @@ function boundedUtf8Text(maximumBytes: number) {
       (value) => Buffer.byteLength(value, "utf8") <= maximumBytes,
       `Text cannot exceed ${maximumBytes} UTF-8 bytes.`,
     );
+}
+
+function isBoundedOutboxJson(value: unknown): value is OutboxSafeJson {
+  let nodes = 0;
+  const visited = new WeakSet<object>();
+
+  const visit = (candidate: unknown, depth: number): boolean => {
+    nodes += 1;
+    if (
+      nodes > MAX_OUTBOX_PAYLOAD_NODES ||
+      depth > MAX_OUTBOX_PAYLOAD_DEPTH
+    ) {
+      return false;
+    }
+
+    if (
+      candidate === null ||
+      typeof candidate === "boolean" ||
+      (typeof candidate === "number" && Number.isFinite(candidate))
+    ) {
+      return true;
+    }
+
+    if (typeof candidate === "string") {
+      return (
+        !candidate.includes("\0") &&
+        Buffer.byteLength(candidate, "utf8") <= MAX_OUTBOX_STRING_BYTES &&
+        !looksLikeAbsolutePath(candidate) &&
+        !looksLikeCredential(candidate)
+      );
+    }
+
+    if (typeof candidate !== "object" || visited.has(candidate)) {
+      return false;
+    }
+    visited.add(candidate);
+
+    if (Array.isArray(candidate)) {
+      return (
+        candidate.length <= MAX_OUTBOX_ARRAY_ITEMS &&
+        candidate.every((item) => visit(item, depth + 1))
+      );
+    }
+
+    const prototype = Object.getPrototypeOf(candidate);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return false;
+    }
+
+    const entries = Object.entries(candidate);
+    if (entries.length > MAX_OUTBOX_OBJECT_PROPERTIES) {
+      return false;
+    }
+    return entries.every(([key, item]) => {
+      const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+      return (
+        key.length > 0 &&
+        key.length <= MAX_OUTBOX_PROPERTY_NAME_LENGTH &&
+        !forbiddenOutboxPropertyNames.has(normalizedKey) &&
+        visit(item, depth + 1)
+      );
+    });
+  };
+
+  if (!visit(value, 0)) return false;
+  try {
+    const encoded = JSON.stringify(value);
+    return (
+      typeof encoded === "string" &&
+      Buffer.byteLength(encoded, "utf8") <= MAX_OUTBOX_PAYLOAD_BYTES
+    );
+  } catch {
+    return false;
+  }
+}
+
+function looksLikeAbsolutePath(value: string): boolean {
+  return (
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    /^\\\\/.test(value) ||
+    /^\/(?:[^/]|$)/.test(value)
+  );
+}
+
+function looksLikeCredential(value: string): boolean {
+  return (
+    /\bBearer\s+[A-Za-z0-9._~+/-]{8,}={0,2}\b/i.test(value) ||
+    /\bsk-[A-Za-z0-9_-]{8,}\b/i.test(value) ||
+    /\bAIza[0-9A-Za-z_-]{20,}\b/.test(value) ||
+    /\b(?:api[-_]?key|access[-_]?token|password|secret)\s*[:=]\s*\S{6,}/i.test(
+      value,
+    )
+  );
 }

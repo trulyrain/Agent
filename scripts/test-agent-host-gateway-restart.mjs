@@ -8,6 +8,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 
 const repositoryRoot = process.cwd();
+const expectedProtocolVersion = 3;
+const expectedSchemaVersion = 8;
 const hostEntry = path.join(repositoryRoot, ".ari-build", "agent-host", "main.js");
 const gatewayEntry = path.join(repositoryRoot, ".next", "standalone", "server.js");
 if (!existsSync(hostEntry) || !existsSync(gatewayEntry)) {
@@ -34,6 +36,7 @@ try {
     host,
   );
   assert(initialHost.status === "ok", "Agent Host did not acquire the scheduler lease.");
+  assertCurrentHostContract(initialHost, "Initial Agent Host");
 
   let gateway = startGateway();
   children.push(gateway);
@@ -43,6 +46,7 @@ try {
     gateway,
   );
   assert(initialGateway.status === "ready", "Initial Gateway did not see a ready Agent Host.");
+  assertCurrentHostContract(initialGateway.health, "Initial Gateway");
 
   const transition = await rpc("state.transition", {
     aggregateType: "run",
@@ -60,6 +64,7 @@ try {
     `http://127.0.0.1:${hostPort}/health`,
     5_000,
   );
+  assertCurrentHostContract(hostWhileGatewayDown, "Agent Host while Gateway was down");
   assert(hostWhileGatewayDown.pid === initialHost.pid, "Agent Host PID changed while Gateway was down.");
   assert(hostWhileGatewayDown.lease?.epoch === initialHost.lease?.epoch, "Scheduler lease epoch changed while Gateway was down.");
 
@@ -70,6 +75,7 @@ try {
     45_000,
     gateway,
   );
+  assertCurrentHostContract(restartedGateway.health, "Restarted Gateway");
   const events = await rpc("outbox.list", { afterSequence: 0, limit: 20 });
   assert(restartedGateway.health?.pid === initialHost.pid, "Restarted Gateway attached to a different Host PID.");
   assert(restartedGateway.health?.hostId === initialHost.hostId, "Restarted Gateway attached to a different Host identity.");
@@ -85,6 +91,8 @@ try {
       hostIdentityStable: true,
       leaseEpochStable: true,
       durableEventRecovered: true,
+      protocolVersion: expectedProtocolVersion,
+      schemaVersion: expectedSchemaVersion,
     }),
   );
 } finally {
@@ -153,7 +161,7 @@ async function rpc(method, params, idempotencyKey) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      protocolVersion: 2,
+      protocolVersion: expectedProtocolVersion,
       requestId: randomUUID(),
       method,
       params,
@@ -231,8 +239,20 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function assertCurrentHostContract(health, label) {
+  assert(
+    health?.protocolVersion === expectedProtocolVersion,
+    `${label} did not negotiate Agent Host protocol ${expectedProtocolVersion}.`,
+  );
+  assert(
+    health?.schemaVersion === expectedSchemaVersion,
+    `${label} did not negotiate Agent Host schema ${expectedSchemaVersion}.`,
+  );
+}
+
 function safeError(error) {
-  return error instanceof Error ? error.name : "UnknownError";
+  if (!(error instanceof Error)) return "UnknownError";
+  return /^HTTP \d{3}$/u.test(error.message) ? error.message : error.name;
 }
 
 function safeChildDiagnostic(child) {

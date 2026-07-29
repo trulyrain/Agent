@@ -4,8 +4,8 @@
     "lib": ["ES2022"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rootDir": "src/agent-host",
-    "outDir": ".ari-build/agent-host",
+    "rootDir": "src",
+    "outDir": ".ari-build",
     "strict": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
@@ -14,6 +14,6 @@
     "sourceMap": true,
     "resolveJsonModule": true
   },
-  "include": ["src/agent-host/**/*.ts"],
+  "include": ["src/agent-host/**/*.ts", "src/core/registry.ts"],
   "exclude": ["src/agent-host/**/*.test.ts"]
 }

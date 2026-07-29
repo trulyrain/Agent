@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import {
   appendFile,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -51,7 +53,7 @@ describe("FramedAppendLog", () => {
     expect(frames[1]).toMatchObject({
       generation: 1,
       byteLength: Buffer.byteLength("safe 답변 [redacted] [redacted]", "utf8"),
-      sha256: sha256("safe 답변 [redacted] [redacted]"),
+      sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       payload: "safe 답변 [redacted] [redacted]",
     });
     expect(log.cursor()).toEqual({
@@ -81,6 +83,13 @@ describe("FramedAppendLog", () => {
     expect(JSON.stringify([...firstPage.frames, ...secondPage.frames]))
       .not.toContain(secret);
     const wireText = await readFile(filePath, "utf8");
+    expect(
+      wireText
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .map((wire) => wire.version),
+    ).toEqual([2, 2, 2]);
     expect(wireText).not.toContain(secret);
     expect(wireText).not.toContain(Buffer.from(secret).toString("base64"));
     expect(wireText).not.toContain(prompt);
@@ -116,6 +125,95 @@ describe("FramedAppendLog", () => {
       },
     });
     log.dispose();
+  });
+
+  it("registers bounded dynamic sensitive values before output without persisting raw or base64 canaries", async () => {
+    const { filePath } = await temporaryLog();
+    const prompt = "dynamic runtime prompt canary";
+    const promptFragment = "runtime prompt";
+    const workspace = "C:\\Ari\\workspaces\\dynamic-project";
+    const payload = `result ${prompt} from ${workspace}`;
+    const log = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-dynamic-redaction",
+      generation: 1,
+    });
+
+    log.registerSensitiveValues([
+      workspace,
+      promptFragment,
+      prompt,
+      prompt,
+    ]);
+    const frame = await log.append("message", payload);
+    expect(frame.payload).toBe("result [redacted] from [redacted]");
+
+    const wireText = await readFile(filePath, "utf8");
+    for (const canary of [prompt, workspace, payload]) {
+      expect(wireText).not.toContain(canary);
+      expect(wireText).not.toContain(
+        Buffer.from(canary, "utf8").toString("base64"),
+      );
+    }
+  });
+
+  it("locks dynamic sensitive value registration as soon as append starts", async () => {
+    const { filePath } = await temporaryLog();
+    const lateCanary = "late sensitive registration canary";
+    const log = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-redaction-locked",
+      generation: 1,
+    });
+
+    const append = log.append("status", "starting");
+    let registrationError: unknown;
+    try {
+      log.registerSensitiveValues([lateCanary]);
+    } catch (error) {
+      registrationError = error;
+    }
+    expect(registrationError).toMatchObject({
+      code: "runtime_output_redaction_locked",
+      status: 409,
+    });
+    expect(String(registrationError)).not.toContain(lateCanary);
+    await append;
+  });
+
+  it("fails closed for append, checkpoint, and registration after disposal", async () => {
+    const { filePath } = await temporaryLog();
+    const disposedCanary = "disposed sensitive registration canary";
+    const log = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-redaction-disposed",
+      generation: 1,
+    });
+    log.registerSensitiveValues(["registered before disposal"]);
+    log.dispose();
+    log.dispose();
+
+    await expect(
+      log.append("status", "must-not-persist"),
+    ).rejects.toMatchObject({
+      code: "runtime_output_disposed",
+      status: 410,
+    });
+    await expect(log.checkpoint()).rejects.toMatchObject({
+      code: "runtime_output_disposed",
+      status: 410,
+    });
+    let registrationError: unknown;
+    try {
+      log.registerSensitiveValues([disposedCanary]);
+    } catch (error) {
+      registrationError = error;
+    }
+    expect(registrationError).toMatchObject({
+      code: "runtime_output_disposed",
+      status: 410,
+    });
+    expect(String(registrationError)).not.toContain(disposedCanary);
   });
 
   it("rejects an oversized payload without consuming a sequence", async () => {
@@ -162,6 +260,91 @@ describe("FramedAppendLog", () => {
     expect(verified.frames.map((item) => item.payload)).toEqual([
       "durable answer",
     ]);
+  });
+
+  it("chains every v2 frame across a generation boundary", async () => {
+    const { filePath } = await temporaryLog();
+    const firstGeneration = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-generation-chain",
+      generation: 1,
+    });
+    const first = await firstGeneration.append("terminal", "interrupted");
+
+    const secondGeneration = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-generation-chain",
+      generation: 2,
+    });
+    const second = await secondGeneration.append("status", "restarted");
+    const checkpoint = await secondGeneration.checkpoint();
+    const wires = (await readFile(filePath, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(wires).toHaveLength(2);
+    expect(wires[0]).toMatchObject({
+      version: 2,
+      generation: 1,
+      sequence: 1,
+      previousSha256: null,
+      sha256: first.sha256,
+    });
+    expect(wires[1]).toMatchObject({
+      version: 2,
+      generation: 2,
+      sequence: 1,
+      previousSha256: first.sha256,
+      sha256: second.sha256,
+    });
+    expect(recomputeV2WireSha256(wires[1]!)).toBe(second.sha256);
+
+    const verified = await readFramedLog(filePath, {
+      sessionId: "session-generation-chain",
+      generation: 2,
+      expectedCheckpoint: checkpoint,
+      limit: 10,
+    });
+    expect(verified.gap).toBeUndefined();
+    expect(verified.frames.map((frame) => frame.payload)).toEqual([
+      "restarted",
+    ]);
+  });
+
+  it("rejects a locally self-consistent v2 frame that breaks the generation-boundary link", async () => {
+    const { filePath } = await temporaryLog();
+    const firstGeneration = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-generation-link-tamper",
+      generation: 1,
+    });
+    const first = await firstGeneration.append("terminal", "interrupted");
+    const secondGeneration = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-generation-link-tamper",
+      generation: 2,
+    });
+    await secondGeneration.append("status", "restarted");
+
+    await mutateWireFrame(filePath, 1, (wire) => {
+      wire.previousSha256 = "0".repeat(64);
+      wire.sha256 = recomputeV2WireSha256(wire);
+    });
+    const page = await readFramedLog(filePath, {
+      sessionId: "session-generation-link-tamper",
+      generation: 2,
+      limit: 10,
+    });
+
+    expect(page.frames).toEqual([]);
+    expect(page.gap).toMatchObject({
+      reason: "chain-link-mismatch",
+      actualGeneration: 2,
+      actualSequence: 1,
+      expectedHash: first.sha256,
+      actualHash: "0".repeat(64),
+    });
   });
 
   it("enforces typed per-session frame and byte limits without consuming a sequence", async () => {
@@ -276,6 +459,94 @@ describe("FramedAppendLog", () => {
     });
   });
 
+  it("fails closed for durable proof and append when a legacy v1 prefix exists", async () => {
+    const { filePath } = await temporaryLog();
+    const payload = "legacy display only";
+    const legacyWire = {
+      version: 1,
+      sessionId: "session-legacy-v1",
+      generation: 1,
+      sequence: 1,
+      kind: "message",
+      byteLength: Buffer.byteLength(payload, "utf8"),
+      sha256: sha256(payload),
+      payloadBase64: Buffer.from(payload, "utf8").toString("base64"),
+    };
+    const original = `${JSON.stringify(legacyWire)}\n`;
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, original, "utf8");
+
+    const displayOnly = await readFramedLog(filePath, {
+      sessionId: "session-legacy-v1",
+      generation: 1,
+      limit: 10,
+    });
+    expect(displayOnly.gap).toBeUndefined();
+    expect(displayOnly.frames).toMatchObject([
+      { payload, sha256: legacyWire.sha256 },
+    ]);
+
+    const durableProof = await readFramedLog(filePath, {
+      sessionId: "session-legacy-v1",
+      generation: 1,
+      expectedCheckpoint: {
+        sequence: 1,
+        hash: legacyWire.sha256,
+      },
+      limit: 10,
+    });
+    expect(durableProof.frames).toEqual([]);
+    expect(durableProof.gap).toMatchObject({
+      reason: "legacy-frame-unverifiable",
+      actualGeneration: 1,
+      actualSequence: 1,
+    });
+
+    await expect(
+      FramedAppendLog.open({
+        filePath,
+        sessionId: "session-legacy-v1",
+        generation: 1,
+      }),
+    ).rejects.toThrow("Legacy framed log v1 files are read-only");
+    expect(await readFile(filePath, "utf8")).toBe(original);
+  });
+
+  it("detects an earlier payload rewrite even when its local v2 fields are recomputed", async () => {
+    const { filePath } = await temporaryLog();
+    const log = await FramedAppendLog.open({
+      filePath,
+      sessionId: "session-chain-rewrite",
+      generation: 1,
+    });
+    await log.append("message", "original answer");
+    await log.append("usage", "{\"outputTokens\":2}");
+    await log.append("terminal", "completed");
+    const checkpoint = await log.checkpoint();
+
+    await mutateWireFrame(filePath, 0, (wire) => {
+      const replacement = Buffer.from("forged answer", "utf8");
+      wire.byteLength = replacement.byteLength;
+      wire.payloadBase64 = replacement.toString("base64");
+      wire.sha256 = recomputeV2WireSha256(wire);
+    });
+    const page = await readFramedLog(filePath, {
+      sessionId: "session-chain-rewrite",
+      generation: 1,
+      expectedCheckpoint: checkpoint,
+      limit: 10,
+    });
+
+    expect(page.frames.map((frame) => frame.payload)).toEqual([
+      "forged answer",
+    ]);
+    expect(page.gap).toMatchObject({
+      reason: "chain-link-mismatch",
+      actualGeneration: 1,
+      actualSequence: 2,
+    });
+  });
+
   it("rejects malformed expected checkpoints before scanning", async () => {
     const { filePath } = await temporaryLog();
     await expect(
@@ -378,6 +649,7 @@ describe("FramedAppendLog", () => {
     await log.append("status", "running");
     await mutateWireFrame(filePath, 1, (frame) => {
       frame.sequence = 3;
+      frame.sha256 = recomputeV2WireSha256(frame);
     });
 
     const sequenceGap = await readFramedLog(filePath, {
@@ -425,4 +697,57 @@ async function mutateWireFrame(
   mutate(frame);
   lines[index] = JSON.stringify(frame);
   await writeFile(filePath, `${lines.join("\n")}\n`, "utf8");
+}
+
+function recomputeV2WireSha256(wire: Record<string, unknown>): string {
+  if (
+    wire.version !== 2 ||
+    typeof wire.sessionId !== "string" ||
+    typeof wire.generation !== "number" ||
+    typeof wire.sequence !== "number" ||
+    typeof wire.kind !== "string" ||
+    typeof wire.byteLength !== "number" ||
+    !(
+      wire.previousSha256 === null ||
+      typeof wire.previousSha256 === "string"
+    ) ||
+    typeof wire.payloadBase64 !== "string"
+  ) {
+    throw new TypeError("Expected a complete wire v2 frame.");
+  }
+  const hash = createHash("sha256");
+  hash.update(Buffer.from("ari.framed-log.chain.v2\0", "utf8"));
+  if (wire.previousSha256) {
+    hash.update(Buffer.from([1]));
+    hash.update(Buffer.from(wire.previousSha256, "hex"));
+  } else {
+    hash.update(Buffer.from([0]));
+  }
+  updateLengthPrefixedTestHash(hash, Buffer.from(wire.sessionId, "utf8"));
+  updateSafeIntegerTestHash(hash, wire.generation);
+  updateSafeIntegerTestHash(hash, wire.sequence);
+  updateLengthPrefixedTestHash(hash, Buffer.from(wire.kind, "utf8"));
+  updateSafeIntegerTestHash(hash, wire.byteLength);
+  updateLengthPrefixedTestHash(
+    hash,
+    Buffer.from(wire.payloadBase64, "base64"),
+  );
+  return hash.digest("hex");
+}
+
+function updateSafeIntegerTestHash(
+  hash: ReturnType<typeof createHash>,
+  value: number,
+): void {
+  const encoded = Buffer.allocUnsafe(8);
+  encoded.writeBigUInt64BE(BigInt(value));
+  hash.update(encoded);
+}
+
+function updateLengthPrefixedTestHash(
+  hash: ReturnType<typeof createHash>,
+  value: Buffer,
+): void {
+  updateSafeIntegerTestHash(hash, value.byteLength);
+  hash.update(value);
 }
