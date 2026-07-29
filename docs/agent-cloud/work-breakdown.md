@@ -299,6 +299,16 @@ warm attach, restart 보존과 secret redaction canary도 통과해 **Beta 완�
 
 완료 조건: 미인증 device의 정보 노출과 action 실행이 0건이고, device revoke가 기존 WebSocket과 token을 즉시 무효화한다.
 
+### AC-07A 현재 판정
+
+2026-07-29 기준 순수 device/session/pairing Zod 계약, 최소 권한 operation
+policy와 detached Agent Host schema v9/journal 후보를 구현했다. pairing
+one-shot, hash-only bearer 저장, session rotation, capability escalation 차단,
+device revoke와 active session 전체의 atomic invalidation을 격리 SQLite에서
+검증했다. 실제 `AGENT_HOST_SCHEMA_VERSION`은 8로 유지하며, v8→v9 offline
+migration/rollback과 RPC, WebAuthn 검증, WebSocket revoke가 통과하기 전에는
+remote route와 bind를 활성화하지 않는다.
+
 ## AC-08 — Custom Agent Platform
 
 목표: 사용자가 향후 맞춤형 Agent를 안전하게 추가하고 평가·배포·rollback한다.

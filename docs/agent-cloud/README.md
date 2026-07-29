@@ -36,6 +36,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-03B Shell Terminal 실행 규격](./ac03b-shell-terminal-execution-spec.md): 지속형 shell terminal의 상태, output cursor, attach, 입력, resize, 종료와 ConPTY activation gate
 - [AC-04/AC-05 구현 보고서](./ac04-ac05-implementation-report.md): Local Git, Forge parity, schema v8, durable orchestration evidence와 실제 외부 canary 보류 항목
 - [AC-06 Web Agent IDE Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md): pane Workbench, Inbox/Review, provenance, Agent revision rollback, 반응형·접근성·Terminal canary evidence
+- [AC-07 Remote PWA·운영 보안 실행 규격](./ac07-remote-pwa-security-spec.md): device/passkey/session/revoke 최소 권한 계약과 remote bind 활성화 전 보안 게이트
 
 ## 현재 구현과의 관계
 
