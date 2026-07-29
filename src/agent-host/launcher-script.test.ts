@@ -127,6 +127,48 @@ describe("Agent Cloud launcher contract", () => {
     expect(source).toContain("$expectedSchemaVersion = 9");
   });
 
+  it("keeps a bounded work-session restart guard alive for the launcher lifetime", async () => {
+    const guardSource = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "windows-work-session-guard.ps1",
+      ),
+      "utf8",
+    );
+
+    expect(source).toContain('"windows-work-session-guard.ps1"');
+    expect(source).toContain("-ParentProcessId $PID");
+    expect(source).toContain("$workGuardProcess = Start-Process");
+    expect(source).toContain("$workGuardProcess.WaitForExit(10000)");
+    expect(source).toContain(
+      "pending restart cancellation is monitored",
+    );
+    expect(guardSource).toContain("SetThreadExecutionState");
+    expect(guardSource).toContain("AbortSystemShutdown");
+    expect(guardSource).toContain("Test-Path -LiteralPath $resolvedStopFile");
+    expect(guardSource).toContain("Get-Process");
+  });
+
+  it("provides an explicit administrator policy and rollback script", async () => {
+    const policySource = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "configure-windows-work-restart-policy.ps1",
+      ),
+      "utf8",
+    );
+
+    expect(policySource).toContain(
+      '"NoAutoRebootWithLoggedOnUsers"',
+    );
+    expect(policySource).toContain('"AlwaysAutoRebootAtScheduledTime"');
+    expect(policySource).toContain('"SetActiveHours"');
+    expect(policySource).toContain("[switch]$RestoreDefault");
+    expect(policySource).toContain("Assert-Administrator");
+  });
+
   it("fails closed on UNC, symlink, or junction database path components before startup", () => {
     const assertion = source.indexOf(
       "function Assert-NonReparseDatabasePath",

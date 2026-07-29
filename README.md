@@ -165,6 +165,24 @@ npm run dev:agent-cloud
 
 기본 주소는 Web `http://127.0.0.1:3100`, Agent Host `http://127.0.0.1:3210`입니다. Agent Host DB는 사용자 profile의 `%LOCALAPPDATA%\Ari\agent-host\ari-agent-host.db`에 생성됩니다. 이 명령은 원격 Forge 쓰기와 대화형 terminal은 켜지 않습니다. Web Gateway를 종료하면 launcher가 자신이 시작한 Host도 종료합니다. Host를 독립적으로 유지하는 Windows startup/service 등록은 후속 opt-in 운영 단계입니다.
 
+Windows에서는 launcher가 실행되는 동안 별도 work-session guard가 시스템
+절전을 막고 취소 가능한 shutdown/restart를 감시한다. launcher가 종료되면
+guard도 bounded stop signal로 종료된다. Windows Update의 계획된 재부팅을
+로그인 중에도 정책 수준에서 막으려면 **관리자 PowerShell**에서 한 번 실행한다.
+
+```powershell
+.\scripts\configure-windows-work-restart-policy.ps1
+```
+
+이 설정은 업데이트 설치를 중단하지 않고 로그인 중 자동 재부팅을 금지하며,
+Active Hours를 07:00~01:00으로 설정한다. 사용자가 Windows 알림에서 직접
+예약한 재시작은 우선할 수 있다. Ari를 종료한 뒤 Windows 기본 정책으로
+돌리려면 관리자 PowerShell에서 다음을 실행한다.
+
+```powershell
+.\scripts\configure-windows-work-restart-policy.ps1 -RestoreDefault
+```
+
 Codex Runtime, terminal, Local Git과 Forge runtime을 모두 명시적으로
 활성화하려면 다음 명령을 사용합니다.
 

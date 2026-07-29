@@ -29,6 +29,8 @@ $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $hostOutput = Join-Path $repositoryRoot ".tmp-agent-host.out.log"
 $hostError = Join-Path $repositoryRoot ".tmp-agent-host.err.log"
 $hostProcess = $null
+$workGuardProcess = $null
+$workGuardStopFile = $null
 $primaryFailure = $null
 $cleanupFailures = [System.Collections.Generic.List[string]]::new()
 
@@ -348,6 +350,40 @@ $locationPushed = $false
 try {
     Push-Location $repositoryRoot
     $locationPushed = $true
+    $workGuardScript = Join-Path `
+        $PSScriptRoot `
+        "windows-work-session-guard.ps1"
+    if (-not (Test-Path -LiteralPath $workGuardScript -PathType Leaf)) {
+        throw "The Ari work-session guard is unavailable."
+    }
+    $workGuardDirectory = Join-Path `
+        $repositoryRoot `
+        ".ari-build\work-session-guard"
+    New-Item `
+        -ItemType Directory `
+        -Path $workGuardDirectory `
+        -Force | Out-Null
+    $workGuardStopFile = Join-Path `
+        $workGuardDirectory `
+        "$([Guid]::NewGuid().ToString('N')).stop"
+    $workGuardArguments =
+        "-NoProfile -ExecutionPolicy Bypass -File " +
+        "`"$workGuardScript`" -ParentProcessId $PID " +
+        "-StopFile `"$workGuardStopFile`""
+    $workGuardProcess = Start-Process `
+        -FilePath "powershell.exe" `
+        -ArgumentList $workGuardArguments `
+        -WorkingDirectory $repositoryRoot `
+        -WindowStyle Hidden `
+        -PassThru
+    Start-Sleep -Milliseconds 250
+    $workGuardProcess.Refresh()
+    if ($workGuardProcess.HasExited) {
+        throw "The Ari work-session guard exited before startup."
+    }
+    Write-Host `
+        "Ari work-session guard is active. Automatic sleep is blocked and pending restart cancellation is monitored."
+
     $env:ARI_AGENT_HOST_TOKEN = $sessionToken
     $env:ARI_AGENT_HOST_URL = "http://127.0.0.1:$AgentHostPort"
     $env:ARI_AGENT_HOST_PORT = [string]$AgentHostPort
@@ -469,6 +505,35 @@ finally {
         )
     }
     finally {
+        if ($null -ne $workGuardProcess) {
+            try {
+                if (-not $workGuardProcess.HasExited) {
+                    [System.IO.File]::WriteAllText(
+                        $workGuardStopFile,
+                        "stop",
+                        [System.Text.Encoding]::UTF8
+                    )
+                    if (-not $workGuardProcess.WaitForExit(10000)) {
+                        [void]$cleanupFailures.Add(
+                            "The Ari work-session guard did not stop within its bounded shutdown window."
+                        )
+                    }
+                }
+            }
+            catch {
+                [void]$cleanupFailures.Add(
+                    "The Ari work-session guard shutdown could not be verified."
+                )
+            }
+            finally {
+                if ($null -ne $workGuardStopFile) {
+                    Remove-Item `
+                        -LiteralPath $workGuardStopFile `
+                        -Force `
+                        -ErrorAction SilentlyContinue
+                }
+            }
+        }
         $environmentRestoreFailed = $false
         try {
             foreach ($name in $managedEnvironment) {
