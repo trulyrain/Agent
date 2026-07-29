@@ -1,8 +1,8 @@
 # AC-04 / AC-05 구현 보고서
 
-상태: **실제 Codex Coder worktree 산출물·Luna 검증 canary 및 GitHub Draft PR canary 완료, GitHub parity를 현재 AC05-06 대상으로 사용**
+상태: **실제 mixed-provider Work의 Codex Coder 산출물·Luna 검증·GitHub branch push·Draft PR #2 완료, GitHub parity를 현재 AC05-06 대상으로 사용**
 
-기준일: 2026-07-28
+기준일: 2026-07-29
 
 ## 판정
 
@@ -10,20 +10,23 @@ AC-04와 AC-05의 Host-owned 구현, offline migration, mock Forge
 conformance, local Git integration, durable orchestration E2E와 실제 Ari Web
 Work→Agent Host RPC 통합은 통과했다.
 2026-07-27에는 사용자가 지정한 GitHub 테스트 저장소에서 exact R2 승인을
-받아 실제 Draft PR #1을 생성했다. 다음 외부 조건은 아직 완료하지 않았다.
+받아 실제 Draft PR #1을 생성했다. 2026-07-29에는 실제 mixed-provider
+Work Run의 Host commit을 별도 exact R2 승인으로 GitHub에 push하고, 다시
+분리된 exact R2 승인으로 Draft PR #2를 생성했다. 다음 외부 조건은 아직
+완료하지 않았다.
 
 - 실제 GitLab/GitHub credential의 auth/expiry/revoke canary
-- 실제 GitHub/GitLab push credential canary와 원격 상태 확인
 - GitLab draft MR을 포함하는 원래 AC05-06 first Run. 현재 GitLab 서버가
   HTTP-only이므로 보안 정책을 낮추지 않고 후속 HTTPS 전환 시점까지 제외
+- 실제 GitHub mutation 직후 Host를 강제 종료하는 외부 failure injection.
+  동일 경계의 synthetic remote crash/restart와 실제 GitHub idempotent replay는
+  각각 통과했지만 둘을 한 외부 canary에서 결합하지 않았다.
 
-따라서 AC04-06의 GitHub Draft PR 실제 remote evidence는 확보했지만,
-AC04-09는 실제 Host process와 격리 remote failure injection으로 통과했고,
-실제 외부 원격 push와 AC05-06 전체 acceptance는 아직 없다. 이를 완료하기 전에는
-AC-04/AC-05 production acceptance를 완료로 표시하지 않는다. 자동 첫 Run은
-실제 adapter와 동일한 계약을 사용하는 격리된 remote mock이고, 외부 canary의
-Work 모델은 비용 없는 Demo provider를 사용했으므로 실제 specialist 모델
-호출 acceptance로 간주하지 않는다.
+따라서 현재 개인 배포의 GitHub parity 기준으로 AC04-06의 실제 approved
+write와 AC05-06의 Research→Coder→Verifier→Main→push→Draft PR 연결은
+확보했다. AC04-09는 실제 Host process와 격리 remote failure injection으로
+통과했고 실제 GitHub replay도 중복 0을 확인했지만, 위 미결 외부 조건 때문에
+AC-04/AC-05 전체 production acceptance를 완료로 표시하지 않는다.
 
 ## 구현된 경계
 
@@ -459,10 +462,40 @@ Host가 실제 정산한 usage는 다음과 같다.
 
 각 attempt의 token source는 provider 또는 runtime으로 정산됐다. cost
 telemetry는 제공되지 않아 비용은 측정 불가이며, 저장된 0을 실제 비용
-0으로 해석하지 않는다. 이 canary는 재부팅 복구, mixed provider,
-Host-owned artifact와 품질 판정 경계를 입증하지만 외부 branch push와
-Draft PR/MR을 수행하지 않았으므로 AC04/AC05 production acceptance를
-닫지 않는다.
+0으로 해석하지 않는다. 이 시점의 local canary는 재부팅 복구, mixed
+provider, Host-owned artifact와 품질 판정 경계를 입증했고 아래의 별도
+승인된 Forge action이 동일 Run에 외부 branch와 Draft PR을 연결했다.
+
+## 같은 Run의 실제 GitHub push와 Draft PR
+
+2026-07-29 완료 Run
+`c478a3d6-45bb-4025-b2d7-72fcb126384c`의 exact Host commit을 기존 ready
+GitHub connection revision 1과 같은 Run ID에 결합했다. Agent나 브라우저에
+credential 또는 canonical repository path를 전달하지 않고, 관리 workspace
+안의 exact Attempt worktree를 private stage로 Host에 전달했다.
+
+- repository: `trulyrain/Agent`
+- source commit:
+  `2770e78d4f322e3fedd92998b7dc19d49c97da2e`
+- source branch:
+  `ari/301b07da-aac2-4f14-b4c4-81baa073b8a7/c478a3d6-45bb-4025-b2d7-72fcb126384c/1c3b34d1-8acc-4fab-b35f-699d2c8f277e/attempt-47fb31edee21d6f4aac1d0e8e489dc0cbc0a305e`
+- push exact R2 payload hash:
+  `f92111852603a3b7b6b20168a7a6c25de74c30d248b7c9aafa7615cd7ab1601e`
+- push Host result: `applied`, version 3
+- Draft PR exact R2 payload hash:
+  `60e6bf679b52f6c3a9ef60cd5268e05323bb033a9740a3df38e146b8ddb6e32a`
+- Draft PR Host result: `applied`, version 3, external object `2`
+- GitHub state:
+  [Draft PR #2](https://github.com/trulyrain/Agent/pull/2),
+  `OPEN / Draft`, base `main`
+
+독립 `ls-remote`와 GitHub PR 조회에서 branch와 PR head가 모두 exact source
+commit과 일치했다. Push와 Draft PR 각각 동일 action/idempotency를 다시
+전달했을 때 Host는 같은 version 3 기록과 같은 외부 객체를 반환했다.
+같은 head branch의 PR 조회 결과도 #2 한 건뿐이어서 duplicate branch
+update와 duplicate PR은 0건이다. 이는 현재 GitHub parity의 실제
+AC04-06/AC05-06 원격 evidence다. GitLab HTTPS 전환과 실제 외부 mutation
+타이밍의 Host-crash 결합 canary는 별도 미검증으로 유지한다.
 
 ## 자동 evidence
 
@@ -546,11 +579,11 @@ Draft PR/MR을 수행하지 않았으므로 AC04/AC05 production acceptance를
 8. 현재 GitHub parity 대상에서 `npm run preflight:ac05:first-run`이
    blocker 0으로 통과하는지 확인한다. GitLab HTTPS 전환 뒤에는
    `npm run preflight:ac05:first-run:gitlab`도 실행한다.
-9. 실제 등록 Research provider/Codex/verifier Run과 실제 Codex Coder
-   artifact canary는 통과했다. 현재는 기존 GitHub 연결로 branch push와
-   Draft PR canary를 수행한다. GitLab Draft MR은 서버가 HTTPS로 전환된
-   뒤 별도 재개한다.
+9. 실제 등록 Research provider/Codex/verifier Run, 실제 Codex Coder
+   artifact와 같은 Run의 GitHub branch push/Draft PR #2는 통과했다.
+   GitLab Draft MR은 서버가 HTTPS로 전환된 뒤 별도 재개한다.
 10. remote branch/MR 중복 0과 credential leak 0을 확인한다.
 
-실제 GitLab branch push와 draft MR canary 전에는 schema v8
-구현을 production-ready로 표시하지 않는다.
+GitLab HTTPS 전환 또는 그 범위의 명시적 제외 결정과 실제 외부 mutation
+타이밍의 Host-crash 결합 canary 전에는 schema v8 전체 구현을
+production-ready로 표시하지 않는다.

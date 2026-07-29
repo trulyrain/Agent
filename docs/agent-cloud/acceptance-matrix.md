@@ -143,10 +143,13 @@ system-managed+read-only source workspace, ready Forge credential을
 Codex Terra Coder, Luna verifier 두 단계와 Sol synthesizer를 거친 Run
 `c478a3d6-45bb-4025-b2d7-72fcb126384c`가 완료됐다. Host-owned isolated
 worktree의 단일 4,099바이트 artifact는 worktree, content-addressed blob과
-Git commit에서 동일 SHA-256으로 재검증됐고 source checkout과 외부 remote
-write는 변경되지 않았다. 이 결과는 mixed-provider/local artifact와 복구
-경계를 보강하지만 external push + Draft PR/MR을 같은 Run에 연결하지
-않았으므로 production acceptance 완료를 의미하지 않는다.
+Git commit에서 동일 SHA-256으로 재검증됐다. 이후 같은 Run과 Host commit
+`2770e78d4f322e3fedd92998b7dc19d49c97da2e`을 별도 exact R2 승인 두 건으로
+GitHub branch push와
+[Draft PR #2](https://github.com/trulyrain/Agent/pull/2)에 연결했다.
+원격 branch/PR head가 exact commit과 일치하고 Push/PR 각각의 동일
+idempotency replay 및 같은 head PR 조회에서 duplicate external action
+0건을 확인했다.
 workspace root path는 browser projection에 포함되지 않으며
 desktop/tablet/mobile 레이아웃과 접근성 회귀를 통과했다. 이 UI는 blocker를
 해결하거나 외부 canary를 대신하지 않는다. 2026-07-28 실제 Registry에서는
@@ -158,10 +161,13 @@ injection에서 remote push 1회, 중복 0, 재시작 후 `applied`, replay stab
 credential/path RPC 노출 0으로 통과했다. Forge Web은 push와 Draft 변경
 요청을 각각 별도 exact R2로 승인하며 desktop/tablet/mobile E2E를 통과했다.
 
-다만 실제 외부 credential을 사용한 branch push와 AC05-06의 GitLab draft
-MR까지 같은 Run에 연결한 전체 흐름은 아직 완료되지 않았다. 따라서
-AC-04와 AC-05 production acceptance는
-아직 완료로 표시하지 않는다. 상세 evidence와 운영 전 절차는
+현재 개인 배포의 GitHub parity 기준에서는 AC04-06 approved write와
+AC05-06의 Research→Coder→Verifier→Main→push→Draft PR 흐름이 실제
+remote state로 통과했다. 다만 HTTP-only GitLab을 낮은 TLS 정책으로
+우회하지 않았고, 실제 GitHub mutation 직후 Host를 강제 종료하는 외부
+failure injection은 synthetic remote crash/restart 및 실제 GitHub replay와
+분리되어 있다. 따라서 AC-04와 AC-05 전체 production acceptance는 아직
+완료로 표시하지 않는다. 상세 evidence와 운영 전 절차는
 [AC-04/AC-05 구현 보고서](./ac04-ac05-implementation-report.md)를 따른다.
 | AC07-01 | unauthorized | 미인증/폐기 device가 metadata, transcript, file, action에 접근 0 | security test |
 | AC07-02 | revoke | device revoke 즉시 기존 token/WebSocket 모두 종료 | E2E security test |
