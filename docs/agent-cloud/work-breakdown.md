@@ -276,8 +276,7 @@ Browser Lab은 terminal/Run/Review 핵심이 안정된 뒤 AC-06 후반에 추�
 Agent/Provider/runtime/model/reasoning/usage provenance, Agent revision rollback과
 360/768/desktop E2E를 통과했다. 실제 Host-owned Terminal 두 process,
 warm attach, restart 보존과 secret redaction canary도 통과해 **Beta 완료**로
-판정한다. managed Browser Lab은 Beta 후속 확장이고 AC-07/AC-08은 시작하지
-않았다. 상세 결과는
+판정한다. managed Browser Lab은 Beta 후속 확장이다. 상세 결과는
 [AC-06 Web Agent IDE Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md)를
 따른다.
 
@@ -299,15 +298,20 @@ warm attach, restart 보존과 secret redaction canary도 통과해 **Beta 완�
 
 완료 조건: 미인증 device의 정보 노출과 action 실행이 0건이고, device revoke가 기존 WebSocket과 token을 즉시 무효화한다.
 
-### AC-07A 현재 판정
+### AC-07A/AC-07B 현재 판정
 
-2026-07-29 기준 순수 device/session/pairing Zod 계약, 최소 권한 operation
-policy와 detached Agent Host schema v9/journal 후보를 구현했다. pairing
-one-shot, hash-only bearer 저장, session rotation, capability escalation 차단,
-device revoke와 active session 전체의 atomic invalidation을 격리 SQLite에서
-검증했다. 실제 `AGENT_HOST_SCHEMA_VERSION`은 8로 유지하며, v8→v9 offline
-migration/rollback과 RPC, WebAuthn 검증, WebSocket revoke가 통과하기 전에는
-remote route와 bind를 활성화하지 않는다.
+2026-07-29 기준 AC-07A 순수 계약에 이어 AC-07B의 Agent Host schema v9,
+v8→v9 offline migration/rollback, redacted inventory RPC, version-fenced
+idempotent revoke, same-origin loopback 관리 API와 Settings 장치/세션 UI를
+구현했다. pairing one-shot, hash-only bearer 저장, session rotation,
+capability escalation 차단, device revoke와 active session 전체의 atomic
+invalidation을 격리 SQLite에서 검증했다. 관리 UI는 desktop/tablet/mobile
+접근성과 overflow 검증을 통과했다.
+
+이 묶음은 원격 접속 활성화가 아니다. 다음 AC-07C는 WebAuthn pairing과
+assertion, dedicated authenticated `/api/remote` projection, TLS/private
+overlay, CSRF/rate-limit, WebSocket epoch disconnect를 순서대로 구현한다.
+이 gate 전까지 `remoteBindEnabled=false`와 loopback-only를 유지한다.
 
 ## AC-08 — Custom Agent Platform
 

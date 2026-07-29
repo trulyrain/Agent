@@ -38,7 +38,7 @@ afterEach(async () => {
 describe("AgentHostDatabase", () => {
   it("opens a versioned SQLite database in WAL mode and creates a valid backup", async () => {
     const { database, directory } = await temporaryDatabase();
-    expect(database.schemaVersion).toBe(8);
+    expect(database.schemaVersion).toBe(9);
     expect(database.journalMode().toLowerCase()).toBe("wal");
     expect(() => database.assertIntegrity()).not.toThrow();
 

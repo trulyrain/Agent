@@ -1,6 +1,6 @@
 # AC-07 Remote PWA와 운영 보안 실행 규격
 
-상태: **AC-07A 계약 구현 중, remote bind 비활성**
+상태: **AC-07B loopback 관리 기반 완료, remote bind 비활성**
 
 기준일: 2026-07-29
 
@@ -71,7 +71,7 @@ R2 승인은 device와 session에 별도 capability가 동시에 있을 때만 �
 
 ## 5. 저장 계약
 
-AC-07A의 순수 계약은 다음을 분리한다.
+AC-07의 저장 계약은 다음을 분리한다.
 
 - `RemoteDevice v1`
 - `RemoteSession v1`
@@ -79,19 +79,38 @@ AC-07A의 순수 계약은 다음을 분리한다.
 - public inventory projection
 - immutable remote security audit
 
-Agent Host durable schema에는 hash와 WebAuthn public credential만 저장한다.
-실제 schema version 변경은 offline backup, round-trip, restart, rollback,
-unknown/corrupt fail-closed 테스트와 함께 별도 묶음으로 수행한다.
+Agent Host durable schema v9에는 hash와 WebAuthn public credential만
+저장한다. v8→v9 변경은 운영 DB를 직접 수정하는 앱 경로가 아니라 offline
+backup/restore 도구로만 수행하며 exact v8 fingerprint, exclusive migration,
+post-write rollback 거절과 failure restore를 검증한다.
 
-## 6. 현재 구현과 중단 조건
+## 6. AC-07B 현재 구현
 
-현재 구현은 `src/core/remote-access.ts`의 strict Zod 계약, 최소 권한
-operation policy, revoke/expiry 상태 전이와 detached schema v9/journal
-후보까지다. 격리 SQLite에서 pairing one-shot, immutable hash binding,
-session rotation, capability escalation 차단, atomic device/session revoke와
-손상 capability fail-closed를 검증한다. 실제 Host schema version은 8로
-유지한다.
-remote route, PWA install surface와 network bind는 아직 활성화하지 않는다.
+2026-07-29 기준 다음 경계가 연결됐다.
+
+- Agent Host schema version 9와 protocol `0.4.0-ac07`
+- v8→v9 offline migration, exact backup, unchanged-image rollback과
+  post-write rollback fail-closed
+- credential/token/CSRF/auth epoch를 제외한 장치·세션 public projection
+- version-fenced, idempotent `remote.device.revoke` Host RPC
+- same-origin loopback 전용 장치/세션 inventory와 revoke 관리 API
+- Settings의 장치·세션/capability/revision 확인과 explicit revoke UI
+- 360px, 768px, desktop responsive/accessibility E2E
+
+장치 폐기는 device auth epoch를 증가시키고 해당 device의 active session을
+같은 Host transaction에서 모두 폐기한다. browser가 받는 장치 관리
+revision은 optimistic fence 용도이며 credential과 bearer hash는 포함하지
+않는다.
+
+새 장치 연결은 이유가 표시된 disabled control이다. WebAuthn assertion
+검증, dedicated remote authentication route, TLS/private overlay,
+CSRF/rate-limit, WebSocket epoch disconnect와 PWA surface가 없으므로
+remote bind는 계속 false다. loopback 관리 API는 remote client API가 아니다.
+
+## 7. 중단 조건
+
+remote authentication route, PWA install surface와 network bind는 아직
+활성화하지 않는다.
 
 다음 중 하나라도 실패하면 remote bind를 제공하지 않는다.
 

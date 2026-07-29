@@ -57,6 +57,8 @@ import { GitWorkspaceJournalV7 } from "./workspace/git-workspace-journal-v7";
 import {
   AGENT_CLOUD_SCHEMA_V8_SQL,
 } from "./orchestration/agent-cloud-schema-v8";
+import { REMOTE_ACCESS_SCHEMA_V9_SQL } from "./remote/remote-access-schema-v9";
+import { RemoteAccessJournalV9 } from "./remote/remote-access-journal-v9";
 import { DurableOrchestrationJournalV8 } from "./orchestration/durable-orchestration-journal-v8";
 import { DurableForgeJournalV8 } from "./forge/durable-forge-journal-v8";
 import {
@@ -648,9 +650,14 @@ const MIGRATIONS = [
     sql: AGENT_CLOUD_SCHEMA_V8_SQL,
     checksum: sha256(AGENT_CLOUD_SCHEMA_V8_SQL),
   },
+  {
+    version: 9,
+    sql: REMOTE_ACCESS_SCHEMA_V9_SQL,
+    checksum: sha256(REMOTE_ACCESS_SCHEMA_V9_SQL),
+  },
 ] as const;
 
-export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
 export interface AgentHostMigrationChecksumEntry {
   readonly id: AgentHostMigrationId;
@@ -1465,6 +1472,7 @@ export class AgentHostDatabase {
   private gitWorkspaceJournal?: GitWorkspaceJournalV7;
   private durableOrchestrationJournal?: DurableOrchestrationJournalV8;
   private durableForgeJournal?: DurableForgeJournalV8;
+  private remoteAccessJournal?: RemoteAccessJournalV9;
   readonly schemaVersion: number;
 
   constructor(
@@ -1611,6 +1619,16 @@ export class AgentHostDatabase {
     }
     this.durableForgeJournal ??= new DurableForgeJournalV8(this.database);
     return this.durableForgeJournal;
+  }
+
+  remoteAccessJournalV9(): RemoteAccessJournalV9 {
+    if (this.schemaVersion < 9 || !this.database.open) {
+      throw new AgentHostIntegrityError(
+        "The schema-v9 remote access journal is unavailable.",
+      );
+    }
+    this.remoteAccessJournal ??= new RemoteAccessJournalV9(this.database);
+    return this.remoteAccessJournal;
   }
 
   executeIdempotentHostCommand<T>(

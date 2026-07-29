@@ -124,7 +124,7 @@ describe("Agent Cloud launcher contract", () => {
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
     expect(source).toContain("$expectedProtocolVersion = 3");
-    expect(source).toContain("$expectedSchemaVersion = 8");
+    expect(source).toContain("$expectedSchemaVersion = 9");
   });
 
   it("fails closed on UNC, symlink, or junction database path components before startup", () => {

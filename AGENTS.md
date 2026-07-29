@@ -4,11 +4,11 @@
 
 ## 현재 임무
 
-- Terra Phase 1, AC-01/AC-02A/Provider Settings, AC-03A/AC-03B 기준선을 보존한다. 현재 검증 범위는 `docs/agent-cloud/ac04-ac05-implementation-report.md`의 **Local Git/Forge와 durable orchestration**이다.
-- 작업 순서는 `schema v8 계약 -> offline migration/rollback -> Local Git/worktree/artifact -> GitLab read -> 승인된 write/webhook -> GitHub parity -> DAG/routing/attempt/gate/budget/usage -> Host RPC/restart -> first Run -> 실제 외부 canary`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
+- Terra Phase 1, AC-01/AC-02A/Provider Settings, AC-03A/AC-03B, AC-04/AC-05와 AC-06 Beta 기준선을 보존한다. 현재 검증 범위는 `docs/agent-cloud/ac07b-loopback-remote-admin-report.md`의 **schema v9와 loopback 장치·세션 관리 경계**다.
+- 작업 순서는 `AC-04/AC-05/AC-06 기준선 -> schema v8→v9 offline migration/rollback -> hash-only device/session journal -> redacted Host RPC -> loopback 관리 API/UI -> WebAuthn pairing/assertion -> TLS/private overlay/CSRF/rate-limit -> WebSocket revoke -> mobile PWA -> 원격 canary -> opt-in remote bind`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
 - AC-01 Registry/workspace/file browser, AC-02A Agent Host/durable state, Provider/Agent Settings와 exact Chat dispatch 계약을 유지한다.
 - 완료된 비대화형 Codex JSONL session은 기준선으로 보존한다. AC-03B shell input은 same-origin transient request와 Host 메모리에서만 전달하고 DB·outbox·로그·오류·browser response에 원문을 넣지 않는다.
-- Local Git/worktree와 Forge adapter는 schema v8 Host 경계에서만 확장한다. 브라우저 대화형 CLI 로그인, Gemini/Claude/Antigravity parity, 실제 원격 Forge write와 배포는 자동으로 시작하지 않는다.
+- Local Git/worktree와 Forge adapter는 versioned Agent Host 경계에서만 확장한다. 브라우저 대화형 CLI 로그인, Gemini/Claude/Antigravity parity, 실제 원격 Forge write와 배포는 자동으로 시작하지 않는다.
 - 실제 키 폐기·발급, CLI 로그인, 외부 Provider/Forge의 상태 변경은 사용자가 수행하거나 명시적으로 승인해야 하는 외부 선행 조건이다. 이를 완료했다고 추정하지 않는다.
 
 ## 먼저 읽을 문서
@@ -29,6 +29,9 @@
 14. `docs/agent-cloud/ac03b-shell-terminal-execution-spec.md`
 15. `docs/agent-cloud/ac04-workspace-git-forge-spec.md`
 16. `docs/agent-cloud/ac04-ac05-implementation-report.md`
+17. `docs/agent-cloud/ac06-web-agent-ide-beta-report.md`
+18. `docs/agent-cloud/ac07-remote-pwa-security-spec.md`
+19. `docs/agent-cloud/ac07b-loopback-remote-admin-report.md`
 
 지침이 충돌하면 보안 불변조건과 이 파일, Agent Cloud 실행 패킷, 기존 Phase 1 문서, 로드맵 순으로 우선한다.
 

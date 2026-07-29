@@ -167,30 +167,36 @@ export type RemotePairingChallenge = z.infer<
   typeof remotePairingChallengeSchema
 >;
 
-export interface PublicRemoteDevice {
-  schemaVersion: 1;
-  id: string;
-  displayName: string;
-  platform: RemoteDevice["platform"];
-  status: RemoteDevice["status"];
-  capabilities: RemoteCapability[];
-  createdAt: string;
-  lastSeenAt?: string;
-  revokedAt?: string;
-}
+export const publicRemoteDeviceSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().uuid(),
+    displayName: z.string().trim().min(1).max(80),
+    platform: z.enum(["ios", "android", "desktop", "unknown"]),
+    status: z.enum(["active", "revoked"]),
+    capabilities: remoteCapabilitiesSchema,
+    createdAt: z.string().datetime(),
+    lastSeenAt: z.string().datetime().optional(),
+    revokedAt: z.string().datetime().optional(),
+  })
+  .strict();
+export type PublicRemoteDevice = z.infer<typeof publicRemoteDeviceSchema>;
 
-export interface PublicRemoteSession {
-  schemaVersion: 1;
-  id: string;
-  deviceId: string;
-  status: RemoteSession["status"];
-  capabilities: RemoteCapability[];
-  issuedAt: string;
-  lastSeenAt: string;
-  idleExpiresAt: string;
-  absoluteExpiresAt: string;
-  revokedAt?: string;
-}
+export const publicRemoteSessionSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().uuid(),
+    deviceId: z.string().uuid(),
+    status: z.enum(["active", "rotated", "revoked", "expired"]),
+    capabilities: remoteCapabilitiesSchema,
+    issuedAt: z.string().datetime(),
+    lastSeenAt: z.string().datetime(),
+    idleExpiresAt: z.string().datetime(),
+    absoluteExpiresAt: z.string().datetime(),
+    revokedAt: z.string().datetime().optional(),
+  })
+  .strict();
+export type PublicRemoteSession = z.infer<typeof publicRemoteSessionSchema>;
 
 export function projectRemoteDevice(
   device: RemoteDevice,
@@ -203,8 +209,8 @@ export function projectRemoteDevice(
     status: device.status,
     capabilities: [...device.capabilities],
     createdAt: device.createdAt,
-    lastSeenAt: device.lastSeenAt,
-    revokedAt: device.revokedAt,
+    ...(device.lastSeenAt ? { lastSeenAt: device.lastSeenAt } : {}),
+    ...(device.revokedAt ? { revokedAt: device.revokedAt } : {}),
   };
 }
 
@@ -221,7 +227,7 @@ export function projectRemoteSession(
     lastSeenAt: session.lastSeenAt,
     idleExpiresAt: session.idleExpiresAt,
     absoluteExpiresAt: session.absoluteExpiresAt,
-    revokedAt: session.revokedAt,
+    ...(session.revokedAt ? { revokedAt: session.revokedAt } : {}),
   };
 }
 

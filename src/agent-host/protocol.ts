@@ -1,5 +1,9 @@
 import { z } from "zod";
 import {
+  publicRemoteDeviceSchema,
+  publicRemoteSessionSchema,
+} from "../core/remote-access";
+import {
   artifactCaptureParamsSchema,
   repositoryRegisterParamsSchema,
   worktreeCreateParamsSchema,
@@ -30,8 +34,8 @@ import {
 } from "./forge/forge-host-protocol";
 
 export const AGENT_HOST_PROTOCOL_VERSION = 3 as const;
-export const AGENT_HOST_SCHEMA_VERSION = 8 as const;
-export const AGENT_HOST_VERSION = "0.3.0-ac03a";
+export const AGENT_HOST_SCHEMA_VERSION = 9 as const;
+export const AGENT_HOST_VERSION = "0.4.0-ac07";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -920,6 +924,38 @@ export type RuntimeSessionCancelResult = z.infer<
   typeof runtimeSessionCancelResultSchema
 >;
 
+export const remoteDeviceListParamsSchema = z.object({}).strict();
+export const remoteDeviceAdminRecordSchema = z
+  .object({
+    device: publicRemoteDeviceSchema,
+    version: z.number().int().positive().safe(),
+  })
+  .strict();
+export const remoteDeviceListResultSchema = z
+  .object({
+    devices: z.array(remoteDeviceAdminRecordSchema).max(256),
+  })
+  .strict();
+export const remoteSessionListParamsSchema = z
+  .object({ deviceId: z.string().uuid() })
+  .strict();
+export const remoteSessionListResultSchema = z
+  .object({ sessions: z.array(publicRemoteSessionSchema).max(1_000) })
+  .strict();
+export const remoteDeviceRevokeParamsSchema = z
+  .object({
+    deviceId: z.string().uuid(),
+    expectedVersion: z.number().int().positive(),
+    timestamp: z.string().datetime(),
+    auditEventId: z.string().uuid(),
+    correlationHash: z.string().regex(/^[a-f0-9]{64}$/),
+    idempotencyKey: z.string().trim().min(8).max(160),
+  })
+  .strict();
+export const remoteDeviceRevokeResultSchema = z
+  .object({ device: publicRemoteDeviceSchema })
+  .strict();
+
 export const rpcMethodSchema = z.enum([
   "host.status",
   "lease.acquire",
@@ -960,6 +996,9 @@ export const rpcMethodSchema = z.enum([
   "orchestration.command",
   "orchestration.snapshot",
   "orchestration.threadHistory",
+  "remote.device.list",
+  "remote.session.list",
+  "remote.device.revoke",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -987,7 +1026,8 @@ export const rpcRequestSchema = z
         terminalMutationMethod(request.method) ||
         gitMutationMethod(request.method) ||
         request.method === "forge.action.execute" ||
-        request.method === "orchestration.command"
+        request.method === "orchestration.command" ||
+        request.method === "remote.device.revoke"
       ) &&
       !request.idempotencyKey
     ) {
@@ -1001,7 +1041,8 @@ export const rpcRequestSchema = z
       (terminalMutationMethod(request.method) ||
         gitMutationMethod(request.method) ||
         request.method === "forge.action.execute" ||
-        request.method === "orchestration.command") &&
+        request.method === "orchestration.command" ||
+        request.method === "remote.device.revoke") &&
       request.idempotencyKey &&
       (!isRecord(request.params) ||
         request.params.idempotencyKey !== request.idempotencyKey)
@@ -1214,6 +1255,12 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return orchestrationSnapshotParamsSchema;
     case "orchestration.threadHistory":
       return orchestrationThreadHistoryParamsSchema;
+    case "remote.device.list":
+      return remoteDeviceListParamsSchema;
+    case "remote.session.list":
+      return remoteSessionListParamsSchema;
+    case "remote.device.revoke":
+      return remoteDeviceRevokeParamsSchema;
     default:
       return undefined;
   }

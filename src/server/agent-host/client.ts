@@ -9,6 +9,12 @@ import {
   outboxAckResultSchema,
   outboxListParamsSchema,
   outboxListResultSchema,
+  remoteDeviceListParamsSchema,
+  remoteDeviceListResultSchema,
+  remoteDeviceRevokeParamsSchema,
+  remoteDeviceRevokeResultSchema,
+  remoteSessionListParamsSchema,
+  remoteSessionListResultSchema,
   rpcResponseSchema,
   runtimeSessionCancelParamsSchema,
   runtimeSessionCancelResultSchema,
@@ -949,6 +955,33 @@ export class AgentHostClient {
       },
     );
     return this.rpc("orchestration.threadHistory", input);
+  }
+
+  async listRemoteDevices() {
+    const input = parseClientInput(remoteDeviceListParamsSchema, {});
+    const result = await this.rpc<unknown>("remote.device.list", input);
+    return parseHostResult(remoteDeviceListResultSchema, result);
+  }
+
+  async listRemoteSessions(deviceId: string) {
+    const input = parseClientInput(remoteSessionListParamsSchema, {
+      deviceId,
+    });
+    const result = await this.rpc<unknown>("remote.session.list", input);
+    return parseHostResult(remoteSessionListResultSchema, result);
+  }
+
+  async revokeRemoteDevice(
+    params: z.input<typeof remoteDeviceRevokeParamsSchema>,
+    idempotencyKey: string,
+  ) {
+    const input = parseClientInput(remoteDeviceRevokeParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "remote.device.revoke",
+      input,
+      idempotencyKey,
+    );
+    return parseHostResult(remoteDeviceRevokeResultSchema, result);
   }
 
   async getRuntimeSession(

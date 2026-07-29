@@ -106,7 +106,7 @@ automatic respawn 0과 controller empty 2건을 확인했다.
 
 따라서 AC-06 Web Agent IDE는 **Beta 완료**다. Browser Lab은 arbitrary
 iframe으로 대체하지 않고 managed browser runtime 후속 acceptance로 남긴다.
-AC-07 원격 공개와 AC-08 Agent marketplace는 시작하지 않았으며,
+AC-07 원격 공개와 AC-08 Agent marketplace는 완료되지 않았으며,
 Gemini/Claude/Antigravity CLI parity와 HTTP-only GitLab 외부 canary가
 완료된 것으로 보지 않는다. 상세 evidence와 rollback은
 [AC-06 Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md)를 따른다.
@@ -193,6 +193,20 @@ failure injection은 synthetic remote crash/restart 및 실제 GitHub replay와
 | AC08-01 | versioning | Agent 변경 시 새 version/snapshot 생성, 기존 Run 불변 | data test |
 | AC08-02 | capability | custom Agent의 미승인 tool/secret/network 요청을 실행 전 차단 | negative test |
 | AC08-03 | rollback | default version rollback 후 신규 Run만 변경되고 기존 Run은 재현 가능 | E2E test |
+
+## AC-07B 중간 판정
+
+2026-07-29 기준 AC07-01~04의 최종 원격 acceptance를 완료로 표시하지 않는다.
+다만 그 선행 기반인 schema v9 offline migration/rollback, hash-only
+device/session journal, redacted Host RPC, same-origin loopback inventory,
+version-fenced idempotent device/session revoke와 Settings 관리 UI는 통과했다.
+UI는 360px, 768px, desktop에서 blocking overflow와 serious/critical
+accessibility violation 0을 확인했다.
+
+WebAuthn assertion, TLS/private overlay, CSRF/rate-limit, authenticated remote
+projection, WebSocket revoke와 mobile Inbox/approval/diff가 남아 있으므로
+`remoteBindEnabled=false`다. loopback 관리 API를 AC07-01의 remote
+authentication 증거로 사용하지 않는다.
 
 ## 공통 보안 기준
 

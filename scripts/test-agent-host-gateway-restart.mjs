@@ -9,7 +9,7 @@ import { once } from "node:events";
 
 const repositoryRoot = process.cwd();
 const expectedProtocolVersion = 3;
-const expectedSchemaVersion = 8;
+const expectedSchemaVersion = 9;
 const hostEntry = path.join(repositoryRoot, ".ari-build", "agent-host", "main.js");
 const gatewayEntry = path.join(repositoryRoot, ".next", "standalone", "server.js");
 if (!existsSync(hostEntry) || !existsSync(gatewayEntry)) {

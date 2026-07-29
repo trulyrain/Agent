@@ -308,7 +308,7 @@ test("Provider and Agent settings stay viewport-safe and have no serious accessi
   await expect(readiness.locator(".ac05-readiness-check")).toHaveCount(3);
   const settingsNavigation = page.getByRole("navigation", { name: "설정 섹션" });
   await expect(settingsNavigation).toBeVisible();
-  await expect(settingsNavigation.getByRole("button")).toHaveCount(5);
+  await expect(settingsNavigation.getByRole("button")).toHaveCount(6);
 
   // The category header is the sole large title for this surface. Registry controls must not
   // repeat it with another h1/h2 and consume the first portion of the working viewport.

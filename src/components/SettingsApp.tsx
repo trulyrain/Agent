@@ -5,6 +5,7 @@ import {
   Database,
   MonitorCog,
   Palette,
+  RadioTower,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -19,6 +20,7 @@ import type { SelectableModelCatalogEntry } from "@/core/types";
 import type { Ac05WorkspaceSummary } from "@/core/ac05-readiness";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import { RegistrySettings } from "./RegistrySettings";
+import { RemoteAccessSettings } from "./RemoteAccessSettings";
 
 export type Settings = {
   theme: "system" | "light" | "dark";
@@ -49,7 +51,13 @@ type ImportPreview = {
   counts: { projects: number; threads: number; messages: number; runs: number; runTasks: number; runEvents: number };
   remapsIds: true;
 };
-type SettingsSection = "provider-agent" | "general" | "routing" | "data" | "system";
+type SettingsSection =
+  | "provider-agent"
+  | "general"
+  | "routing"
+  | "remote-access"
+  | "data"
+  | "system";
 
 const reasoningEffortLabels: Record<ReasoningEffort, string> = {
   auto: "자동",
@@ -71,6 +79,7 @@ const sections: ReadonlyArray<{
   { id: "provider-agent", label: "공급자 및 Agent", description: "서버 PC의 모델 연결과 Agent 역할 정책", icon: Bot },
   { id: "general", label: "일반", description: "화면과 접근성", icon: Palette },
   { id: "routing", label: "라우팅 및 개인정보", description: "기본 모델과 정책", icon: SlidersHorizontal },
+  { id: "remote-access", label: "원격 접속", description: "장치, 세션과 보안 게이트", icon: RadioTower },
   { id: "data", label: "데이터", description: "보존과 가져오기", icon: Database },
   { id: "system", label: "시스템", description: "저장소, 보안, 진단", icon: MonitorCog },
 ];
@@ -585,6 +594,10 @@ export function SettingsApp({
                 <p className="settings-context-note">JSON 또는 Markdown 내보내기는 메인 화면의 Project와 대화 메뉴에서 실행합니다.</p>
                 <button type="submit" hidden aria-hidden="true" />
               </form>
+            )}
+
+            {activeSection === "remote-access" && (
+              <RemoteAccessSettings />
             )}
 
             {activeSection === "system" && (

@@ -21,6 +21,8 @@
     "rollback:agent-host:v7": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v7.ps1",
     "upgrade:agent-host:v8": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade-agent-host-schema-v8.ps1",
     "rollback:agent-host:v8": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v8.ps1",
+    "upgrade:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade-agent-host-schema-v9.ps1",
+    "rollback:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v9.ps1",
     "start": "next start -H 127.0.0.1",
     "start:agent-host": "npm run build:agent-host && node .ari-build/agent-host/main.js",
     "lint": "eslint .",

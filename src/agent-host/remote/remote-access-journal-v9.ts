@@ -73,6 +73,11 @@ export interface RemoteAuthorizationSnapshot {
   sessionVersion: number;
 }
 
+export interface RemoteDeviceAdminRecord {
+  device: PublicRemoteDevice;
+  version: number;
+}
+
 export class RemoteAccessJournalV9 {
   constructor(private readonly database: Database.Database) {}
 
@@ -369,6 +374,20 @@ export class RemoteAccessJournalV9 {
         )
         .all() as DeviceRow[]
     ).map((row) => projectRemoteDevice(this.mapDevice(row)));
+  }
+
+  listDeviceInventory(): RemoteDeviceAdminRecord[] {
+    return (
+      this.database
+        .prepare(
+          `SELECT * FROM remote_devices_v9
+           ORDER BY created_at ASC, device_id ASC`,
+        )
+        .all() as DeviceRow[]
+    ).map((row) => ({
+      device: projectRemoteDevice(this.mapDevice(row)),
+      version: row.device_version,
+    }));
   }
 
   listSessions(deviceId: string): PublicRemoteSession[] {

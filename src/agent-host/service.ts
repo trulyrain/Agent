@@ -27,6 +27,12 @@ import {
   runtimeTerminalConsumerStatusResultSchema,
   runtimeTerminalDeferParamsSchema,
   runtimeTerminalDeferResultSchema,
+  remoteDeviceListParamsSchema,
+  remoteDeviceListResultSchema,
+  remoteDeviceRevokeParamsSchema,
+  remoteDeviceRevokeResultSchema,
+  remoteSessionListParamsSchema,
+  remoteSessionListResultSchema,
   type AgentHostSafeHealth,
   type RpcRequest,
   type RuntimeSessionRecordDto,
@@ -842,6 +848,42 @@ export class AgentHostService {
           request.params,
         );
         return this.orchestration.threadHistory(input.threadId);
+      }
+      case "remote.device.list": {
+        remoteDeviceListParamsSchema.parse(request.params);
+        return remoteDeviceListResultSchema.parse({
+          devices: this.database
+            .remoteAccessJournalV9()
+            .listDeviceInventory(),
+        });
+      }
+      case "remote.session.list": {
+        const input = remoteSessionListParamsSchema.parse(request.params);
+        return remoteSessionListResultSchema.parse({
+          sessions: this.database
+            .remoteAccessJournalV9()
+            .listSessions(input.deviceId),
+        });
+      }
+      case "remote.device.revoke": {
+        const input = remoteDeviceRevokeParamsSchema.parse(request.params);
+        const idempotencyKey = requiredIdempotencyKey(request);
+        return remoteDeviceRevokeResultSchema.parse(
+          this.database.executeIdempotentHostCommand(
+            "remote.device.revoke",
+            idempotencyKey,
+            input,
+            () => ({
+              device: this.database.remoteAccessJournalV9().revokeDevice({
+                deviceId: input.deviceId,
+                expectedVersion: input.expectedVersion,
+                timestamp: input.timestamp,
+                auditEventId: input.auditEventId,
+                correlationHash: input.correlationHash,
+              }),
+            }),
+          ),
+        );
       }
     }
   }
