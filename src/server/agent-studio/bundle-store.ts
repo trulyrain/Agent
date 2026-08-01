@@ -18,6 +18,7 @@ import {
   assertAgentPackageCanStage,
   canonicalAgentPackagePayload,
   LOCAL_AGENT_PACKAGE_REVIEW_POLICY,
+  type AgentPackageReviewPolicy,
   type AgentPackageManifest,
 } from "@/core/agent-package";
 import { redactText } from "@/server/security";
@@ -68,8 +69,11 @@ export class AgentPackageBundleStore {
       path.join(process.cwd(), "storage", "agent-packages"),
   ) {}
 
-  async stage(input: unknown): Promise<AgentPackageStageReceipt> {
-    const verified = verifyBundle(input);
+  async stage(
+    input: unknown,
+    policy: AgentPackageReviewPolicy = LOCAL_AGENT_PACKAGE_REVIEW_POLICY,
+  ): Promise<AgentPackageStageReceipt> {
+    const verified = verifyBundle(input, policy);
     await this.ensureSafeDirectory(this.root);
 
     const receiptPath = this.receiptPath(verified.manifest.source.digestSha256);
@@ -114,6 +118,52 @@ export class AgentPackageBundleStore {
       true,
     );
     return receipt;
+  }
+
+  async verifyStagedManifest(
+    input: unknown,
+    policy: AgentPackageReviewPolicy = LOCAL_AGENT_PACKAGE_REVIEW_POLICY,
+  ): Promise<{
+    manifest: AgentPackageManifest;
+    receipt: AgentPackageStageReceipt;
+  }> {
+    const manifest = agentPackageManifestSchema.parse(input);
+    assertAgentPackageCanStage(manifest, policy);
+    const digest = sha256(Buffer.from(canonicalAgentPackagePayload(manifest), "utf8"));
+    if (digest !== manifest.source.digestSha256) {
+      throw new StoreValidationError("Agent package semantic digest verification failed.");
+    }
+    await this.ensureSafeDirectory(this.root);
+    const receipt = await this.readReceipt(this.receiptPath(digest));
+    if (!receipt) throw new StoreValidationError("The Agent package has not been staged.");
+    assertReceiptMatches(receipt, manifest);
+    await this.verifyReceiptBlobs(receipt);
+    return { manifest, receipt };
+  }
+
+  async readVerifiedText(
+    blobRef: string,
+    expectedSha256: string,
+    maximumBytes = 512 * 1024,
+  ): Promise<string> {
+    if (!/^blobs\/sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u.test(blobRef)) {
+      throw new StoreValidationError("Agent package blob reference is invalid.");
+    }
+    const blobPath = this.resolveContained(blobRef);
+    const metadata = await lstat(blobPath);
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > maximumBytes) {
+      throw new StoreValidationError("Agent package instruction blob is unavailable or oversized.");
+    }
+    const actual = await realpath(blobPath);
+    const root = await realpath(this.root);
+    if (!actual.startsWith(`${root}${path.sep}`)) {
+      throw new StoreValidationError("Agent package instruction blob escaped its root.");
+    }
+    const bytes = await readFile(blobPath);
+    if (sha256(bytes) !== expectedSha256) {
+      throw new StoreValidationError("Agent package instruction blob failed integrity verification.");
+    }
+    return decodeStrictUtf8(bytes);
   }
 
   private receiptPath(digest: string): string {
@@ -225,9 +275,9 @@ const receiptSchema = z
   })
   .strict();
 
-function verifyBundle(input: unknown): VerifiedBundle {
+function verifyBundle(input: unknown, policy: AgentPackageReviewPolicy): VerifiedBundle {
   const bundle = agentPackageBundleSchema.parse(input);
-  assertAgentPackageCanStage(bundle.manifest, LOCAL_AGENT_PACKAGE_REVIEW_POLICY);
+  assertAgentPackageCanStage(bundle.manifest, policy);
   const digest = sha256(Buffer.from(canonicalAgentPackagePayload(bundle.manifest), "utf8"));
   if (digest !== bundle.manifest.source.digestSha256) {
     throw new StoreValidationError("Agent package semantic digest verification failed.");

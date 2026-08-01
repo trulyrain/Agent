@@ -51,6 +51,33 @@ import {
   type RpcRequest,
   type RuntimeSessionRecordDto,
 } from "./protocol";
+import {
+  agentPackageEvaluationParamsSchema,
+  agentPackageGetParamsSchema,
+  agentPackageGetResultSchema,
+  agentPackageListParamsSchema,
+  agentPackageListResultSchema,
+  agentPackageMutationResultSchema,
+  agentPackagePublishParamsSchema,
+  agentPackageSetDefaultParamsSchema,
+} from "./custom-agent/package-catalog-protocol";
+import { AgentPackageCatalogJournal } from "./custom-agent/package-catalog-journal";
+import {
+  capabilityPublisherUpsertParamsSchema,
+  capabilityRegistryGetParamsSchema,
+  capabilityRegistryGetResultSchema,
+  capabilityRegistryMutationResultSchema,
+  capabilityToolUpsertParamsSchema,
+} from "./custom-agent/capability-registry-protocol";
+import { AgentCapabilityRegistryJournal } from "./custom-agent/capability-registry-journal";
+import {
+  projectTemplateUpsertParamsSchema,
+  teamTemplateUpsertParamsSchema,
+  templateRegistryGetParamsSchema,
+  templateRegistryGetResultSchema,
+  templateRegistryMutationResultSchema,
+} from "./custom-agent/template-registry-protocol";
+import { CustomAgentTemplateRegistryJournal } from "./custom-agent/template-registry-journal";
 import { RuntimeSessionRuntime } from "./runtime/session-runtime";
 import type { RuntimeStageCoordinator } from "./runtime/stage-coordinator";
 import type { RuntimeProcessSupervisor } from "./runtime/supervisor";
@@ -186,6 +213,9 @@ export class AgentHostService {
   readonly forgeRuntime?: ForgeHostRuntime;
   readonly orchestration: OrchestrationHostRuntime;
   readonly remoteAuth: RemoteAuthRuntime;
+  readonly agentPackages: AgentPackageCatalogJournal;
+  readonly agentCapabilities: AgentCapabilityRegistryJournal;
+  readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
@@ -261,6 +291,9 @@ export class AgentHostService {
             },
       });
     this.forgeRuntime = options.forgeRuntime;
+    this.agentPackages = new AgentPackageCatalogJournal(database);
+    this.agentCapabilities = new AgentCapabilityRegistryJournal(database);
+    this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
@@ -871,6 +904,66 @@ export class AgentHostService {
           request.params,
         );
         return this.orchestration.threadHistory(input.threadId);
+      }
+      case "agent.package.publish": {
+        const input = agentPackagePublishParamsSchema.parse(request.params);
+        return agentPackageMutationResultSchema.parse(
+          this.agentPackages.publish(input),
+        );
+      }
+      case "agent.package.recordEvaluation": {
+        const input = agentPackageEvaluationParamsSchema.parse(request.params);
+        return agentPackageMutationResultSchema.parse(
+          this.agentPackages.recordEvaluation(input),
+        );
+      }
+      case "agent.package.setDefault": {
+        const input = agentPackageSetDefaultParamsSchema.parse(request.params);
+        return agentPackageMutationResultSchema.parse(
+          this.agentPackages.setDefault(input),
+        );
+      }
+      case "agent.package.get": {
+        const input = agentPackageGetParamsSchema.parse(request.params);
+        return agentPackageGetResultSchema.parse({
+          catalog: this.agentPackages.get(input.packageId),
+        });
+      }
+      case "agent.package.list": {
+        agentPackageListParamsSchema.parse(request.params);
+        return agentPackageListResultSchema.parse({
+          catalogs: this.agentPackages.list(),
+        });
+      }
+      case "agent.capability.get": {
+        capabilityRegistryGetParamsSchema.parse(request.params);
+        return capabilityRegistryGetResultSchema.parse({
+          registry: this.agentCapabilities.get(),
+        });
+      }
+      case "agent.capability.upsertPublisher": {
+        const input = capabilityPublisherUpsertParamsSchema.parse(request.params);
+        return capabilityRegistryMutationResultSchema.parse(
+          this.agentCapabilities.upsertPublisher(input),
+        );
+      }
+      case "agent.capability.upsertTool": {
+        const input = capabilityToolUpsertParamsSchema.parse(request.params);
+        return capabilityRegistryMutationResultSchema.parse(
+          this.agentCapabilities.upsertTool(input),
+        );
+      }
+      case "agent.template.get": {
+        templateRegistryGetParamsSchema.parse(request.params);
+        return templateRegistryGetResultSchema.parse({ registry: this.agentTemplates.get() });
+      }
+      case "agent.template.upsertTeam": {
+        const input = teamTemplateUpsertParamsSchema.parse(request.params);
+        return templateRegistryMutationResultSchema.parse(this.agentTemplates.upsertTeam(input));
+      }
+      case "agent.template.upsertProject": {
+        const input = projectTemplateUpsertParamsSchema.parse(request.params);
+        return templateRegistryMutationResultSchema.parse(this.agentTemplates.upsertProject(input));
       }
       case "remote.device.list": {
         remoteDeviceListParamsSchema.parse(request.params);

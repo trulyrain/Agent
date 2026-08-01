@@ -45,6 +45,8 @@ class LifecycleProvider implements ModelProvider {
   verifierResponse = JSON.stringify({ ok: true, notes: [] });
   synthesizerResponse = "final synthesized result";
   emptySpecialistRole?: Role;
+  failOnceRole?: Role;
+  private failedOnce = false;
   specialistResponseOverride: Partial<Record<Role, string>> = {};
   requests: CompleteRequest[] = [];
   emitWebSearchEvidence = true;
@@ -56,6 +58,10 @@ class LifecycleProvider implements ModelProvider {
   async complete(request: CompleteRequest): Promise<ModelResponse> {
     this.requests.push(request);
     this.callsByRole.set(request.role, (this.callsByRole.get(request.role) ?? 0) + 1);
+    if (request.role === this.failOnceRole && !this.failedOnce) {
+      this.failedOnce = true;
+      throw new Error("transient specialist failure");
+    }
     const text = await this.text(request.role);
     return {
       id: crypto.randomUUID(),
@@ -269,6 +275,215 @@ describe("AriOrchestrator", () => {
     expect(completed.response?.text).toBe("final synthesized result");
     expect(completed.taskResults).toHaveLength(2);
     expect(provider.maxActiveSpecialists).toBe(2);
+  });
+
+  it("enforces Agent concurrency and retry policy during specialist dispatch", async () => {
+    const provider = new LifecycleProvider();
+    provider.failOnceRole = "researcher";
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      maxParallel: 3,
+      resolveAgentModelSelection: async (role) => ({
+        agentDefinitionId:
+          role === "researcher" || role === "analyst"
+            ? "agent:shared-specialist"
+            : `agent:${role}`,
+        agentDefinitionRevision: 1,
+        agentDisplayName: `${role} Agent`,
+        providerId: "lifecycle-test",
+        model: "test-model",
+        reasoningEffort: "auto",
+        toolAllowlist: [],
+        fallbackPolicy: "none",
+        permissionPolicyId: "policy:default:ask",
+        concurrency: 1,
+        timeoutMs: 5_000,
+        retryLimit: 1,
+      }),
+    });
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "test Agent policy enforcement",
+      sensitivity: "confidential",
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+    expect(completed.run.status).toBe("completed");
+    expect(provider.callsByRole.get("researcher")).toBe(2);
+    expect(provider.maxActiveSpecialists).toBe(1);
+  });
+
+  it("applies the lower Agent budget before calling a specialist provider", async () => {
+    const provider = new LifecycleProvider();
+    provider.descriptor.costClass = 1;
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      resolveAgentModelSelection: async (role) => ({
+        agentDefinitionId: `agent:${role}`,
+        agentDefinitionRevision: 1,
+        agentDisplayName: `${role} Agent`,
+        providerId: "lifecycle-test",
+        model: "test-model",
+        reasoningEffort: "auto",
+        toolAllowlist: [],
+        fallbackPolicy: "none",
+        permissionPolicyId: "policy:default:ask",
+        concurrency: 1,
+        timeoutMs: 5_000,
+        retryLimit: 0,
+        budgetUsd: 0,
+      }),
+    });
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "block paid specialist calls",
+      sensitivity: "confidential",
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+    expect(completed.run.status).toBe("failed");
+    expect(provider.callsByRole.get("researcher") ?? 0).toBe(0);
+    expect(provider.callsByRole.get("analyst") ?? 0).toBe(0);
+  });
+
+  it("cancels a specialist call at the Agent timeout without retrying", async () => {
+    const provider = new LifecycleProvider();
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      resolveAgentModelSelection: async (role) => ({
+        agentDefinitionId: `agent:${role}`,
+        agentDefinitionRevision: 1,
+        agentDisplayName: `${role} Agent`,
+        providerId: "lifecycle-test",
+        model: "test-model",
+        reasoningEffort: "auto",
+        toolAllowlist: [],
+        fallbackPolicy: "none",
+        permissionPolicyId: "policy:default:ask",
+        concurrency: 2,
+        timeoutMs: 5,
+        retryLimit: 0,
+      }),
+    });
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "time-bound specialist calls",
+      sensitivity: "confidential",
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+    expect(completed.run.status).toBe("failed");
+    expect(completed.taskResults.every((item) => item.status === "failed")).toBe(true);
+    expect(provider.callsByRole.get("researcher")).toBe(1);
+    expect(provider.callsByRole.get("analyst")).toBe(1);
+  });
+
+  it("pins package digests in Run tasks so promotion and rollback affect only new Runs", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ari-package-snapshot-"));
+    try {
+      const store = new AriJsonStore({ dataDir: directory });
+      await store.initialize();
+      const project = (await store.listProjects())[0];
+      const provider = new LifecycleProvider();
+      provider.plannerResponseOverride = JSON.stringify({
+        summary: "package snapshot plan",
+        tasks: [{
+          id: "research",
+          title: "Research",
+          description: "Research facts",
+          role: "researcher",
+          dependsOn: [],
+        }],
+      });
+      const gateway = new ProviderGateway([provider]);
+      let activeDigest = "a".repeat(64);
+      const orchestrator = new AriOrchestrator({
+        gateway,
+        router: new DeterministicModelRouter(gateway, "balanced"),
+        persistence: createStorePersistence(store),
+        resolveAgentModelSelection: async (role) => ({
+          agentDefinitionId: `agent:package:${role}:${activeDigest.slice(0, 8)}`,
+          agentDefinitionRevision: activeDigest === "a".repeat(64) ? 1 : 2,
+          agentDisplayName: `${role} package`,
+          providerId: "lifecycle-test",
+          model: "test-model",
+          reasoningEffort: "auto",
+          modelProfileId: "model:lifecycle-test",
+          modelProfileRevision: 1,
+          ownerProfileId: "provider:lifecycle-test",
+          ownerProfileRevision: 1,
+          capabilities: ["chat"],
+          reasoningEfforts: ["auto"],
+          maxSensitivity: "confidential",
+          local: true,
+          toolAllowlist: role === "researcher" ? ["web-search"] : [],
+          fallbackPolicy: "none",
+          permissionPolicyId: "policy:default:ask",
+          concurrency: 2,
+          timeoutMs: 90_000,
+          retryLimit: 2,
+          budgetUsd: 3.5,
+          packageBinding: {
+            packageId: `ari.${role}`,
+            version: activeDigest === "a".repeat(64) ? "1.0.0" : "2.0.0",
+            digestSha256: activeDigest,
+            publisherId: "publisher:local",
+          },
+        }),
+      });
+
+      async function planAndReadDigest() {
+        const thread = await store.createThread({ projectId: project.id, mode: "work" });
+        const planned = await orchestrator.planWork({
+          projectId: project.id,
+          threadId: thread.id,
+          objective: "Research a release",
+        });
+        const task = (await store.listRunTasks(planned.run.id)).find(
+          (item) => item.role === "researcher",
+        );
+        return { runId: planned.run.id, task, digest: task?.metadata?.packageBinding };
+      }
+
+      const original = await planAndReadDigest();
+      activeDigest = "b".repeat(64);
+      const promoted = await planAndReadDigest();
+      expect(original.digest).toMatchObject({ digestSha256: "a".repeat(64), version: "1.0.0" });
+      expect(promoted.digest).toMatchObject({ digestSha256: "b".repeat(64), version: "2.0.0" });
+      expect(original.task?.metadata?.agentPolicy).toEqual({
+        fallbackPolicy: "none",
+        permissionPolicyId: "policy:default:ask",
+        concurrency: 2,
+        timeoutMs: 90_000,
+        retryLimit: 2,
+        budgetUsd: 3.5,
+      });
+
+      activeDigest = "a".repeat(64);
+      const rolledBack = await planAndReadDigest();
+      expect(rolledBack.digest).toMatchObject({ digestSha256: "a".repeat(64), version: "1.0.0" });
+      expect((await store.listRunTasks(original.runId))[0]?.metadata?.packageBinding)
+        .toEqual(original.digest);
+      expect((await store.listRunTasks(promoted.runId))[0]?.metadata?.packageBinding)
+        .toEqual(promoted.digest);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("persists a clarification gate and never stores the answer plaintext", async () => {

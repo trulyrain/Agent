@@ -320,9 +320,49 @@ function projectFrom(value: Record<string, unknown>): Project {
     instructions: optionalText(value.instructions),
     sensitivity: sensitivity(value.sensitivity),
     status: value.status === "archived" ? "archived" : "active",
+    ...(value.agentTemplateBinding !== undefined
+      ? { agentTemplateBinding: projectAgentTemplateBindingFrom(value.agentTemplateBinding) }
+      : {}),
     ...(typeof value.pinnedAt === "string" ? { pinnedAt: value.pinnedAt } : {}),
     createdAt: text(value.createdAt, "project createdAt"),
     updatedAt: text(value.updatedAt, "project updatedAt"),
+  };
+}
+
+function projectAgentTemplateBindingFrom(value: unknown): NonNullable<Project["agentTemplateBinding"]> {
+  const binding = record(value, "Project Agent template binding");
+  if (binding.schemaVersion !== 1) {
+    throw new StoreValidationError("Imported Project Agent template schema is invalid.");
+  }
+  const rolePackages = array(binding.rolePackages, "Project Agent role packages").map((item) => {
+    const entry = record(item, "Project Agent role package");
+    const digestSha256 = text(entry.digestSha256, "Project Agent package digest");
+    if (!/^[a-f0-9]{64}$/u.test(digestSha256)) {
+      throw new StoreValidationError("Imported Project Agent package digest is invalid.");
+    }
+    return {
+      role: text(entry.role, "Project Agent role"),
+      packageId: text(entry.packageId, "Project Agent package ID"),
+      digestSha256,
+    };
+  });
+  if (rolePackages.length < 1 || rolePackages.length > 30 ||
+    new Set(rolePackages.map((item) => item.role)).size !== rolePackages.length) {
+    throw new StoreValidationError("Imported Project Agent role packages are invalid.");
+  }
+  const projectTemplateVersion = number(binding.projectTemplateVersion, "Project template version");
+  const teamTemplateVersion = number(binding.teamTemplateVersion, "Agent team template version");
+  if (!Number.isSafeInteger(projectTemplateVersion) || projectTemplateVersion < 1 ||
+    !Number.isSafeInteger(teamTemplateVersion) || teamTemplateVersion < 1) {
+    throw new StoreValidationError("Imported Project Agent template version is invalid.");
+  }
+  return {
+    schemaVersion: 1,
+    projectTemplateId: text(binding.projectTemplateId, "Project template ID"),
+    projectTemplateVersion,
+    teamTemplateId: text(binding.teamTemplateId, "Agent team template ID"),
+    teamTemplateVersion,
+    rolePackages,
   };
 }
 

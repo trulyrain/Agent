@@ -164,9 +164,24 @@ export interface Project {
   instructions: string;
   sensitivity: Sensitivity;
   status: ProjectStatus;
+  agentTemplateBinding?: ProjectAgentTemplateBinding;
   pinnedAt?: IsoDateTime;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+/** Immutable package pins captured when an AC-08 project template is applied. */
+export interface ProjectAgentTemplateBinding {
+  schemaVersion: 1;
+  projectTemplateId: string;
+  projectTemplateVersion: number;
+  teamTemplateId: string;
+  teamTemplateVersion: number;
+  rolePackages: Array<{
+    role: string;
+    packageId: string;
+    digestSha256: string;
+  }>;
 }
 
 export type ProjectStatus = "active" | "archived";

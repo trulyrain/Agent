@@ -106,7 +106,7 @@ automatic respawn 0과 controller empty 2건을 확인했다.
 
 따라서 AC-06 Web Agent IDE는 **Beta 완료**다. Browser Lab은 arbitrary
 iframe으로 대체하지 않고 managed browser runtime 후속 acceptance로 남긴다.
-AC-07 원격 공개와 AC-08 Agent marketplace는 완료되지 않았으며,
+이 AC-06 판정 당시 AC-07 원격 공개와 AC-08 Agent marketplace는 완료되지 않았으며,
 Gemini/Claude/Antigravity CLI parity와 HTTP-only GitLab 외부 canary가
 완료된 것으로 보지 않는다. 상세 evidence와 rollback은
 [AC-06 Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md)를 따른다.
@@ -194,22 +194,24 @@ failure injection은 synthetic remote crash/restart 및 실제 GitHub replay와
 | AC08-02 | capability | custom Agent의 미승인 tool/secret/network 요청을 실행 전 차단 | negative test |
 | AC08-03 | rollback | default version rollback 후 신규 Run만 변경되고 기존 Run은 재현 가능 | E2E test |
 
-## AC-08A/AC-08B 중간 판정
+## AC-08 최종 판정
 
-2026-08-02 기준 package manifest/file integrity와 서버 소유 capability review를
-구현했다. 미등록 Tool, 허용되지 않은 Runtime capability, secret requirement,
-network origin, workspace access와 risk는 canary 진입 전에 구조화된 blocker가 되며
-실행 호출은 0건이다. hostile origin, oversized JSON, path traversal, duplicate와
-instruction hash drift도 입력 경계에서 거절한다.
+2026-08-02 기준 AC08-01~03을 모두 통과로 판정한다.
 
-AC-08B는 실제 file bytes의 missing/extra/hash/byte/base64/UTF-8/credential-like
-검사와 content-addressed immutable staging/restart 검증을 추가한다. staging receipt는
-content-free이며 dispatch 권한을 부여하지 않는다.
+- **AC08-01 통과:** publish마다 immutable AgentDefinition/package version을 만들고
+  선택 시 exact Agent revision과 package digest를 RunTask metadata에 snapshot한다.
+  Project template binding은 export/import와 restart round-trip에서도 유지된다.
+- **AC08-02 통과:** 미등록 Tool/Runtime/secret/network/workspace/risk, 변조된 file/hash,
+  미검증 서명, 평가 전 후보와 Host-unavailable package는 모델·도구 실행 전에
+  fail closed한다. package 선언은 실제 grant나 설치로 승격되지 않는다.
+- **AC08-03 통과:** 평가를 통과한 default만 승격/rollback 가능하다. global default가
+  바뀌면 신규 unpinned Run만 새 digest를 사용하고 기존 RunTask 및 project-pinned Run은
+  원래 digest와 Agent revision을 유지한다.
 
-이는 AC08-02의 package 입력 선행 근거다. package가 아직 AgentDefinition/Run
-dispatch에 결합되지 않았으므로 AC08-02 완료로 표시하지 않는다. 기존 Agent revision
-생성/복원 UI는 AC08-01/03 기반이지만 package publish와 default promotion acceptance는
-후속 AC-08C에서 검증한다.
+Host catalog/capability/template의 CAS·idempotency·restart, Ed25519 drift 부정 테스트,
+evaluation terminal replay, usage ledger, Agent Studio 360/768/desktop 접근성 검증도
+통과했다. 상세 범위와 운영상 보류 항목은
+[AC-08 최종 구현 보고서](./ac08-final-report.md)를 따른다.
 
 ## AC-07B 중간 판정
 

@@ -1,0 +1,590 @@
+"use client";
+
+import {
+  Bot,
+  CheckCircle2,
+  ChevronRight,
+  LoaderCircle,
+  PackageCheck,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import type {
+  AgentCapabilityRegistry,
+  AgentPackageCatalog,
+  CustomAgentTemplateRegistry,
+} from "@/agent-host/protocol";
+import type { AgentPackageManifest, AgentPackageReview } from "@/core/agent-package";
+import type { ReasoningEffort } from "@/core/types";
+import type { PublicRegistrySnapshot } from "@/server/registry/public";
+
+type PreparedPackage = {
+  manifest: AgentPackageManifest;
+  review: AgentPackageReview;
+  receipt: { digestSha256: string; fileCount: number; totalBytes: number };
+};
+
+type AgentStudioDraft = {
+  packageId: string;
+  version: string;
+  displayName: string;
+  role: string;
+  instructions: string;
+  webSearch: boolean;
+  workspaceAccess: "none" | "read";
+  selectionMode: "auto" | "manual";
+  modelId: string;
+  runtimeId: string;
+  fallbackPolicy: "none" | "same-provider" | "policy-routed";
+  defaultReasoning: ReasoningEffort;
+  permissionPolicyId:
+    | "policy:default:ask"
+    | "policy:default:auto-safe"
+    | "policy:default:full";
+  concurrency: number;
+  timeoutMinutes: number;
+  retryLimit: number;
+  budgetUsd: string;
+};
+
+const roles = [
+  ["researcher", "리서치"],
+  ["coder", "코드 구현"],
+  ["analyst", "분석"],
+  ["verifier", "품질 점검"],
+  ["planner", "기획"],
+  ["architect", "아키텍처"],
+  ["tester", "테스트"],
+  ["custom", "사용자 정의"],
+] as const;
+
+export function AgentStudioSettings({
+  registry,
+  onChanged,
+}: {
+  registry?: PublicRegistrySnapshot;
+  onChanged?: () => void;
+} = {}) {
+  const [catalogs, setCatalogs] = useState<AgentPackageCatalog[]>([]);
+  const [capabilities, setCapabilities] = useState<AgentCapabilityRegistry>();
+  const [templates, setTemplates] = useState<CustomAgentTemplateRegistry>();
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string>();
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  const [prepared, setPrepared] = useState<PreparedPackage>();
+  const [publisherDraft, setPublisherDraft] = useState({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
+  const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", commandRef: "server-command:mcp:" });
+  const [teamDraft, setTeamDraft] = useState({ templateId: "team:research", displayName: "Research team", assignments: "researcher=ari.custom.research" });
+  const [projectDraft, setProjectDraft] = useState({ templateId: "project:research", displayName: "Research project", teamTemplateId: "team:research", description: "", instructions: "공식 1차 출처를 우선하고 결과와 근거를 프로젝트 workspace에 정리하세요.", sensitivity: "internal" as "public" | "internal" | "confidential", defaultMode: "work" as "chat" | "work", managedWorkspace: true });
+  const [projectName, setProjectName] = useState("새 Research 프로젝트");
+  const [draft, setDraft] = useState<AgentStudioDraft>({
+    packageId: "ari.custom.research",
+    version: "1.0.0",
+    displayName: "Custom Research Agent",
+    role: "researcher",
+    instructions:
+      "공식 문서와 1차 출처를 우선 조사하고, 사실·추론·미확인 항목을 구분하세요. 모든 핵심 주장에 출처를 연결하세요.",
+    webSearch: true,
+    workspaceAccess: "read",
+    selectionMode: "auto",
+    modelId: "",
+    runtimeId: "",
+    fallbackPolicy: "policy-routed",
+    defaultReasoning: "auto",
+    permissionPolicyId: "policy:default:ask",
+    concurrency: 1,
+    timeoutMinutes: 10,
+    retryLimit: 1,
+    budgetUsd: "",
+  });
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(undefined);
+    try {
+      const [packages, registry, templateRegistry] = await Promise.all([
+        requestJson<{ catalogs: AgentPackageCatalog[] }>("/api/agent-studio/packages/catalog"),
+        requestJson<{ registry?: AgentCapabilityRegistry }>("/api/agent-studio/capabilities"),
+        requestJson<{ registry?: CustomAgentTemplateRegistry }>("/api/agent-studio/templates"),
+      ]);
+      setCatalogs(packages.catalogs);
+      setCapabilities(registry.registry);
+      setTemplates(templateRegistry.registry);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(timer);
+  }, [load]);
+
+  const currentCatalog = useMemo(
+    () => catalogs.find((item) => item.packageId === draft.packageId),
+    [catalogs, draft.packageId],
+  );
+  const readyRuntimes = useMemo(
+    () => registry?.runtimeProfiles.filter(
+      (item) => item.enabled && !item.userDisabled && item.availability === "ready",
+    ) ?? [],
+    [registry],
+  );
+  const verifiedModels = useMemo(
+    () => registry?.modelProfiles.filter(
+      (item) => item.enabled
+        && !item.userDisabled
+        && item.availability === "verified"
+        && item.capabilities.includes("chat")
+        && (!draft.webSearch || item.capabilities.includes("tools")),
+    ) ?? [],
+    [draft.webSearch, registry],
+  );
+  const selectedModel = verifiedModels.find((item) => item.id === draft.modelId);
+  const reasoningOptions = useMemo(
+    () => Array.from(new Set<ReasoningEffort>([
+      "auto",
+      ...(selectedModel?.reasoningEfforts ?? []),
+    ])),
+    [selectedModel],
+  );
+
+  async function prepare() {
+    setBusy("prepare");
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await requestJson<PreparedPackage>(
+        "/api/agent-studio/packages/prepare",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            packageId: draft.packageId,
+            version: draft.version,
+            displayName: draft.displayName,
+            publisherId: "publisher:local",
+            publisherName: "Local user",
+            roles: [draft.role],
+            instructions: draft.instructions,
+            requiredModelCapabilities: ["chat"],
+            webSearch: draft.webSearch,
+            workspaceAccess: draft.workspaceAccess,
+            concurrency: draft.concurrency,
+            timeoutMs: draft.timeoutMinutes * 60_000,
+            retryLimit: draft.retryLimit,
+            ...(draft.budgetUsd.trim()
+              ? { budgetUsd: Number(draft.budgetUsd) }
+              : {}),
+          }),
+        },
+      );
+      setPrepared(result);
+      setNotice("검토와 byte/hash 검증을 통과해 격리 staging에 저장했습니다.");
+    } catch (cause) {
+      setPrepared(undefined);
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function publish() {
+    if (!prepared) return;
+    setBusy("publish");
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      await requestJson("/api/agent-studio/packages/publish", {
+        method: "POST",
+        body: JSON.stringify({
+          manifest: prepared.manifest,
+          expectedCatalogVersion: currentCatalog?.catalogVersion ?? 0,
+          approvalId: crypto.randomUUID(),
+          idempotencyKey: `agent-package-publish:${crypto.randomUUID()}`,
+          agentSelection: {
+            allowedRuntimeIds: draft.runtimeId ? [draft.runtimeId] : [],
+            allowedModelIds:
+              draft.selectionMode === "manual" && draft.modelId
+                ? [draft.modelId]
+                : [],
+            selectionMode: draft.selectionMode,
+            fallbackPolicy: draft.fallbackPolicy,
+            defaultReasoning: draft.defaultReasoning,
+            permissionPolicyId: draft.permissionPolicyId,
+          },
+        }),
+      });
+      setNotice("후보 version을 publish했습니다. 평가를 통과하기 전에는 실행되지 않습니다.");
+      setPrepared(undefined);
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function evaluate(catalog: AgentPackageCatalog, digestSha256: string) {
+    setBusy(`evaluate:${digestSha256}`);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await requestJson<{ evaluation: { status: "passed" | "failed" } }>(
+        "/api/agent-studio/packages/evaluate",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            packageId: catalog.packageId,
+            digestSha256,
+            expectedCatalogVersion: catalog.catalogVersion,
+            idempotencyKey: `agent-package-evaluate:${crypto.randomUUID()}`,
+          }),
+        },
+      );
+      setNotice(result.evaluation.status === "passed"
+        ? "모델 canary와 안전성 dataset을 통과했습니다. 이제 기본 version으로 승격할 수 있습니다."
+        : "평가에 실패했습니다. 이 version은 기본 Agent로 승격할 수 없습니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function setDefault(
+    catalog: AgentPackageCatalog,
+    digestSha256: string,
+    action: "promote" | "rollback",
+  ) {
+    setBusy(`default:${digestSha256}`);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      await requestJson("/api/agent-studio/packages/default", {
+        method: "POST",
+        body: JSON.stringify({
+          idempotencyKey: `agent-package-default:${crypto.randomUUID()}`,
+          packageId: catalog.packageId,
+          digestSha256,
+          expectedCatalogVersion: catalog.catalogVersion,
+          action,
+          approvalId: crypto.randomUUID(),
+        }),
+      });
+      setNotice(action === "rollback" ? "이전 version을 새 기본값으로 복원했습니다." : "평가를 통과한 version을 기본 Agent로 승격했습니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function registerPublisher() {
+    const now = new Date().toISOString();
+    setBusy("publisher");
+    setError(undefined);
+    try {
+      await requestJson("/api/agent-studio/capabilities/publishers", {
+        method: "POST",
+        body: JSON.stringify({
+          idempotencyKey: `agent-publisher:${crypto.randomUUID()}`,
+          expectedRevision: capabilities?.revision ?? 0,
+          publisher: {
+            ...publisherDraft,
+            algorithm: "ed25519",
+            enabled: true,
+            createdAt: capabilities?.publishers.find((item) => item.keyId === publisherDraft.keyId)?.createdAt ?? now,
+            updatedAt: now,
+          },
+        }),
+      });
+      setPublisherDraft({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
+      setNotice("Ed25519 공개 검증 키를 등록했습니다. 개인 키는 Ari에 입력하거나 저장하지 않습니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function registerTool() {
+    const now = new Date().toISOString();
+    setBusy("tool");
+    setError(undefined);
+    try {
+      await requestJson("/api/agent-studio/capabilities/tools", {
+        method: "POST",
+        body: JSON.stringify({
+          idempotencyKey: `agent-tool:${crypto.randomUUID()}`,
+          expectedRevision: capabilities?.revision ?? 0,
+          tool: {
+            toolId: toolDraft.toolId,
+            displayName: toolDraft.displayName,
+            kind: "mcp",
+            commandRef: toolDraft.commandRef,
+            networkOrigins: [],
+            risk: "R1",
+            enabled: true,
+            createdAt: capabilities?.tools.find((item) => item.toolId === toolDraft.toolId)?.createdAt ?? now,
+            updatedAt: now,
+          },
+        }),
+      });
+      setToolDraft({ toolId: "mcp:", displayName: "", commandRef: "server-command:mcp:" });
+      setNotice("MCP Tool ID와 서버 command reference를 등록했습니다. 실행 권한은 package review에서 별도로 제한됩니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function saveTeamTemplate() {
+    const now = new Date().toISOString();
+    setBusy("team-template");
+    setError(undefined);
+    try {
+      const assignments = teamDraft.assignments.split(/[\n,]/u).map((item) => item.trim()).filter(Boolean).map((item) => {
+        const [role, packageId, ...rest] = item.split("=").map((part) => part.trim());
+        if (!role || !packageId || rest.length) throw new Error("역할 연결은 role=package.id 형식으로 입력하세요.");
+        return { role, packageId };
+      });
+      const current = templates?.teams.find((item) => item.templateId === teamDraft.templateId);
+      await requestJson("/api/agent-studio/templates/teams", {
+        method: "POST",
+        body: JSON.stringify({
+          idempotencyKey: `agent-team-template:${crypto.randomUUID()}`,
+          expectedRevision: templates?.revision ?? 0,
+          template: {
+            templateId: teamDraft.templateId,
+            version: (current?.version ?? 0) + 1,
+            displayName: teamDraft.displayName,
+            assignments,
+            createdAt: current?.createdAt ?? now,
+            updatedAt: now,
+          },
+        }),
+      });
+      setProjectDraft((value) => ({ ...value, teamTemplateId: teamDraft.templateId }));
+      setNotice("Agent 팀 템플릿을 저장했습니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function saveProjectTemplate() {
+    const now = new Date().toISOString();
+    setBusy("project-template");
+    setError(undefined);
+    try {
+      const current = templates?.projects.find((item) => item.templateId === projectDraft.templateId);
+      await requestJson("/api/agent-studio/templates/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          idempotencyKey: `agent-project-template:${crypto.randomUUID()}`,
+          expectedRevision: templates?.revision ?? 0,
+          template: {
+            ...projectDraft,
+            version: (current?.version ?? 0) + 1,
+            createdAt: current?.createdAt ?? now,
+            updatedAt: now,
+          },
+        }),
+      });
+      setNotice("Project 템플릿을 저장했습니다. 적용 시 평가를 통과한 package digest가 고정됩니다.");
+      await load();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function applyProjectTemplate(templateId: string) {
+    setBusy(`apply:${templateId}`);
+    setError(undefined);
+    try {
+      const result = await requestJson<{ project: { name: string } }>("/api/agent-studio/templates/apply", {
+        method: "POST",
+        body: JSON.stringify({ projectTemplateId: templateId, projectName }),
+      });
+      setNotice(`'${result.project.name}' 프로젝트와 첫 대화를 만들었습니다. 설정을 닫으면 왼쪽 목록에 표시됩니다.`);
+      onChanged?.();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  return (
+    <section className="settings-section agent-studio" aria-label="Agent Studio">
+      <div className="agent-studio-hero">
+        <div>
+          <span className="settings-eyebrow">CUSTOM AGENT PLATFORM</span>
+          <h3>Agent Studio</h3>
+          <p>지침과 권한을 검토하고 immutable version으로 게시합니다. 게시만으로 실행 권한이 생기지 않습니다.</p>
+        </div>
+        <button type="button" onClick={() => void load()} disabled={loading}>
+          <RefreshCw className={loading ? "spinning" : undefined} aria-hidden="true" /> 새로고침
+        </button>
+      </div>
+
+      {error && <div className="settings-inline-error" role="alert"><span>{error}</span></div>}
+      {notice && <div className="agent-studio-notice" role="status"><CheckCircle2 aria-hidden="true" />{notice}</div>}
+
+      <div className="agent-studio-grid">
+        <form className="agent-studio-editor" onSubmit={(event) => { event.preventDefault(); void prepare(); }}>
+          <div className="agent-studio-heading"><Bot aria-hidden="true" /><div><h4>새 version 작성</h4><p>Local package · secret/network 요청 없음</p></div></div>
+          <label><span>Package ID</span><input value={draft.packageId} onChange={(event) => setDraft({ ...draft, packageId: event.target.value })} pattern="[a-z0-9][a-z0-9._:-]+" required /></label>
+          <div className="agent-studio-split">
+            <label><span>Version</span><input value={draft.version} onChange={(event) => setDraft({ ...draft, version: event.target.value })} required /></label>
+            <label><span>역할</span><select value={draft.role} onChange={(event) => setDraft({ ...draft, role: event.target.value, webSearch: event.target.value === "researcher" ? draft.webSearch : false })}>{roles.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+          </div>
+          <label><span>표시 이름</span><input value={draft.displayName} onChange={(event) => setDraft({ ...draft, displayName: event.target.value })} required /></label>
+          <label className="agent-studio-instructions"><span>Agent 지침</span><textarea value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.target.value })} rows={8} required /></label>
+          <div className="agent-studio-capabilities">
+            <label><input type="checkbox" checked={draft.webSearch} disabled={draft.role !== "researcher"} onChange={(event) => setDraft({ ...draft, webSearch: event.target.checked, modelId: "", runtimeId: "", defaultReasoning: "auto" })} /> Web Search</label>
+            <label><input type="checkbox" checked={draft.workspaceAccess === "read"} onChange={(event) => setDraft({ ...draft, workspaceAccess: event.target.checked ? "read" : "none" })} /> Workspace 읽기</label>
+          </div>
+          <fieldset className="agent-studio-policy">
+            <legend>실행 정책</legend>
+            <label><span>모델 선택</span><select value={draft.selectionMode} onChange={(event) => setDraft({ ...draft, selectionMode: event.target.value as AgentStudioDraft["selectionMode"], modelId: "", runtimeId: "", defaultReasoning: "auto" })}><option value="auto">정책 자동 선택</option><option value="manual">등록 모델 고정</option></select></label>
+            <label><span>모델</span><select value={draft.modelId} disabled={draft.selectionMode !== "manual"} required={draft.selectionMode === "manual"} onChange={(event) => { const model = verifiedModels.find((item) => item.id === event.target.value); setDraft({ ...draft, modelId: event.target.value, runtimeId: model?.runtimeProfileId ?? "", defaultReasoning: "auto" }); }}><option value="">모델 선택</option>{verifiedModels.map((item) => <option key={item.id} value={item.id}>{item.displayName} · {item.modelId}</option>)}</select></label>
+            <label><span>Runtime 제한</span><select value={draft.runtimeId} disabled={draft.selectionMode === "manual" && Boolean(selectedModel?.runtimeProfileId)} onChange={(event) => setDraft({ ...draft, runtimeId: event.target.value })}><option value="">자동 / 제한 없음</option>{readyRuntimes.map((item) => <option key={item.id} value={item.id}>{item.displayName}</option>)}</select></label>
+            <label><span>추론 강도</span><select value={draft.defaultReasoning} onChange={(event) => setDraft({ ...draft, defaultReasoning: event.target.value as ReasoningEffort })}>{reasoningOptions.map((item) => <option key={item} value={item}>{reasoningLabel(item)}</option>)}</select></label>
+            <label><span>Fallback</span><select value={draft.fallbackPolicy} onChange={(event) => setDraft({ ...draft, fallbackPolicy: event.target.value as AgentStudioDraft["fallbackPolicy"] })}><option value="policy-routed">정책 라우팅</option><option value="same-provider">같은 공급자</option><option value="none">사용 안 함</option></select></label>
+            <label><span>승인 정책</span><select value={draft.permissionPolicyId} onChange={(event) => setDraft({ ...draft, permissionPolicyId: event.target.value as AgentStudioDraft["permissionPolicyId"] })}><option value="policy:default:ask">승인 요청</option><option value="policy:default:auto-safe">나 대신 승인</option><option value="policy:default:full">전체 권한</option></select></label>
+            <label><span>동시 작업</span><input type="number" min={1} max={8} value={draft.concurrency} onChange={(event) => setDraft({ ...draft, concurrency: Number(event.target.value) })} /></label>
+            <label><span>제한 시간(분)</span><input type="number" min={1} max={1440} value={draft.timeoutMinutes} onChange={(event) => setDraft({ ...draft, timeoutMinutes: Number(event.target.value) })} /></label>
+            <label><span>재시도</span><input type="number" min={0} max={5} value={draft.retryLimit} onChange={(event) => setDraft({ ...draft, retryLimit: Number(event.target.value) })} /></label>
+            <label><span>예산(USD, 선택)</span><input type="number" min={0} step="0.01" placeholder="제한 없음" value={draft.budgetUsd} onChange={(event) => setDraft({ ...draft, budgetUsd: event.target.value })} /></label>
+          </fieldset>
+          <div className="agent-studio-actions">
+            <span>{prepared ? `digest ${shortDigest(prepared.receipt.digestSha256)}` : "먼저 정책·파일 검사를 실행합니다."}</span>
+            <button type="submit" disabled={Boolean(busy)}>{busy === "prepare" ? <LoaderCircle className="spinning" /> : <ShieldCheck />}검토 및 staging</button>
+            <button type="button" className="primary" disabled={!prepared || Boolean(busy) || prepared.review.decision !== "staging-eligible" || (draft.selectionMode === "manual" && !draft.modelId)} onClick={() => void publish()}>{busy === "publish" ? <LoaderCircle className="spinning" /> : <PackageCheck />}후보 게시</button>
+          </div>
+        </form>
+
+        <div className="agent-studio-catalog">
+          <div className="agent-studio-heading"><PackageCheck aria-hidden="true" /><div><h4>게시된 package</h4><p>평가·default·rollback 상태</p></div></div>
+          {loading ? (
+            <div className="agent-studio-empty"><LoaderCircle className="spinning" />Catalog를 불러오는 중입니다.</div>
+          ) : catalogs.length === 0 ? (
+            <div className="agent-studio-empty"><Bot />아직 게시된 custom Agent가 없습니다.</div>
+          ) : catalogs.map((catalog) => (
+            <article key={catalog.packageId} className="agent-package-card">
+              <header><div><strong>{catalog.packageId}</strong><small>catalog v{catalog.catalogVersion}</small></div><span>{catalog.defaultDigestSha256 ? "기본 version 있음" : "평가 대기"}</span></header>
+              {catalog.versions.slice().reverse().map((version) => (
+                <div className="agent-package-version" key={version.digestSha256}>
+                  <ChevronRight aria-hidden="true" />
+                  <div><strong>v{version.version}</strong><small>{shortDigest(version.digestSha256)} · {version.agentDefinitionId} r{version.agentDefinitionRevision}</small></div>
+                  <span data-state={version.evaluation.status}>{evaluationLabel(version.evaluation.status)}</span>
+                  <span>{version.digestSha256 === catalog.defaultDigestSha256 ? "기본" : version.status === "retired" ? "이전" : "후보"}</span>
+                  <div className="agent-package-actions">
+                    {version.evaluation.status === "pending" && (
+                      <button type="button" disabled={Boolean(busy)} onClick={() => void evaluate(catalog, version.digestSha256)}>
+                        {busy === `evaluate:${version.digestSha256}` ? <LoaderCircle className="spinning" /> : <ShieldCheck />} 모델 평가
+                      </button>
+                    )}
+                    {version.evaluation.status === "passed" && version.digestSha256 !== catalog.defaultDigestSha256 && (
+                      <button type="button" disabled={Boolean(busy)} onClick={() => void setDefault(catalog, version.digestSha256, version.status === "retired" ? "rollback" : "promote")}>
+                        {busy === `default:${version.digestSha256}` ? <LoaderCircle className="spinning" /> : <PackageCheck />}{version.status === "retired" ? "롤백" : "기본으로 승격"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </article>
+          ))}
+        </div>
+      </div>
+
+      <div className="agent-capability-grid">
+        <section>
+          <div className="agent-studio-heading"><ShieldCheck /><div><h4>신뢰 Publisher</h4><p>Ed25519 공개 키만 저장 · 개인 키 입력 금지</p></div></div>
+          <div className="agent-capability-list">{capabilities?.publishers.map((item) => <span key={item.keyId}><strong>{item.displayName}</strong><small>{item.keyId} · {item.enabled ? "활성" : "비활성"}</small></span>) ?? null}</div>
+          <div className="agent-capability-form"><input aria-label="Publisher key ID" placeholder="publisher-key:team" value={publisherDraft.keyId} onChange={(event) => setPublisherDraft({ ...publisherDraft, keyId: event.target.value })} /><input aria-label="Publisher 이름" placeholder="표시 이름" value={publisherDraft.displayName} onChange={(event) => setPublisherDraft({ ...publisherDraft, displayName: event.target.value })} /><input aria-label="Ed25519 공개 키" placeholder="32-byte public key (base64)" value={publisherDraft.publicKeyBase64} onChange={(event) => setPublisherDraft({ ...publisherDraft, publicKeyBase64: event.target.value })} /><button type="button" disabled={Boolean(busy)} onClick={() => void registerPublisher()}>공개 키 등록</button></div>
+        </section>
+        <section>
+          <div className="agent-studio-heading"><PackageCheck /><div><h4>Tool / MCP Registry</h4><p>허용 ID와 서버 command reference만 등록</p></div></div>
+          <div className="agent-capability-list">{capabilities?.tools.map((item) => <span key={item.toolId}><strong>{item.displayName}</strong><small>{item.toolId} · {item.risk}</small></span>) ?? null}</div>
+          <div className="agent-capability-form"><input aria-label="Tool ID" placeholder="mcp:docs" value={toolDraft.toolId} onChange={(event) => setToolDraft({ ...toolDraft, toolId: event.target.value })} /><input aria-label="Tool 이름" placeholder="표시 이름" value={toolDraft.displayName} onChange={(event) => setToolDraft({ ...toolDraft, displayName: event.target.value })} /><input aria-label="서버 command reference" placeholder="server-command:mcp:docs" value={toolDraft.commandRef} onChange={(event) => setToolDraft({ ...toolDraft, commandRef: event.target.value })} /><button type="button" disabled={Boolean(busy)} onClick={() => void registerTool()}>MCP 등록</button></div>
+        </section>
+      </div>
+
+      <div className="agent-template-grid">
+        <section>
+          <div className="agent-studio-heading"><Bot /><div><h4>Agent 팀 템플릿</h4><p>역할별로 평가·승격된 package를 연결</p></div></div>
+          <div className="agent-capability-form">
+            <input aria-label="팀 템플릿 ID" value={teamDraft.templateId} onChange={(event) => setTeamDraft({ ...teamDraft, templateId: event.target.value })} />
+            <input aria-label="팀 템플릿 이름" value={teamDraft.displayName} onChange={(event) => setTeamDraft({ ...teamDraft, displayName: event.target.value })} />
+            <textarea aria-label="역할별 package 연결" rows={3} value={teamDraft.assignments} onChange={(event) => setTeamDraft({ ...teamDraft, assignments: event.target.value })} />
+            <button type="button" disabled={Boolean(busy)} onClick={() => void saveTeamTemplate()}>팀 저장</button>
+          </div>
+          <div className="agent-capability-list">{templates?.teams.map((item) => <button type="button" key={item.templateId} onClick={() => setTeamDraft({ templateId: item.templateId, displayName: item.displayName, assignments: item.assignments.map((assignment) => `${assignment.role}=${assignment.packageId}`).join("\n") })}><strong>{item.displayName}</strong><small>{item.templateId} · v{item.version} · {item.assignments.length} roles</small></button>) ?? null}</div>
+        </section>
+        <section>
+          <div className="agent-studio-heading"><PackageCheck /><div><h4>Project 템플릿</h4><p>팀·모드·workspace 정책을 한 번에 적용</p></div></div>
+          <div className="agent-capability-form">
+            <input aria-label="프로젝트 템플릿 ID" value={projectDraft.templateId} onChange={(event) => setProjectDraft({ ...projectDraft, templateId: event.target.value })} />
+            <input aria-label="프로젝트 템플릿 이름" value={projectDraft.displayName} onChange={(event) => setProjectDraft({ ...projectDraft, displayName: event.target.value })} />
+            <select aria-label="Agent 팀" value={projectDraft.teamTemplateId} onChange={(event) => setProjectDraft({ ...projectDraft, teamTemplateId: event.target.value })}><option value="">팀 선택</option>{templates?.teams.map((item) => <option key={item.templateId} value={item.templateId}>{item.displayName}</option>)}</select>
+            <textarea aria-label="프로젝트 지침" rows={3} value={projectDraft.instructions} onChange={(event) => setProjectDraft({ ...projectDraft, instructions: event.target.value })} />
+            <div className="agent-template-options"><select aria-label="기본 대화 모드" value={projectDraft.defaultMode} onChange={(event) => setProjectDraft({ ...projectDraft, defaultMode: event.target.value as "chat" | "work" })}><option value="work">Work</option><option value="chat">Chat</option></select><select aria-label="민감도" value={projectDraft.sensitivity} onChange={(event) => setProjectDraft({ ...projectDraft, sensitivity: event.target.value as typeof projectDraft.sensitivity })}><option value="public">Public</option><option value="internal">Internal</option><option value="confidential">Confidential</option></select><label><input type="checkbox" checked={projectDraft.managedWorkspace} onChange={(event) => setProjectDraft({ ...projectDraft, managedWorkspace: event.target.checked })} />관리 workspace</label></div>
+            <button type="button" disabled={Boolean(busy) || !projectDraft.teamTemplateId} onClick={() => void saveProjectTemplate()}>Project 템플릿 저장</button>
+          </div>
+          <div className="agent-template-apply"><input aria-label="새 프로젝트 이름" value={projectName} onChange={(event) => setProjectName(event.target.value)} />{templates?.projects.map((item) => <button type="button" key={item.templateId} disabled={Boolean(busy) || !projectName.trim()} onClick={() => void applyProjectTemplate(item.templateId)}>{busy === `apply:${item.templateId}` ? <LoaderCircle className="spinning" /> : <ChevronRight />}{item.displayName}으로 만들기</button>)}</div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
+  return body as T;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Agent Studio 요청을 완료하지 못했습니다.";
+}
+
+function shortDigest(value: string): string {
+  return `${value.slice(0, 8)}…${value.slice(-6)}`;
+}
+
+function evaluationLabel(value: "pending" | "passed" | "failed"): string {
+  return value === "passed" ? "평가 통과" : value === "failed" ? "평가 실패" : "평가 필요";
+}
+
+function reasoningLabel(value: ReasoningEffort): string {
+  return {
+    auto: "자동",
+    minimal: "최소",
+    low: "낮음",
+    medium: "보통",
+    high: "높음",
+    xhigh: "매우 높음",
+    max: "최대",
+    ultra: "울트라",
+  }[value];
+}

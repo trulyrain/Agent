@@ -39,6 +39,67 @@ describe("RegistryService", () => {
     ).toEqual({ workspaceAccess: "git-worktree" });
   });
 
+  it("creates immutable package-backed Agent revisions idempotently", async () => {
+    const { store, service } = await fixture();
+    const input = {
+      displayName: "Packaged Research Agent",
+      roles: ["researcher" as const],
+      enabled: true,
+      allowedRuntimeIds: [],
+      allowedModelIds: [],
+      selectionMode: "auto" as const,
+      requiredCapabilities: ["chat" as const, "tools" as const],
+      fallbackPolicy: "policy-routed" as const,
+      defaultReasoning: "auto" as const,
+      toolAllowlist: ["web-search" as const],
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read" as const,
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+      budgetUsd: 2.5,
+    };
+    const binding = {
+      packageId: "ari.research",
+      version: "1.0.0",
+      digestSha256: "a".repeat(64),
+      publisherId: "publisher:local",
+      instructionsRef: `blobs/sha256/aa/${"a".repeat(64)}`,
+      instructionsHash: "b".repeat(64),
+    };
+    const created = await service.createPackagedAgent(input, binding);
+    const replayed = await service.createPackagedAgent(input, binding);
+    expect(replayed).toEqual(created);
+    expect(created).toMatchObject({
+      revision: 1,
+      instructionsHash: binding.instructionsHash,
+      packageBinding: {
+        packageId: binding.packageId,
+        digestSha256: binding.digestSha256,
+      },
+      budgetUsd: 2.5,
+    });
+    expect((await store.registrySnapshot()).agentDefinitions.filter(
+      (item) => item.packageBinding?.digestSha256 === binding.digestSha256,
+    )).toHaveLength(1);
+
+    const second = await service.createPackagedAgent(input, {
+      ...binding,
+      version: "2.0.0",
+      digestSha256: "c".repeat(64),
+      instructionsRef: `blobs/sha256/cc/${"c".repeat(64)}`,
+      instructionsHash: "d".repeat(64),
+    });
+    const family = (await store.registrySnapshot()).agentDefinitions.filter(
+      (item) => item.familyId === created.familyId,
+    );
+    expect(second).toMatchObject({ revision: 2, isCurrent: true, enabled: true });
+    expect(family.find((item) => item.id === created.id)).toMatchObject({
+      isCurrent: false,
+      enabled: true,
+    });
+  });
+
   it("creates, updates, disables, and soft-deletes user registry records atomically", async () => {
     const { store, service } = await fixture();
     const provider = await service.createProvider({

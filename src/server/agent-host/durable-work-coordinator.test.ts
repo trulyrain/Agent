@@ -119,6 +119,11 @@ describe("Web Work to durable Agent Host integration", () => {
       maxSensitivity: "confidential",
       local: true,
       toolAllowlist: [],
+      fallbackPolicy: "none",
+      permissionPolicyId: "policy:default:ask",
+      concurrency: 1,
+      timeoutMs: 120_000,
+      retryLimit: 4,
     };
     const orchestrator = new AriOrchestrator({
       gateway,
@@ -164,6 +169,7 @@ describe("Web Work to durable Agent Host integration", () => {
 
       const snapshot = (await client.orchestrationSnapshot(runId)) as {
         run: Record<string, unknown>;
+        tasks: Array<Record<string, unknown>>;
         attempts: Array<Record<string, unknown>>;
         usage: Array<Record<string, unknown>>;
       };
@@ -173,6 +179,12 @@ describe("Web Work to durable Agent Host integration", () => {
         thread_id: thread.id,
       });
       expect(snapshot.attempts).toHaveLength(4);
+      expect(snapshot.tasks).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "researcher", max_attempts: 4 }),
+        expect.objectContaining({ role: "analyst", max_attempts: 2 }),
+        expect.objectContaining({ role: "verifier", max_attempts: 3 }),
+        expect.objectContaining({ role: "synthesizer", max_attempts: 5 }),
+      ]));
       expect(
         snapshot.attempts.every(
           (attempt) =>
@@ -440,5 +452,10 @@ function selection(
     maxSensitivity: "confidential",
     local: true,
     toolAllowlist: role === "researcher" ? ["web-search"] : [],
+    fallbackPolicy: "none",
+    permissionPolicyId: "policy:default:ask",
+    concurrency: 1,
+    timeoutMs: 120_000,
+    retryLimit: role === "researcher" ? 3 : role === "verifier" ? 2 : 1,
   };
 }

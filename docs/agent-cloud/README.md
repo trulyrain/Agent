@@ -1,7 +1,7 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A package review 완료, AC-07 실제 원격 canary·일반 remote bind 보류**
-작성 기준일: 2026-08-01
+상태: **AC-08A~G Custom Agent Platform 완료, AC-07 실제 원격 canary·일반 remote bind 보류**
+작성 기준일: 2026-08-02
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
 ## 결론
@@ -44,6 +44,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-07 최종 구현 보고서](./ac07-final-report.md): clarification, authenticated WebSocket revoke, mobile PWA, private TLS/overlay gate와 실제 canary 보류 경계
 - [AC-07 실제 원격 canary 실행서](./ac07-remote-canary-runbook.md): 비밀 비노출 preflight, 단일 Host/Web launcher, 모바일 검증과 revoke evidence 절차
 - [AC-08 Custom Agent Platform 실행 규격](./ac08-custom-agent-platform-spec.md): package manifest, 서버 소유 capability review와 설치·publish·dispatch 분리 경계
+- [AC-08 최종 구현 보고서](./ac08-final-report.md): immutable catalog, Agent Studio, evaluation, signed capability registry와 template 검증 결과
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계
@@ -74,7 +75,7 @@ hash/count로 결합하고, production stdout은 완전한 strict UTF-8 JSONL �
 | AC-04/AC-05 Web→Host gate 통과 | schema v8 offline migration/rollback, actual local Git worktree/artifact, GitLab/GitHub mock conformance, approved Forge replay/webhook, durable DAG/routing/gate/retry/budget/usage/history/revision 통과. Ari JSON v4 `ForgeConnection` Registry와 Settings의 GitHub/GitLab 타입별 등록·서버 probe·DPAPI credential 저장·browser redaction을 추가. Settings 첫 화면은 Coder/workspace/Forge first-Work readiness를 같은 fail-closed 계약으로 표시하고 실제 편집기로 이동한다. 현재 운영 대상은 GitHub HTTPS parity이며 HTTP-only GitLab은 보안 정책을 낮추지 않고 HTTPS 전환 때까지 제외한다. 완료 Work는 Web에서 push와 Draft PR/MR의 exact R2 payload/hash를 각각 검토하며 Host가 connection revision과 DPAPI credential을 다시 확인한다. credential-isolated push는 workspace-relative private stage, attested Git executable, fixed HTTPS origin과 CAS lease를 사용한다. 실제 Host를 synthetic remote push 직후 종료한 canary에서 push 1회, 중복 0, restart `applied`, replay stable을 확인했다. Ari Web Work의 specialist 2명/verifier/Main synthesizer를 실제 Host RPC/SQLite Attempt로 3회 연속 완료하고 Host 재시작 history를 검증. 우측 패널은 ownership-bound no-store Host 원장에서 Agent/Provider/Model revision과 usage source를 표시하며 prompt/path/hash/fence를 노출하지 않음. 2026-07-27 실제 GitHub Draft PR #1을 exact R2 승인으로 생성하고 응답 유실 뒤 같은 idempotency replay가 외부 객체를 중복 생성하지 않음을 확인했다. 같은 날 실제 Registry의 All4land Research, Codex Terra Coder, Codex Luna Verifier, Codex Sol Main을 사용한 revision 9 Work Run도 `completed`로 수렴했고 Host 원장에 네 Attempt와 측정 token 64,003개가 정산됐다. 2026-07-28에는 실제 Terra Coder가 Host worktree에 산출물 한 개를 commit하고 명시적/독립 Luna Verifier가 관리 workspace의 내용·hash·byte count·commit을 검증해 `completed / passed`로 수렴했다. 2026-07-29에는 재부팅 복구 뒤 실제 All4land Research, Terra Coder, Luna Verifier, Sol Main을 사용한 같은 Run의 Host commit을 exact R2 두 단계로 GitHub branch에 push하고 Draft PR #2를 생성했으며, 원격 head 일치와 idempotent replay 중복 0을 확인했다. 실제 GitLab draft MR과 실제 외부 mutation 타이밍의 Host-crash 결합 canary는 아직 보류다. |
 | AC-07B loopback 관리 기반 통과 | Agent Host schema v9와 v8→v9 offline backup/migration/rollback, hash-only device/session journal, redacted inventory RPC, version-fenced idempotent device revoke를 구현했다. same-origin loopback 관리 API와 Settings에서 장치·세션·capability를 조회하고 장치와 모든 active session을 원자적으로 폐기한다. desktop/tablet/mobile UI와 접근성을 검증했다. WebAuthn pairing, TLS/private overlay, CSRF/rate-limit, WebSocket epoch disconnect와 mobile PWA가 없으므로 remote bind는 계속 비활성이다. |
 | AC-07 코드 기준선 | ES256 WebAuthn과 short-lived hash-only session, 최소 remote projection, raw-answer 비저장 clarification gate, authenticated WebSocket epoch revoke, Inbox/R1/Run/diff/artifact PWA 및 private TLS/overlay startup gate를 연결했다. 자동화된 보안·반응형 E2E는 통과했으며 기본 listener는 loopback-only다. 실제 Windows Hello·외부 모바일·사설 TLS revoke canary와 일반 remote bind 승인은 보류한다. |
-| AC-08A package review | schema v1 manifest와 loopback no-store review API를 추가했다. package-relative inventory, instruction hash, Tool/Runtime/secret/network/workspace/risk를 서버 정책으로 심사하며 review는 dispatch 권한을 부여하지 않는다. bundle staging·서명 검증·publish·실행 연결과 Agent Studio UI는 후속 단계다. |
+| AC-08 Custom Agent Platform | schema v1 manifest/review, content-addressed staging, Host-owned immutable catalog, 평가 통과 default와 exact dispatch, Agent Studio, Ed25519 Publisher·Tool/MCP registry, 팀/Project template을 연결했다. package/model/runtime/예산 정책과 project digest pin은 신규 Run snapshot에 고정되고 rollback은 기존 Run을 바꾸지 않는다. |
 
 Coder의 최신 경계는 `workspaceAccess: git-worktree`를 명시한 Agent만
 선택되며 LLM process는 계속 read-only로 실행된다. Coder의 strict JSON

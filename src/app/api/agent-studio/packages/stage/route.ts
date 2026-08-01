@@ -7,6 +7,8 @@ import { apiError } from "@/server/http";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
 import { StoreValidationError } from "@/server/store";
+import { agentPackageManifestSchema } from "@/core/agent-package";
+import { resolveAgentPackageReviewPolicy } from "@/server/agent-studio/review-policy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,7 +34,13 @@ export async function POST(request: Request) {
     } catch {
       throw new StoreValidationError("Agent package staging input must be valid JSON.");
     }
-    const receipt = await bundleStore.stage(input);
+    const manifest = agentPackageManifestSchema.parse(
+      typeof input === "object" && input && "manifest" in input
+        ? (input as { manifest: unknown }).manifest
+        : undefined,
+    );
+    const policy = await resolveAgentPackageReviewPolicy(manifest);
+    const receipt = await bundleStore.stage(input, policy);
     return NextResponse.json(
       { receipt },
       { status: 201, headers: { "cache-control": "no-store" } },

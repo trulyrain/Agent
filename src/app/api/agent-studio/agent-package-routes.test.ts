@@ -15,6 +15,7 @@ vi.mock("@/server/agent-studio/bundle-store", () => ({
 
 import { POST as reviewPackage } from "./packages/review/route";
 import { POST as stagePackage } from "./packages/stage/route";
+import { POST as preparePackage } from "./packages/prepare/route";
 
 const HASH = "a".repeat(64);
 
@@ -117,6 +118,50 @@ describe("AC-08B loopback Agent package staging route", () => {
     );
     expect(oversized.status).toBe(400);
     expect(packageStore.stage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AC-08D Agent Studio package preparation", () => {
+  it("binds execution limits and an optional budget into the reviewed manifest", async () => {
+    packageStore.stage.mockResolvedValueOnce({
+      schemaVersion: 1,
+      bundleId: `sha256:${HASH}`,
+      packageId: "ari.research",
+      version: "1.0.0",
+      digestSha256: HASH,
+      fileCount: 1,
+      totalBytes: 120,
+      files: [],
+      stagedAt: "2026-08-02T00:00:00.000Z",
+      dispatchAuthorized: false,
+    });
+    const response = await preparePackage(loopbackRequest({
+      packageId: "ari.research",
+      version: "1.0.0",
+      displayName: "Ari Research Agent",
+      roles: ["researcher"],
+      instructions: "Use first-party sources.",
+      webSearch: true,
+      workspaceAccess: "read",
+      concurrency: 3,
+      timeoutMs: 900_000,
+      retryLimit: 2,
+      budgetUsd: 4.25,
+    }));
+    expect(response.status).toBe(201);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = await response.json();
+    expect(body.manifest.agent).toMatchObject({
+      concurrency: 3,
+      timeoutMs: 900_000,
+      retryLimit: 2,
+      budgetUsd: 4.25,
+    });
+    expect(packageStore.stage).toHaveBeenLastCalledWith(expect.objectContaining({
+      manifest: expect.objectContaining({
+        agent: expect.objectContaining({ budgetUsd: 4.25 }),
+      }),
+    }));
   });
 });
 

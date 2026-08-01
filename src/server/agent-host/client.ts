@@ -47,6 +47,31 @@ import {
   runtimeTerminalDeferParamsSchema,
   runtimeTerminalDeferResultSchema,
   type AgentHostSafeHealth,
+  agentPackageGetResultSchema,
+  agentPackageListResultSchema,
+  agentPackageMutationResultSchema,
+  agentPackagePublishParamsSchema,
+  agentPackageEvaluationParamsSchema,
+  agentPackageSetDefaultParamsSchema,
+  agentPackageGetParamsSchema,
+  agentPackageListParamsSchema,
+  type AgentPackagePublishParams,
+  type AgentPackageEvaluationParams,
+  type AgentPackageSetDefaultParams,
+  capabilityPublisherUpsertParamsSchema,
+  capabilityRegistryGetParamsSchema,
+  capabilityRegistryGetResultSchema,
+  capabilityRegistryMutationResultSchema,
+  capabilityToolUpsertParamsSchema,
+  type CapabilityPublisherUpsertParams,
+  type CapabilityToolUpsertParams,
+  projectTemplateUpsertParamsSchema,
+  teamTemplateUpsertParamsSchema,
+  templateRegistryGetParamsSchema,
+  templateRegistryGetResultSchema,
+  templateRegistryMutationResultSchema,
+  type ProjectTemplateUpsertParams,
+  type TeamTemplateUpsertParams,
   type OutboxAckParams,
   type OutboxAckResult,
   type OutboxListParams,
@@ -467,6 +492,92 @@ export class AgentHostClient {
       idempotencyKey,
     );
     return parseHostResult(runtimeSessionStartResultSchema, result);
+  }
+
+  async publishAgentPackage(params: AgentPackagePublishParams) {
+    const input = parseClientInput(agentPackagePublishParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "agent.package.publish",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(agentPackageMutationResultSchema, result);
+  }
+
+  async recordAgentPackageEvaluation(params: AgentPackageEvaluationParams) {
+    const input = parseClientInput(agentPackageEvaluationParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "agent.package.recordEvaluation",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(agentPackageMutationResultSchema, result);
+  }
+
+  async setDefaultAgentPackage(params: AgentPackageSetDefaultParams) {
+    const input = parseClientInput(agentPackageSetDefaultParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "agent.package.setDefault",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(agentPackageMutationResultSchema, result);
+  }
+
+  async getAgentPackage(packageId: string) {
+    const input = parseClientInput(agentPackageGetParamsSchema, { packageId });
+    const result = await this.rpc<unknown>("agent.package.get", input);
+    return parseHostResult(agentPackageGetResultSchema, result);
+  }
+
+  async listAgentPackages() {
+    const input = parseClientInput(agentPackageListParamsSchema, {});
+    const result = await this.rpc<unknown>("agent.package.list", input);
+    return parseHostResult(agentPackageListResultSchema, result);
+  }
+
+  async getAgentCapabilityRegistry() {
+    const input = parseClientInput(capabilityRegistryGetParamsSchema, {});
+    const result = await this.rpc<unknown>("agent.capability.get", input);
+    return parseHostResult(capabilityRegistryGetResultSchema, result);
+  }
+
+  async upsertTrustedPublisher(params: CapabilityPublisherUpsertParams) {
+    const input = parseClientInput(capabilityPublisherUpsertParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "agent.capability.upsertPublisher",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(capabilityRegistryMutationResultSchema, result);
+  }
+
+  async upsertAgentTool(params: CapabilityToolUpsertParams) {
+    const input = parseClientInput(capabilityToolUpsertParamsSchema, params);
+    const result = await this.rpc<unknown>(
+      "agent.capability.upsertTool",
+      input,
+      input.idempotencyKey,
+    );
+    return parseHostResult(capabilityRegistryMutationResultSchema, result);
+  }
+
+  async getCustomAgentTemplates() {
+    const input = parseClientInput(templateRegistryGetParamsSchema, {});
+    const result = await this.rpc<unknown>("agent.template.get", input);
+    return parseHostResult(templateRegistryGetResultSchema, result);
+  }
+
+  async upsertAgentTeamTemplate(params: TeamTemplateUpsertParams) {
+    const input = parseClientInput(teamTemplateUpsertParamsSchema, params);
+    const result = await this.rpc<unknown>("agent.template.upsertTeam", input, input.idempotencyKey);
+    return parseHostResult(templateRegistryMutationResultSchema, result);
+  }
+
+  async upsertProjectTemplate(params: ProjectTemplateUpsertParams) {
+    const input = parseClientInput(projectTemplateUpsertParamsSchema, params);
+    const result = await this.rpc<unknown>("agent.template.upsertProject", input, input.idempotencyKey);
+    return parseHostResult(templateRegistryMutationResultSchema, result);
   }
 
   /**

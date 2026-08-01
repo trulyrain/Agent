@@ -42,6 +42,69 @@ import {
   remoteSessionInspectParamsSchema,
   remoteSessionRotateParamsSchema,
 } from "./remote/remote-auth-protocol";
+import {
+  agentPackageEvaluationParamsSchema,
+  agentPackageGetParamsSchema,
+  agentPackageListParamsSchema,
+  agentPackagePublishParamsSchema,
+  agentPackageSetDefaultParamsSchema,
+} from "./custom-agent/package-catalog-protocol";
+import {
+  capabilityPublisherUpsertParamsSchema,
+  capabilityRegistryGetParamsSchema,
+  capabilityToolUpsertParamsSchema,
+} from "./custom-agent/capability-registry-protocol";
+import {
+  projectTemplateUpsertParamsSchema,
+  teamTemplateUpsertParamsSchema,
+  templateRegistryGetParamsSchema,
+} from "./custom-agent/template-registry-protocol";
+
+export {
+  agentPackageCatalogSchema,
+  agentPackageEvaluationParamsSchema,
+  agentPackageGetParamsSchema,
+  agentPackageGetResultSchema,
+  agentPackageListParamsSchema,
+  agentPackageListResultSchema,
+  agentPackageMutationResultSchema,
+  agentPackagePublishParamsSchema,
+  agentPackageSetDefaultParamsSchema,
+  packageEvaluationSchema,
+  publishedAgentPackageVersionSchema,
+  type AgentPackageCatalog,
+  type AgentPackageEvaluationParams,
+  type AgentPackageMutationResult,
+  type AgentPackagePublishParams,
+  type AgentPackageSetDefaultParams,
+  type PublishedAgentPackageVersion,
+} from "./custom-agent/package-catalog-protocol";
+export {
+  agentCapabilityRegistrySchema,
+  capabilityPublisherUpsertParamsSchema,
+  capabilityRegistryGetParamsSchema,
+  capabilityRegistryGetResultSchema,
+  capabilityRegistryMutationResultSchema,
+  capabilityToolUpsertParamsSchema,
+  registeredAgentToolSchema,
+  trustedPublisherSchema,
+  type AgentCapabilityRegistry,
+  type CapabilityPublisherUpsertParams,
+  type CapabilityToolUpsertParams,
+} from "./custom-agent/capability-registry-protocol";
+export {
+  agentTeamTemplateSchema,
+  customAgentTemplateRegistrySchema,
+  projectTemplateSchema,
+  projectTemplateUpsertParamsSchema,
+  teamTemplateUpsertParamsSchema,
+  templateRegistryGetParamsSchema,
+  templateRegistryGetResultSchema,
+  templateRegistryMutationResultSchema,
+  type CustomAgentTemplateRegistry,
+  type ProjectTemplateUpsertParams,
+  type TeamTemplateUpsertParams,
+} from "./custom-agent/template-registry-protocol";
 
 export {
   remoteAuthenticationBeginParamsSchema,
@@ -1034,6 +1097,17 @@ export const rpcMethodSchema = z.enum([
   "remote.session.inspect",
   "remote.session.rotate",
   "remote.operation.authorize",
+  "agent.package.publish",
+  "agent.package.recordEvaluation",
+  "agent.package.setDefault",
+  "agent.package.get",
+  "agent.package.list",
+  "agent.capability.get",
+  "agent.capability.upsertPublisher",
+  "agent.capability.upsertTool",
+  "agent.template.get",
+  "agent.template.upsertTeam",
+  "agent.template.upsertProject",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -1062,7 +1136,8 @@ export const rpcRequestSchema = z
         gitMutationMethod(request.method) ||
         request.method === "forge.action.execute" ||
         request.method === "orchestration.command" ||
-        request.method === "remote.device.revoke"
+        request.method === "remote.device.revoke" ||
+        packageMutationMethod(request.method)
       ) &&
       !request.idempotencyKey
     ) {
@@ -1077,7 +1152,8 @@ export const rpcRequestSchema = z
         gitMutationMethod(request.method) ||
         request.method === "forge.action.execute" ||
         request.method === "orchestration.command" ||
-        request.method === "remote.device.revoke") &&
+        request.method === "remote.device.revoke" ||
+        packageMutationMethod(request.method)) &&
       request.idempotencyKey &&
       (!isRecord(request.params) ||
         request.params.idempotencyKey !== request.idempotencyKey)
@@ -1230,6 +1306,28 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
   switch (method) {
     case "outbox.list":
       return outboxListParamsSchema;
+    case "agent.package.publish":
+      return agentPackagePublishParamsSchema;
+    case "agent.package.recordEvaluation":
+      return agentPackageEvaluationParamsSchema;
+    case "agent.package.setDefault":
+      return agentPackageSetDefaultParamsSchema;
+    case "agent.package.get":
+      return agentPackageGetParamsSchema;
+    case "agent.package.list":
+      return agentPackageListParamsSchema;
+    case "agent.capability.get":
+      return capabilityRegistryGetParamsSchema;
+    case "agent.capability.upsertPublisher":
+      return capabilityPublisherUpsertParamsSchema;
+    case "agent.capability.upsertTool":
+      return capabilityToolUpsertParamsSchema;
+    case "agent.template.get":
+      return templateRegistryGetParamsSchema;
+    case "agent.template.upsertTeam":
+      return teamTemplateUpsertParamsSchema;
+    case "agent.template.upsertProject":
+      return projectTemplateUpsertParamsSchema;
     case "outbox.ack":
       return outboxAckParamsSchema;
     case "runtime.outbox.listTerminal":
@@ -1315,6 +1413,16 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
     default:
       return undefined;
   }
+}
+
+function packageMutationMethod(method: RpcMethod): boolean {
+  return method === "agent.package.publish" ||
+    method === "agent.package.recordEvaluation" ||
+    method === "agent.package.setDefault" ||
+    method === "agent.capability.upsertPublisher" ||
+    method === "agent.capability.upsertTool" ||
+    method === "agent.template.upsertTeam" ||
+    method === "agent.template.upsertProject";
 }
 
 function terminalMutationMethod(method: RpcMethod): boolean {

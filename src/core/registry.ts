@@ -235,6 +235,15 @@ const agentDefinitionCommonFields = {
     timeoutMs: z.number().int().positive(),
     retryLimit: z.number().int().min(0).max(20),
     budgetUsd: z.number().finite().nonnegative().optional(),
+    packageBinding: z
+      .object({
+        packageId: idSchema,
+        version: z.string().trim().min(1).max(80),
+        digestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+        publisherId: idSchema,
+      })
+      .strict()
+      .optional(),
 };
 
 const modelSelectorFields = {

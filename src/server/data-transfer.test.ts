@@ -209,6 +209,29 @@ describe("Runtime Chat data-transfer boundary", () => {
       toolGrant: [],
     });
   });
+
+  it("round-trips immutable Project Agent template package pins", () => {
+    const source = fixture([]);
+    source.projects[0].agentTemplateBinding = {
+      schemaVersion: 1,
+      projectTemplateId: "project:research",
+      projectTemplateVersion: 2,
+      teamTemplateId: "team:research",
+      teamTemplateVersion: 3,
+      rolePackages: [{
+        role: "researcher",
+        packageId: "ari.research",
+        digestSha256: "d".repeat(64),
+      }],
+    };
+    const exported = exportProject(source, "project-export");
+    const parsed = prepareImport(JSON.parse(JSON.stringify(exported))).bundle;
+    const destination = fixture([]);
+    const imported = materializeImport(destination, parsed);
+    expect(imported.project.agentTemplateBinding).toEqual(
+      source.projects[0].agentTemplateBinding,
+    );
+  });
 });
 
 function fixture(messages: Message[]): AriStoreData {

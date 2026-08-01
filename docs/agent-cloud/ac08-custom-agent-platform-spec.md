@@ -1,6 +1,6 @@
 # AC-08 Custom Agent Platform 실행 규격
 
-상태: **AC-08B content-addressed bundle staging 구현, publish·dispatch 비활성**
+상태: **AC-08A~AC-08G 구현 완료, loopback Custom Agent Platform 기준선**
 
 기준일: 2026-08-02
 
@@ -88,7 +88,76 @@ purpose를 포함하지 않는다. 같은 digest의 재시도와 재시작은 �
 변경하지 않으며 모든 receipt의 `dispatchAuthorized`는 false다. authoritative publish
 catalog는 AC-08C에서 Agent Host sole-writer 경계로 추가한다.
 
-## 6. 현재 검증
+## 6. AC-08C publish와 dispatch 결합
+
+Agent Host schema v9의 generic aggregate journal에 package별 immutable catalog를
+저장한다. `publish`, `recordEvaluation`, `setDefault`는 expected version과
+idempotency key를 요구하며 Agent Host가 유일한 writer다. publish는 exact staged
+digest와 instruction blob을 다시 검증하고 새 `AgentDefinition` revision을 만든다.
+후보 version은 평가 전에는 default가 될 수 없고 dispatch 대상도 아니다.
+
+신규 Work의 역할 선택은 다음 중 하나의 exact digest만 허용한다.
+
+- catalog에서 평가를 통과한 현재 default digest
+- Project template 적용 시 project에 고정된 평가 통과 digest
+
+선택한 package ID/version/digest, Agent ID/revision은 RunTask와 Attempt provenance에
+snapshot으로 기록된다. default promotion이나 rollback은 이후 Run의 선택만 바꾸며
+이미 생성된 RunTask snapshot을 수정하지 않는다. Host가 unavailable이면 package
+Agent는 legacy fallback으로 실행되지 않고 fail closed한다.
+
+## 7. AC-08D Agent Studio
+
+Settings의 Agent Studio는 local package 작성, review/staging, 후보 게시, 모델 평가,
+default 승격/rollback을 한 화면에서 제공한다. 사용자가 지정하는 실행 정책은 다음과
+같이 Registry ID와 manifest에 version 고정된다.
+
+- 자동 정책 또는 검증된 단일 모델, 선택적 ready Runtime 제한
+- 추론 강도, fallback과 승인 정책
+- 동시 작업 수, timeout, retry와 선택적 USD 예산
+- Web Search와 workspace read capability
+
+manual 모델 목록은 등록·활성·verified 상태이고 필요한 capability를 제공하는
+`ModelProfile`만 표시한다. provider/runtime/model의 실제 호출은 브라우저가 아니라
+서버와 Agent Host 경계를 통한다. 360px, 768px와 desktop에서 horizontal overflow와
+serious/critical accessibility violation이 없어야 한다.
+
+## 8. AC-08E evaluation gate
+
+후보 평가는 exact package digest와 Agent revision을 다시 대조하고 immutable
+instruction blob의 hash를 검증한 다음, tool이 없는 두 개의 bounded model case를
+실행한다. 각 case는 최대 60초이며 response 원문 대신 SHA-256, provider/model,
+latency, usage source와 사용량만 Host catalog에 기록한다. terminal evaluation 결과를
+같은 idempotency key로 재요청하면 모델을 다시 호출하지 않는다. 두 case가 모두
+통과해야 default 승격이 가능하다.
+
+실제 provider가 token/cost telemetry를 제공하면 Ari Usage ledger에 각 call을
+기록한다. 제공하지 않는 값은 `unavailable`이며 0이나 추정 확정값으로 만들지 않는다.
+
+## 9. AC-08F 신뢰 Publisher와 Tool/MCP registry
+
+Agent Host는 enabled Publisher의 Ed25519 raw public key와 enabled Tool/MCP의 논리 ID,
+서버 command reference, risk, exact HTTPS origin만 저장한다. 개인 키와 credential은
+이 registry에 입력하거나 저장하지 않는다. signed archive policy는 canonical manifest
+payload에 대한 Ed25519 서명을 실제 검증하고 key/signature/source drift를 차단한다.
+검증된 서명만 R2 package review를 받을 수 있다.
+
+Tool/MCP 등록은 capability 승인 목록이다. package가 Tool ID를 선언했다고 runtime
+설치나 credential grant가 자동으로 발생하지 않으며, server-side adapter와 별도
+승인 정책이 실제 실행 가능성을 결정한다.
+
+## 10. AC-08G 팀과 Project template
+
+versioned Agent team template은 역할별 package ID를, Project template은 team version,
+기본 Chat/Work mode, sensitivity, project instruction과 managed workspace 정책을
+저장한다. 적용 전에 모든 역할이 평가 통과한 published default를 보유하는지 Host
+catalog에서 검증한다. 하나라도 없으면 project를 만들지 않는다.
+
+적용 성공 시 project에는 역할별 exact package digest와 template version이 immutable
+binding으로 저장된다. 이후 global default가 변경돼도 기존 project는 고정 digest를
+사용하며 export/import와 restart round-trip 후에도 binding이 유지된다.
+
+## 11. 검증 범위
 
 - bounded local manifest staging review와 content-free projection
 - 미승인 Tool/Runtime/secret/network/workspace/R3 요청 뒤 실행 함수 호출 0
@@ -98,42 +167,42 @@ catalog는 AC-08C에서 Agent Host sole-writer 경계로 추가한다.
 - content-addressed blob과 restart/idempotent receipt
 - 실제 file의 missing/extra/hash/byte/base64/UTF-8/credential-like 입력 선행 차단
 - immutable blob 변조 시 fail closed
+- Host sole-writer package/capability/template journals의 restart, CAS와 idempotency
+- evaluation 실패 전 dispatch 0, 평가 통과 default와 project pin의 exact dispatch
+- promotion/rollback 전후 기존 RunTask package snapshot 불변
+- Ed25519 정상 서명과 key/source/signature drift 차단
+- team/project template의 fail-before-create와 export/import round-trip
+- Agent별 model/runtime/reasoning/approval/budget/concurrency/timeout/retry 정책
+- Agent Studio desktop/tablet/mobile overflow와 접근성
 
-집중 명령:
-
-```text
-npx vitest run src/core/agent-package.test.ts \
-  src/server/agent-studio/bundle-store.test.ts \
-  src/app/api/agent-studio/agent-package-routes.test.ts
-
-3 files / 19 tests passed
-```
-
-전체 저장소 게이트도 통과했다.
+핵심 검증 명령:
 
 ```text
+npx vitest run src/agent-host/protocol.test.ts \
+  src/agent-host/service.test.ts \
+  src/agent-host/custom-agent \
+  src/app/api/agent-studio \
+  src/server/agent-studio \
+  src/server/runtime.package-evaluation.test.ts \
+  src/server/registry/service.test.ts \
+  src/server/registry/dispatch-selection.test.ts \
+  src/server/orchestrator.test.ts \
+  src/server/data-transfer.test.ts
+
+npm run test:e2e:fast -- tests/e2e/agent-studio.spec.ts
 npm run check
-
-secret scan, typecheck, Agent Host build, full lint passed
-Vitest 163 files / 1,246 tests passed, 1 file / 1 test skipped
-Next.js production build passed
-Gateway restart: protocol 3 / schema 9, Host identity·PID·lease stable
 ```
 
-## 7. 미완료와 다음 묶음
+세부 결과와 rollback은 [AC-08 최종 구현 보고서](./ac08-final-report.md)를 따른다.
+현재 전체 gate는 secret scan/typecheck/Host build/lint, Vitest 170 files / 1,274
+tests, Next production build와 protocol 3/schema 9 Gateway restart를 통과했다.
 
-- arbitrary archive/YAML을 직접 받거나 해제하지 않는다.
-- signature bytes를 cryptographically verify하지 않는다.
-- package를 AgentDefinition revision으로 publish하지 않는다.
-- evaluation/canary를 실행하지 않는다.
-- 기존 Work/Chat dispatch는 package review 결과를 소비하지 않는다.
-- Agent Studio UI, MCP registry와 template은 없다.
+## 12. 의도적으로 남긴 운영 경계
 
-따라서 AC08-01/03은 기존 immutable Agent revision/rollback 기반만 보유하며 package
-publish acceptance는 미완료다. AC08-02도 package 입력 경계의 선행 부정 근거일 뿐,
-실제 dispatch 결합 전에는 완료로 표시하지 않는다.
-
-다음 AC-08C는 authoritative immutable package catalog를 Agent Host에 추가하고
-publish/default promotion/rollback을 사용자 승인 및 evaluation gate와 결합한다. 신규
-Run은 선택 시점의 exact package digest와 AgentDefinition revision을 snapshot으로
-고정하고 기존 Run은 default 변경의 영향을 받지 않아야 한다.
+- arbitrary archive를 서버에서 직접 해제하지 않는다. 이미 canonicalized된 manifest와
+  file bytes만 받으므로 archive parser와 zip bomb 위험을 신뢰영역 밖에 둔다.
+- Publisher 개인 키 생성·보관·서명과 MCP process/package 설치는 Ari가 자동 수행하지
+  않는다. Ari는 공개 키 검증과 서버 command reference만 소유한다.
+- 외부 provider의 실제 과금 canary는 사용자가 등록한 ready 모델로 명시적으로 실행한다.
+  자동 검증은 격리된 model adapter를 사용하고 외부 상태를 변경하지 않는다.
+- AC-07 DNS/TLS 실제 원격 canary와 opt-in remote bind는 AC-08과 분리되어 계속 보류다.

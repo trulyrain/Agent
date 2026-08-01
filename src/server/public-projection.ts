@@ -22,6 +22,7 @@ export interface PublicProject {
   instructions: string;
   sensitivity: Project["sensitivity"];
   status: Project["status"];
+  agentTemplateBinding?: Project["agentTemplateBinding"];
   pinnedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -298,6 +299,9 @@ export function toPublicProject(project: Project): PublicProject {
     instructions: project.instructions,
     sensitivity: project.sensitivity,
     status: project.status,
+    ...(project.agentTemplateBinding
+      ? { agentTemplateBinding: structuredClone(project.agentTemplateBinding) }
+      : {}),
     ...(project.pinnedAt !== undefined
       ? { pinnedAt: project.pinnedAt }
       : {}),

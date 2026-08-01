@@ -365,18 +365,19 @@ epoch disconnect, private TLS/overlay와 mobile PWA도 계속 다음 묶음이�
 
 완료 조건: 새 Agent version의 Run snapshot이 재현 가능하고, rollback이 기존 Run을 변경하지 않으며, 허용하지 않은 capability를 요청하면 실행 전에 차단된다.
 
-### AC-08A 현재 판정
+### AC-08A~G 최종 판정
 
-2026-08-02 기준 schema v1 package manifest와 서버 소유 policy review를 구현했다.
-instruction/file hash inventory, Tool, Runtime capability, logical secret requirement,
-exact HTTPS origin, workspace와 risk를 설치 전에 심사한다. loopback review API는
-256 KiB/no-store이며 browser가 grant policy를 지정하지 못한다. 결과가
-`staging-eligible`이어도 `dispatchAuthorized=false`다.
+2026-08-02 기준 manifest/policy review, content-addressed immutable staging,
+Host-owned catalog와 AgentDefinition revision publish, 평가 통과 default 승격/rollback,
+exact package dispatch와 RunTask snapshot을 구현했다. Agent Studio는 Registry에서
+검증된 model/runtime만 선택하며 reasoning/approval/budget/concurrency/timeout/retry를
+package revision에 결합한다.
 
-미승인 Tool/Runtime/secret/network/workspace/R3 요청은 실행 함수 호출 전 차단하는
-격리 테스트를 통과했다. 그러나 bundle content staging, signature cryptographic
-verification, AgentDefinition publish/default promotion, evaluation/canary와 실제
-dispatch binding이 없으므로 AC08-01~03 완료 판정은 아직 변경하지 않는다.
+Ed25519 Publisher 공개 키와 Tool/MCP server reference는 Host registry가 versioned
+state로 소유한다. Project/Agent team template은 적용 전에 모든 package default의
+평가 상태를 검사하고, 생성된 project에 exact digest를 고정한다. global default 변경
+후에도 기존 project와 기존 Run은 변하지 않는다. AC08-01~03은 최종 통과로 판정한다.
+세부 evidence는 [AC-08 최종 구현 보고서](./ac08-final-report.md)를 따른다.
 
 ## 첫 구현 묶음
 

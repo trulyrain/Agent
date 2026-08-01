@@ -9,6 +9,7 @@ import { MemorySecretStore } from "../secrets/store";
 import { AriJsonStore } from "../store";
 import { RegistryService } from "./service";
 import { LocalWorkspaceBackend } from "../workspaces/backend";
+import { requireAgentHostClient } from "../agent-host/client";
 
 const directories: string[] = [];
 
@@ -21,6 +22,213 @@ afterEach(async () => {
 });
 
 describe("registered model dispatch selection", () => {
+  it("fails package-backed Agents closed until the Host proves the exact default", async () => {
+    vi.stubEnv("ARI_DEMO_MODE", "true");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-package-dispatch-"));
+    directories.push(directory);
+    const store = new AriJsonStore({
+      dataDir: directory,
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await store.initialize();
+    const service = new RegistryService(store);
+    const digest = "a".repeat(64);
+    const agent = await service.createPackagedAgent({
+      displayName: "Package Research Agent",
+      roles: ["researcher"],
+      enabled: true,
+      allowedRuntimeIds: [],
+      allowedModelIds: [],
+      selectionMode: "auto",
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "none",
+      defaultReasoning: "auto",
+      toolAllowlist: [],
+      permissionPolicyId: "policy:default:auto-safe",
+      workspaceAccess: "read",
+      concurrency: 2,
+      timeoutMs: 60_000,
+      retryLimit: 2,
+      budgetUsd: 4.5,
+    }, {
+      packageId: "ari.research",
+      version: "1.0.0",
+      digestSha256: digest,
+      publisherId: "publisher:local",
+      instructionsRef: `blobs/sha256/aa/${digest}`,
+      instructionsHash: digest,
+    });
+    const runtime = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([new DemoProvider({ enabled: true })]),
+      secrets: new MemorySecretStore(),
+    });
+    await runtime.initialize();
+    await expect(runtime.resolveAgentModelSelection("researcher"))
+      .resolves.not.toMatchObject({ agentDefinitionId: agent.id });
+
+    vi.stubEnv("ARI_AGENT_HOST_URL", "http://127.0.0.1:3210");
+    vi.stubEnv("ARI_AGENT_HOST_TOKEN", "t".repeat(32));
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      return Response.json({
+        protocolVersion: 3,
+        requestId: request.requestId,
+        ok: true,
+        result: {
+          catalogs: [{
+            schemaVersion: 1,
+            packageId: "ari.research",
+            catalogVersion: 3,
+            defaultDigestSha256: digest,
+            updatedAt: "2026-08-02T00:00:00.000Z",
+            versions: [{
+              schemaVersion: 1,
+              packageId: "ari.research",
+              version: "1.0.0",
+              digestSha256: digest,
+              publisherId: "publisher:local",
+              sourceKind: "local-folder",
+              agentDefinitionId: agent.id,
+              agentDefinitionRevision: agent.revision,
+              instructionsSha256: digest,
+              instructionsBlobRef: `blobs/sha256/aa/${digest}`,
+              declaredRisk: "R0",
+              workspaceAccess: "read",
+              requestedTools: [],
+              requestedRuntimeCapabilities: ["chat"],
+              evaluation: {
+                status: "passed",
+                evaluationId: "evaluation:fixture",
+                resultDigestSha256: "b".repeat(64),
+                evaluatedAt: "2026-08-02T00:00:00.000Z",
+              },
+              approvalId: "11111111-1111-4111-8111-111111111111",
+              publishedAt: "2026-08-02T00:00:00.000Z",
+              status: "published",
+            }],
+          }],
+        },
+      });
+    }));
+    await expect(requireAgentHostClient().listAgentPackages()).resolves.toMatchObject({
+      catalogs: [{ defaultDigestSha256: digest }],
+    });
+    expect((await store.registrySnapshot()).agentDefinitions.find((item) => item.id === agent.id)).toMatchObject({
+      enabled: true,
+      isCurrent: true,
+      roles: ["researcher"],
+      modelSelector: { requiredCapabilities: ["chat"] },
+    });
+    await expect(runtime.selectableModelCatalog()).resolves.toMatchObject([
+      { id: "demo", models: [{ id: "ari-demo-v1" }] },
+    ]);
+    await expect(runtime.resolveAgentModelSelection("researcher"))
+      .resolves.toMatchObject({
+        agentDefinitionId: agent.id,
+        packageBinding: { packageId: "ari.research", digestSha256: digest },
+        fallbackPolicy: "none",
+        permissionPolicyId: "policy:default:auto-safe",
+        concurrency: 2,
+        timeoutMs: 60_000,
+        retryLimit: 2,
+        budgetUsd: 4.5,
+      });
+
+    const secondDigest = "c".repeat(64);
+    const secondAgent = await service.createPackagedAgent({
+      displayName: "Package Research Agent v2",
+      roles: ["researcher"],
+      enabled: true,
+      allowedRuntimeIds: [],
+      allowedModelIds: [],
+      selectionMode: "auto",
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "policy-routed",
+      defaultReasoning: "auto",
+      toolAllowlist: [],
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    }, {
+      packageId: "ari.research",
+      version: "2.0.0",
+      digestSha256: secondDigest,
+      publisherId: "publisher:local",
+      instructionsRef: `blobs/sha256/cc/${secondDigest}`,
+      instructionsHash: secondDigest,
+    });
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      const version = (target: typeof agent, targetDigest: string, semanticVersion: string, status: "published" | "retired") => ({
+        schemaVersion: 1,
+        packageId: "ari.research",
+        version: semanticVersion,
+        digestSha256: targetDigest,
+        publisherId: "publisher:local",
+        sourceKind: "local-folder",
+        agentDefinitionId: target.id,
+        agentDefinitionRevision: target.revision,
+        instructionsSha256: targetDigest,
+        instructionsBlobRef: `blobs/sha256/${targetDigest.slice(0, 2)}/${targetDigest}`,
+        declaredRisk: "R0",
+        workspaceAccess: "read",
+        requestedTools: [],
+        requestedRuntimeCapabilities: ["chat"],
+        evaluation: {
+          status: "passed",
+          evaluationId: `evaluation:${semanticVersion.replaceAll(".", "-")}`,
+          resultDigestSha256: "d".repeat(64),
+          evaluatedAt: "2026-08-02T00:00:00.000Z",
+        },
+        approvalId: "11111111-1111-4111-8111-111111111111",
+        publishedAt: "2026-08-02T00:00:00.000Z",
+        status,
+      });
+      return Response.json({
+        protocolVersion: 3,
+        requestId: request.requestId,
+        ok: true,
+        result: {
+          catalogs: [{
+            schemaVersion: 1,
+            packageId: "ari.research",
+            catalogVersion: 6,
+            defaultDigestSha256: secondDigest,
+            updatedAt: "2026-08-02T00:00:00.000Z",
+            versions: [
+              version(agent, digest, "1.0.0", "retired"),
+              version(secondAgent, secondDigest, "2.0.0", "published"),
+            ],
+          }],
+        },
+      });
+    }));
+    await expect(runtime.resolveAgentModelSelection("researcher"))
+      .resolves.toMatchObject({
+        agentDefinitionId: secondAgent.id,
+        packageBinding: { digestSha256: secondDigest },
+      });
+    const pinnedProject = await store.createProject({
+      name: "Pinned research project",
+      agentTemplateBinding: {
+        schemaVersion: 1,
+        projectTemplateId: "project:research",
+        projectTemplateVersion: 1,
+        teamTemplateId: "team:research",
+        teamTemplateVersion: 1,
+        rolePackages: [{ role: "researcher", packageId: "ari.research", digestSha256: digest }],
+      },
+    });
+    await expect(runtime.resolveAgentModelSelection("researcher", { projectId: pinnedProject.id }))
+      .resolves.toMatchObject({
+        agentDefinitionId: agent.id,
+        packageBinding: { digestSha256: digest },
+      });
+  });
+
   it("binds a registered Codex Research Agent to an exact managed Host Runtime", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-host-work-selection-"));
     const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), "ari-host-workspace-"));

@@ -51,6 +51,7 @@ export interface DurablePlanInput {
   run: WorkRun;
   plan: WorkPlan;
   proposedByAgentId?: string;
+  attemptLimits?: Readonly<Record<string, number>>;
 }
 
 export interface DurableClarificationInput {
@@ -141,7 +142,7 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
               requiredCapabilities: requiredCapabilities(task),
               privacyClass: privacyClass(input.run.sensitivity),
               completionAuthority: "specialist" as const,
-              maxAttempts: 2,
+              maxAttempts: boundedMaxAttempts(input.attemptLimits?.[task.id]),
             })),
             {
               taskId: verificationTaskId,
@@ -151,7 +152,9 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
               requiredCapabilities: ["json"],
               privacyClass: privacyClass(input.run.sensitivity),
               completionAuthority: "specialist",
-              maxAttempts: 2,
+              maxAttempts: boundedMaxAttempts(
+                input.attemptLimits?.[DURABLE_VERIFICATION_TASK_ID],
+              ),
             },
             {
               taskId: synthesisTaskId,
@@ -161,7 +164,9 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
               requiredCapabilities: ["text"],
               privacyClass: privacyClass(input.run.sensitivity),
               completionAuthority: "specialist",
-              maxAttempts: 2,
+              maxAttempts: boundedMaxAttempts(
+                input.attemptLimits?.[DURABLE_SYNTHESIS_TASK_ID],
+              ),
             },
           ],
         },
@@ -564,6 +569,10 @@ function positiveInteger(value: unknown): number | undefined {
     value > 0
     ? value
     : undefined;
+}
+
+function boundedMaxAttempts(value: number | undefined): number {
+  return Math.min(10, Math.max(1, positiveInteger(value) ?? 2));
 }
 
 function parseSnapshot(value: unknown, runId: string): OrchestrationSnapshot {

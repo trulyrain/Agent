@@ -69,6 +69,7 @@ export function validateAriStoreData(value: unknown): asserts value is AriStoreD
       throw new StoreCorruptError("Project status is invalid.");
     }
     if (project.status === "active") activeProjectCount += 1;
+    validateProjectAgentTemplateBinding(project.agentTemplateBinding);
   }
   if (data.projects.length > 0 && activeProjectCount === 0) {
     throw new StoreCorruptError("At least one active project is required.");
@@ -252,6 +253,33 @@ export function validateAriStoreData(value: unknown): asserts value is AriStoreD
     runIds,
     taskIds,
   });
+}
+
+function validateProjectAgentTemplateBinding(value: unknown): void {
+  if (value === undefined) return;
+  if (!isRecord(value) || value.schemaVersion !== 1) {
+    throw new StoreCorruptError("Project Agent template binding is invalid.");
+  }
+  for (const field of ["projectTemplateId", "teamTemplateId"] as const) {
+    if (!isText(value[field])) throw new StoreCorruptError("Project Agent template ID is invalid.");
+  }
+  for (const field of ["projectTemplateVersion", "teamTemplateVersion"] as const) {
+    if (!Number.isSafeInteger(value[field]) || Number(value[field]) < 1) {
+      throw new StoreCorruptError("Project Agent template version is invalid.");
+    }
+  }
+  if (!Array.isArray(value.rolePackages) || value.rolePackages.length < 1 || value.rolePackages.length > 30) {
+    throw new StoreCorruptError("Project Agent role package bindings are invalid.");
+  }
+  const roles = new Set<string>();
+  for (const item of value.rolePackages) {
+    if (!isRecord(item) || !isText(item.role) || !isText(item.packageId) ||
+      typeof item.digestSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(item.digestSha256)) {
+      throw new StoreCorruptError("Project Agent package pin is invalid.");
+    }
+    if (roles.has(item.role)) throw new StoreCorruptError("Project Agent roles must be unique.");
+    roles.add(item.role);
+  }
 }
 
 function validateRegistryReferences(

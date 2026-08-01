@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Upload,
+  PackageCheck,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import Link from "next/link";
@@ -21,6 +22,7 @@ import type { Ac05WorkspaceSummary } from "@/core/ac05-readiness";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import { RegistrySettings } from "./RegistrySettings";
 import { RemoteAccessSettings } from "./RemoteAccessSettings";
+import { AgentStudioSettings } from "./AgentStudioSettings";
 
 export type Settings = {
   theme: "system" | "light" | "dark";
@@ -53,6 +55,7 @@ type ImportPreview = {
 };
 type SettingsSection =
   | "provider-agent"
+  | "agent-studio"
   | "general"
   | "routing"
   | "remote-access"
@@ -77,6 +80,7 @@ const sections: ReadonlyArray<{
   icon: LucideIcon;
 }> = [
   { id: "provider-agent", label: "공급자 및 Agent", description: "서버 PC의 모델 연결과 Agent 역할 정책", icon: Bot },
+  { id: "agent-studio", label: "Agent Studio", description: "맞춤 Agent version과 평가", icon: PackageCheck },
   { id: "general", label: "일반", description: "화면과 접근성", icon: Palette },
   { id: "routing", label: "라우팅 및 개인정보", description: "기본 모델과 정책", icon: SlidersHorizontal },
   { id: "remote-access", label: "원격 접속", description: "장치, 세션과 보안 게이트", icon: RadioTower },
@@ -462,6 +466,10 @@ export function SettingsApp({
                 </div>
                 <button type="submit" hidden aria-hidden="true" />
               </form>
+            )}
+
+            {activeSection === "agent-studio" && (
+              <AgentStudioSettings registry={registry} onChanged={onSaved} />
             )}
 
             {activeSection === "routing" && (

@@ -4455,6 +4455,29 @@ export class AgentHostDatabase {
       : undefined;
   }
 
+  listAggregateStates(
+    aggregateType: string,
+    limit = 500,
+  ): Array<{ aggregateId: string; state: string; version: number; payload: unknown }> {
+    assertRuntimeIdentifier(aggregateType, "Aggregate type");
+    const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = this.database
+      .prepare(
+        `SELECT aggregate_id, state, version, payload_json
+         FROM aggregate_states
+         WHERE aggregate_type = ?
+         ORDER BY aggregate_id ASC
+         LIMIT ?`,
+      )
+      .all(aggregateType, boundedLimit) as Array<AggregateRow & { aggregate_id: string }>;
+    return rows.map((row) => ({
+      aggregateId: row.aggregate_id,
+      state: row.state,
+      version: row.version,
+      payload: JSON.parse(row.payload_json),
+    }));
+  }
+
   listOutbox(afterSequence = 0, limit = 100): OutboxEventRecord[] {
     const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     const rows = this.database

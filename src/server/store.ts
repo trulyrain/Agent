@@ -101,7 +101,7 @@ import {
 
 export { StoreConflictError, StoreCorruptError };
 
-type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity">> &
+type ProjectCreate = Partial<Pick<Project, "description" | "instructions" | "sensitivity" | "agentTemplateBinding">> &
   Pick<Project, "name">;
 type ProjectUpdate = Partial<
   Pick<Project, "name" | "description" | "instructions" | "sensitivity" | "status" | "pinnedAt">
@@ -621,6 +621,9 @@ export class AriJsonStore {
       instructions: input.instructions?.trim() ?? "",
       sensitivity: input.sensitivity ?? "internal",
       status: "active",
+      ...(input.agentTemplateBinding
+        ? { agentTemplateBinding: structuredClone(input.agentTemplateBinding) }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };

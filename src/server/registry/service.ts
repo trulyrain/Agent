@@ -118,6 +118,7 @@ const agentInputSchema = z
     concurrency: z.number().int().positive().max(100),
     timeoutMs: z.number().int().positive().max(86_400_000),
     retryLimit: z.number().int().min(0).max(20),
+    budgetUsd: z.number().finite().nonnegative().optional(),
   })
   .strict();
 
@@ -160,6 +161,15 @@ export type RuntimeCreateInput = z.infer<typeof runtimeCreateSchema>;
 export type RuntimePatchInput = z.infer<typeof runtimePatchSchema>;
 export type AgentCreateInput = z.infer<typeof agentCreateSchema>;
 export type AgentPatchInput = z.infer<typeof agentPatchSchema>;
+
+export interface PackagedAgentBinding {
+  packageId: string;
+  version: string;
+  digestSha256: string;
+  publisherId: string;
+  instructionsRef: string;
+  instructionsHash: string;
+}
 
 export interface ConnectionModelSyncInput {
   ownerType: "provider" | "runtime";
@@ -581,6 +591,50 @@ export class RegistryService {
     });
   }
 
+  async createPackagedAgent(
+    input: AgentCreateInput,
+    binding: PackagedAgentBinding,
+  ) {
+    const now = new Date().toISOString();
+    return this.store.mutateRegistry((registry) => {
+      validateAgentWorkspaceAccess(input);
+      validateAgentSelection(
+        registry,
+        input.selectionMode ?? "auto",
+        input.roles,
+        input.allowedRuntimeIds,
+        input.allowedModelIds,
+        input.requiredCapabilities,
+        input.defaultReasoning,
+        input.toolAllowlist ?? [],
+      );
+      validateAgentReferences(registry, input.allowedRuntimeIds, input.allowedModelIds);
+      const familyId = `agent:package:${createHash("sha256").update(binding.packageId).digest("hex").slice(0, 24)}`;
+      const family = registry.agentDefinitions.filter((item) => item.familyId === familyId);
+      const existing = family.find(
+        (item) => item.packageBinding?.digestSha256 === binding.digestSha256,
+      );
+      if (existing) return existing;
+      const revision = Math.max(0, ...family.map((item) => item.revision)) + 1;
+      for (const current of family.filter((item) => item.isCurrent)) {
+        current.isCurrent = false;
+        current.updatedAt = now;
+      }
+      const agent = userAgentDefinition(familyId, revision, input, now);
+      agent.instructionsRef = binding.instructionsRef;
+      agent.instructionsHash = binding.instructionsHash;
+      agent.packageBinding = {
+        packageId: binding.packageId,
+        version: binding.version,
+        digestSha256: binding.digestSha256,
+        publisherId: binding.publisherId,
+      };
+      registry.agentDefinitions.push(agent);
+      appendAudit(registry, "agent", agent.id, "created", undefined, revision, ["packageBinding"], now);
+      return agent;
+    });
+  }
+
   async updateAgent(id: string, patch: AgentPatchInput) {
     return this.store.mutateRegistry((registry) => {
       const current = required(registry.agentDefinitions, id, "Agent definition");
@@ -833,6 +887,7 @@ function userAgentDefinition(
     concurrency: input.concurrency,
     timeoutMs: input.timeoutMs,
     retryLimit: input.retryLimit,
+    ...(input.budgetUsd === undefined ? {} : { budgetUsd: input.budgetUsd }),
     createdAt: now,
     updatedAt: now,
   };
@@ -865,6 +920,7 @@ function agentInputFrom(current: AgentDefinition, patch: AgentPatchInput): Agent
     concurrency: patch.concurrency ?? current.concurrency,
     timeoutMs: patch.timeoutMs ?? current.timeoutMs,
     retryLimit: patch.retryLimit ?? current.retryLimit,
+    budgetUsd: patch.budgetUsd ?? current.budgetUsd,
   };
 }
 
