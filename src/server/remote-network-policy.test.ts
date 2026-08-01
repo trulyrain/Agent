@@ -50,6 +50,12 @@ describe("AC-07C6 remote network policy", () => {
       ARI_REMOTE_RP_ID: "100.70.1.5",
       ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
     })).toThrow("exact HTTPS origin");
+    expect(() => remoteNetworkPolicy({
+      ARI_REMOTE_BIND_ENABLED: "1",
+      ARI_REMOTE_ORIGIN: "https://desktop-e8nsl1e:3100",
+      ARI_REMOTE_RP_ID: "desktop-e8nsl1e",
+      ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
+    })).toThrow("exact HTTPS origin");
   });
 
   it("requires exact HTTPS origin and injected direct client address", () => {

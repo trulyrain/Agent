@@ -126,11 +126,22 @@ function exactHttpsOrigin(value: string | undefined) {
     parsed.username ||
     parsed.password ||
     parsed.pathname !== "/" ||
-    isIP(parsed.hostname) !== 0
+    isIP(parsed.hostname) !== 0 ||
+    !validRemoteDnsName(parsed.hostname)
   ) {
     throw new StoreConflictError("The remote origin must be an exact HTTPS origin.");
   }
   return parsed.origin;
+}
+
+function validRemoteDnsName(value: string) {
+  if (value.length > 253 || !value.includes(".")) return false;
+  return value.split(".").every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/iu.test(label),
+  );
 }
 
 function effectiveTarget(request: Request) {

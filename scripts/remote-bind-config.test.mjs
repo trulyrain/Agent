@@ -62,6 +62,16 @@ describe("AC-07C6 remote listener startup gate", () => {
       { localAddresses: ["100.70.1.5"] },
     )).toThrow("exact HTTPS origin");
     expect(() => resolveRemoteBindConfig(
+      { hostname: "100.70.1.5", port: 3100 },
+      {
+        ARI_REMOTE_BIND_ENABLED: "1",
+        ARI_REMOTE_ORIGIN: "https://desktop-e8nsl1e:3100",
+        ARI_REMOTE_RP_ID: "desktop-e8nsl1e",
+        ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
+      },
+      { localAddresses: ["100.70.1.5"] },
+    )).toThrow("exact HTTPS origin");
+    expect(() => resolveRemoteBindConfig(
       { hostname: "192.168.1.20", port: 3100 },
       {
         ARI_REMOTE_BIND_ENABLED: "1",

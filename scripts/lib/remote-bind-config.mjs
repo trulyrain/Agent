@@ -200,11 +200,19 @@ function exactHttpsOrigin(value) {
     parsed.pathname !== "/" ||
     parsed.username ||
     parsed.password ||
-    isIP(parsed.hostname) !== 0
+    isIP(parsed.hostname) !== 0 ||
+    !validRemoteDnsName(parsed.hostname)
   ) {
     throw new Error("The remote origin must be an exact HTTPS origin.");
   }
   return parsed.origin;
+}
+
+function validRemoteDnsName(value) {
+  if (value.length > 253 || !value.includes(".")) return false;
+  return value.split(".").every(
+    (label) => label.length >= 1 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/iu.test(label),
+  );
 }
 
 function normalizedAddress(value) {

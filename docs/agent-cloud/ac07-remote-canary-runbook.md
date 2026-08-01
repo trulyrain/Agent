@@ -12,7 +12,8 @@
 다음 중 하나라도 맞으면 시작하지 않는다.
 
 - listener 주소가 서버 PC의 실제 private overlay IPv4가 아님
-- origin/RP ID가 private DNS 이름이 아니거나 certificate SAN과 일치하지 않음
+- origin/RP ID가 사용자가 통제하는 완전한 private DNS 이름이 아니거나 certificate
+  SAN과 일치하지 않음. IP literal, 단일 PC 이름과 제3자 wildcard DNS는 사용하지 않음
 - private DNS가 선택한 서버 overlay IPv4로 해석되지 않음
 - trusted CIDR가 RFC1918 또는 CGNAT 부분망이 아님
 - TLS key가 symlink/junction이거나 canonical local file이 아님
