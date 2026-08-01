@@ -26,6 +26,7 @@
     "rollback:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v9.ps1",
     "start": "node scripts/ari-web-server.mjs --hostname 127.0.0.1",
     "start:remote-canary": "node scripts/ari-web-server.mjs",
+    "prepare:ac07:remote-canary:certificate": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/new-ac07-remote-canary-certificate.ps1",
     "preflight:ac07:remote-canary": "node scripts/preflight-ac07-remote-canary.mjs",
     "start:agent-host": "npm run build:agent-host && node .ari-build/agent-host/main.js",
     "lint": "eslint . --cache --cache-location .cache/eslint --cache-strategy content",

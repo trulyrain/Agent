@@ -57,11 +57,20 @@ ARI_REMOTE_ADMIN_PORT=<loopback-only-port>
 SAN, key match, 로컬 interface, CIDR 또는 canary 만료 조건 하나라도 실패하면
 listener를 열기 전에 종료한다.
 
+기존 사설 PKI가 없을 때는 `npm run prepare:ac07:remote-canary:certificate --
+-Fqdn <사용자-통제-FQDN> -ConfirmDnsControl`로 2일짜리 임시 서버 인증서와 공개
+root 인증서를 준비할 수 있다. 생성기는 CA 개인키를 서명 직후 삭제하고 서버 key
+ACL을 현재 사용자·SYSTEM·Administrators로 제한하며 DNS, trust store와 listener는
+변경하지 않는다. WebAuthn RP ID에는 IP literal, 단일 호스트명 또는 제3자 wildcard
+DNS를 사용하지 않는다.
+
 ## 4. 자동 검증 evidence
 
 - `npm run check`: secret scan, 앱 TypeScript, Agent Host build, 전체 ESLint,
-  Vitest `161 files / 1,235 tests` 통과(의도된 skip 1 file / 1 test), production
+  Vitest `161 files / 1,237 tests` 통과(의도된 skip 1 file / 1 test), production
   Next.js build와 schema v9 Gateway/Host restart 통과
+- 임시 canary 인증서 격리 검증: IP·single-label·DNS 통제 확인 누락 거절,
+  leaf SAN 일치, root CA chain, private-key ACL, CA 개인키 삭제와 listener 미기동 확인
 - clarification/store/orchestrator/public projection/Host coordinator 통합 테스트
 - remote auth/projection/network policy와 startup gate 부정 테스트
 - synthetic authenticated WebSocket revoke: close code `4001`, 재검증 주기 1초

@@ -28,18 +28,23 @@ afterEach(async () => {
 });
 
 describe("AgentHostServer", () => {
-  it("rejects an explicit loopback port that Fetch clients cannot use", async () => {
-    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-host-server-port-"));
-    const database = new AgentHostDatabase(path.join(directory, "host.db"));
-    resources.push({ database, directory });
+  it.each([4190, 6000, 6679])(
+    "rejects Fetch-blocked explicit loopback port %i",
+    async (port) => {
+      const directory = await mkdtemp(
+        path.join(os.tmpdir(), "ari-host-server-port-"),
+      );
+      const database = new AgentHostDatabase(path.join(directory, "host.db"));
+      resources.push({ database, directory });
 
-    expect(() => new AgentHostServer({
-      database,
-      token: TOKEN,
-      hostId: "host-browser-port-test",
-      port: 6000,
-    })).toThrow(/port is not browser-safe/iu);
-  });
+      expect(() => new AgentHostServer({
+        database,
+        token: TOKEN,
+        hostId: "host-browser-port-test",
+        port,
+      })).toThrow(/port is not browser-safe/iu);
+    },
+  );
 
   it("gates ordinary startup routes while keeping authenticated launcher shutdown reachable", async () => {
     let shutdownRequests = 0;
