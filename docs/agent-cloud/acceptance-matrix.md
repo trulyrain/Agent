@@ -194,6 +194,19 @@ failure injection은 synthetic remote crash/restart 및 실제 GitHub replay와
 | AC08-02 | capability | custom Agent의 미승인 tool/secret/network 요청을 실행 전 차단 | negative test |
 | AC08-03 | rollback | default version rollback 후 신규 Run만 변경되고 기존 Run은 재현 가능 | E2E test |
 
+## AC-08A 중간 판정
+
+2026-08-02 기준 package manifest/file integrity와 서버 소유 capability review를
+구현했다. 미등록 Tool, 허용되지 않은 Runtime capability, secret requirement,
+network origin, workspace access와 risk는 canary 진입 전에 구조화된 blocker가 되며
+실행 호출은 0건이다. hostile origin, oversized JSON, path traversal, duplicate와
+instruction hash drift도 입력 경계에서 거절한다.
+
+이는 AC08-02의 package 입력 선행 근거다. package가 아직 AgentDefinition/Run
+dispatch에 결합되지 않았으므로 AC08-02 완료로 표시하지 않는다. 기존 Agent revision
+생성/복원 UI는 AC08-01/03 기반이지만 package publish와 default promotion acceptance는
+후속 AC-08C에서 검증한다.
+
 ## AC-07B 중간 판정
 
 2026-07-29 기준 AC07-01~04의 최종 원격 acceptance를 완료로 표시하지 않는다.

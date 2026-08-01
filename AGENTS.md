@@ -4,7 +4,7 @@
 
 ## 현재 임무
 
-- Terra Phase 1, AC-01/AC-02A/Provider Settings, AC-03A/AC-03B, AC-04/AC-05와 AC-06 Beta 기준선을 보존한다. 현재 검증 범위는 `docs/agent-cloud/ac07-final-report.md`의 **AC-07 코드 기준선과 실제 원격 canary 보류 경계**다.
+- Terra Phase 1, AC-01/AC-02A/Provider Settings, AC-03A/AC-03B, AC-04/AC-05, AC-06 Beta와 AC-07 코드 기준선을 보존한다. 실제 원격 canary는 DNS/TLS 장치 선행조건으로 보류하며 현재 검증 범위는 `docs/agent-cloud/ac08-custom-agent-platform-spec.md`의 **AC-08A package manifest·서버 소유 정책 review 경계**다.
 - 작업 순서는 `AC-04/AC-05/AC-06 기준선 -> schema v8→v9 offline migration/rollback -> hash-only device/session journal -> redacted Host RPC -> loopback 관리 API/UI -> WebAuthn pairing/assertion -> authenticated 최소 projection -> 질문/승인 gate -> WebSocket revoke -> mobile PWA -> TLS/private overlay gate -> 실제 원격 canary -> 명시적 remote bind`다. 앞 단계의 테스트가 실패하면 다음 단계 완료를 주장하지 않는다.
 - AC-01 Registry/workspace/file browser, AC-02A Agent Host/durable state, Provider/Agent Settings와 exact Chat dispatch 계약을 유지한다.
 - 완료된 비대화형 Codex JSONL session은 기준선으로 보존한다. AC-03B shell input은 same-origin transient request와 Host 메모리에서만 전달하고 DB·outbox·로그·오류·browser response에 원문을 넣지 않는다.
@@ -32,6 +32,7 @@
 17. `docs/agent-cloud/ac06-web-agent-ide-beta-report.md`
 18. `docs/agent-cloud/ac07-remote-pwa-security-spec.md`
 19. `docs/agent-cloud/ac07b-loopback-remote-admin-report.md`
+20. `docs/agent-cloud/ac08-custom-agent-platform-spec.md`
 
 지침이 충돌하면 보안 불변조건과 이 파일, Agent Cloud 실행 패킷, 기존 Phase 1 문서, 로드맵 순으로 우선한다.
 
@@ -65,6 +66,7 @@
 - `.env.local`의 내용을 읽어 출력하거나 수정하지 않는다. 테스트는 가짜 값과 격리된 환경만 사용한다.
 - Settings는 저장된 credential 원문을 절대 반환하거나 다시 표시하지 않는다. raw credential 입력은 loopback same-origin의 set/replace 요청으로만 받고, OS 계정에 묶인 암호화 저장소에 저장한 뒤 메모리에서 즉시 폐기한다.
 - `local-only`, cloud fallback 차단, 공급자 origin 고정, redirect 거부, TLS, 중앙 redaction과 Codex 자식 프로세스 환경 allowlist를 약화하지 않는다.
+- Agent package manifest, UI 입력과 package 서명 주장은 capability grant가 아니다. 서버 등록 Tool/runtime/secret/network/workspace/risk 정책, 실제 bytes hash와 evaluation을 모두 통과하기 전에는 install·publish·dispatch하지 않는다.
 - 비밀로 보이는 값이 발견되면 값을 출력하지 말고 파일 경로와 대응 필요성만 보고한 뒤 해당 범위의 작업을 멈춘다.
 - loopback-only 실행을 유지한다. 인증/TLS/tenant 격리 없이 LAN이나 인터넷 공개를 추가하지 않는다.
 

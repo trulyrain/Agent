@@ -365,6 +365,19 @@ epoch disconnect, private TLS/overlay와 mobile PWA도 계속 다음 묶음이�
 
 완료 조건: 새 Agent version의 Run snapshot이 재현 가능하고, rollback이 기존 Run을 변경하지 않으며, 허용하지 않은 capability를 요청하면 실행 전에 차단된다.
 
+### AC-08A 현재 판정
+
+2026-08-02 기준 schema v1 package manifest와 서버 소유 policy review를 구현했다.
+instruction/file hash inventory, Tool, Runtime capability, logical secret requirement,
+exact HTTPS origin, workspace와 risk를 설치 전에 심사한다. loopback review API는
+256 KiB/no-store이며 browser가 grant policy를 지정하지 못한다. 결과가
+`staging-eligible`이어도 `dispatchAuthorized=false`다.
+
+미승인 Tool/Runtime/secret/network/workspace/R3 요청은 실행 함수 호출 전 차단하는
+격리 테스트를 통과했다. 그러나 bundle content staging, signature cryptographic
+verification, AgentDefinition publish/default promotion, evaluation/canary와 실제
+dispatch binding이 없으므로 AC08-01~03 완료 판정은 아직 변경하지 않는다.
+
 ## 첫 구현 묶음
 
 Phase 1이 닫힌 직후에는 다음 순서만 수행한다.
