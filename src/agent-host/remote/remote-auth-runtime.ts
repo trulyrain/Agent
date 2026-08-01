@@ -9,9 +9,11 @@ import {
   REMOTE_PAIRING_TIMEOUT_MS,
   REMOTE_SESSION_ABSOLUTE_TIMEOUT_MS,
   REMOTE_SESSION_IDLE_TIMEOUT_MS,
+  authorizeRemoteOperation,
   projectRemoteDevice,
   projectRemoteSession,
   type RemoteCapability,
+  type RemoteOperation,
   type RemoteSession,
 } from "../../core/remote-access";
 import { canonicalJson, sha256 } from "../canonical";
@@ -323,6 +325,79 @@ export class RemoteAuthRuntime {
       ),
     });
     return { session, accessToken, csrfToken };
+  }
+
+  authorizeOperation(input: {
+    tokenHash: string;
+    csrfSecretHash?: string;
+    operation: RemoteOperation;
+    timestamp: string;
+    transportClass: "loopback" | "private-tls";
+    originVerified: boolean;
+  }) {
+    const journal = this.database.remoteAccessJournalV9();
+    const snapshot = journal.byTokenHash(input.tokenHash);
+    const decision = authorizeRemoteOperation({
+      operation: input.operation,
+      now: input.timestamp,
+      ...(snapshot
+        ? { device: snapshot.device, session: snapshot.session }
+        : {}),
+      tokenVerified: Boolean(snapshot),
+      loopbackVerified: input.transportClass === "loopback",
+      tlsVerified: input.transportClass === "private-tls",
+      trustedPrivateNetwork: input.transportClass === "private-tls",
+      originVerified: input.originVerified,
+      csrfVerified: Boolean(
+        snapshot &&
+          input.csrfSecretHash &&
+          hashesEqual(
+            snapshot.session.csrfSecretHash,
+            input.csrfSecretHash,
+          ),
+      ),
+    });
+    if (!snapshot) return { decision };
+    const correlationHash = sha256(
+      canonicalJson({
+        operation: input.operation,
+        deviceId: snapshot.device.id,
+        sessionId: snapshot.session.id,
+        timestamp: input.timestamp,
+        decision: decision.allowed ? "allowed" : decision.reason,
+      }),
+    );
+    if (!decision.allowed) {
+      journal.recordAuthorizationDenial({
+        deviceId: snapshot.device.id,
+        sessionId: snapshot.session.id,
+        operation: input.operation,
+        reasonCode: decision.reason,
+        timestamp: input.timestamp,
+        auditEventId: randomUUID(),
+        correlationHash,
+      });
+      return { decision };
+    }
+    const timestampMs = Date.parse(input.timestamp);
+    const idleExpiresAt = new Date(
+      Math.min(
+        timestampMs + REMOTE_SESSION_IDLE_TIMEOUT_MS,
+        Date.parse(snapshot.session.absoluteExpiresAt),
+      ),
+    ).toISOString();
+    journal.touchAuthorizedSession({
+      deviceId: snapshot.device.id,
+      sessionId: snapshot.session.id,
+      expectedDeviceVersion: snapshot.deviceVersion,
+      expectedSessionVersion: snapshot.sessionVersion,
+      timestamp: input.timestamp,
+      idleExpiresAt,
+      operation: input.operation,
+      auditEventId: randomUUID(),
+      correlationHash,
+    });
+    return { decision };
   }
 
   private purgeExpiredChallenges() {

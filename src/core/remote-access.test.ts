@@ -77,6 +77,26 @@ describe("AC-07 remote access contract", () => {
     );
   });
 
+  it("allows an explicitly verified loopback transport without weakening remote TLS", () => {
+    expect(
+      authorizeRemoteOperation(
+        authorization({
+          loopbackVerified: true,
+          tlsVerified: false,
+          trustedPrivateNetwork: false,
+        }),
+      ).allowed,
+    ).toBe(true);
+    expectDecision(
+      {
+        loopbackVerified: false,
+        tlsVerified: false,
+        trustedPrivateNetwork: true,
+      },
+      "transport_not_secure",
+    );
+  });
+
   it("allows scoped reads and R1 actions but never local-only or R3 operations", () => {
     expect(authorizeRemoteOperation(authorization()).allowed).toBe(true);
     expect(

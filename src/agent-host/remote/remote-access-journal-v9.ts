@@ -10,6 +10,7 @@ import {
   type PublicRemoteDevice,
   type PublicRemoteSession,
   type RemoteDevice,
+  type RemoteOperation,
   type RemotePairingChallenge,
   type RemoteSession,
 } from "../../core/remote-access";
@@ -353,6 +354,86 @@ export class RemoteAccessJournalV9 {
         session: projectRemoteSession(session),
       };
     }).immediate();
+  }
+
+  touchAuthorizedSession(input: {
+    deviceId: string;
+    sessionId: string;
+    expectedDeviceVersion: number;
+    expectedSessionVersion: number;
+    timestamp: string;
+    idleExpiresAt: string;
+    operation: RemoteOperation;
+    auditEventId: string;
+    correlationHash: string;
+  }): void {
+    assertHash(input.correlationHash);
+    this.database.transaction(() => {
+      const device = this.database
+        .prepare(
+          `UPDATE remote_devices_v9
+           SET last_seen_at = ?, updated_at = ?, device_version = device_version + 1
+           WHERE device_id = ? AND device_version = ? AND status = 'active'`,
+        )
+        .run(
+          input.timestamp,
+          input.timestamp,
+          input.deviceId,
+          input.expectedDeviceVersion,
+        );
+      const session = this.database
+        .prepare(
+          `UPDATE remote_sessions_v9
+           SET last_seen_at = ?, idle_expires_at = ?,
+               session_version = session_version + 1
+           WHERE session_id = ? AND device_id = ?
+             AND session_version = ? AND status = 'active'`,
+        )
+        .run(
+          input.timestamp,
+          input.idleExpiresAt,
+          input.sessionId,
+          input.deviceId,
+          input.expectedSessionVersion,
+        );
+      if (device.changes !== 1 || session.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The remote authorization activity fence was lost.",
+        );
+      }
+      this.audit({
+        eventId: input.auditEventId,
+        deviceId: input.deviceId,
+        sessionId: input.sessionId,
+        operation: input.operation,
+        decision: "allowed",
+        reasonCode: "policy_allowed",
+        correlationHash: input.correlationHash,
+        timestamp: input.timestamp,
+      });
+    }).immediate();
+  }
+
+  recordAuthorizationDenial(input: {
+    deviceId: string;
+    sessionId: string;
+    operation: RemoteOperation;
+    reasonCode: string;
+    timestamp: string;
+    auditEventId: string;
+    correlationHash: string;
+  }): void {
+    assertHash(input.correlationHash);
+    this.audit({
+      eventId: input.auditEventId,
+      deviceId: input.deviceId,
+      sessionId: input.sessionId,
+      operation: input.operation,
+      decision: "denied",
+      reasonCode: input.reasonCode,
+      correlationHash: input.correlationHash,
+      timestamp: input.timestamp,
+    });
   }
 
   rotateSession(input: {

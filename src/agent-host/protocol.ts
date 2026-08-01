@@ -35,6 +35,7 @@ import {
 import {
   remoteAuthenticationBeginParamsSchema,
   remoteAuthenticationCompleteParamsSchema,
+  remoteOperationAuthorizeParamsSchema,
   remotePairingBeginParamsSchema,
   remotePairingCompleteParamsSchema,
   remoteSessionInspectParamsSchema,
@@ -46,6 +47,8 @@ export {
   remoteAuthenticationBeginResultSchema,
   remoteAuthenticationCompleteParamsSchema,
   remoteAuthenticationCompleteResultSchema,
+  remoteOperationAuthorizeParamsSchema,
+  remoteOperationAuthorizeResultSchema,
   remotePairingBeginParamsSchema,
   remotePairingBeginResultSchema,
   remotePairingCompleteParamsSchema,
@@ -58,7 +61,7 @@ export {
 
 export const AGENT_HOST_PROTOCOL_VERSION = 3 as const;
 export const AGENT_HOST_SCHEMA_VERSION = 9 as const;
-export const AGENT_HOST_VERSION = "0.4.1-ac07c";
+export const AGENT_HOST_VERSION = "0.4.2-ac07c2";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -1028,6 +1031,7 @@ export const rpcMethodSchema = z.enum([
   "remote.authentication.complete",
   "remote.session.inspect",
   "remote.session.rotate",
+  "remote.operation.authorize",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -1302,6 +1306,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return remoteSessionInspectParamsSchema;
     case "remote.session.rotate":
       return remoteSessionRotateParamsSchema;
+    case "remote.operation.authorize":
+      return remoteOperationAuthorizeParamsSchema;
     default:
       return undefined;
   }

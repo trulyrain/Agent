@@ -80,6 +80,45 @@ describe("AC-07 authenticated Host RPC", () => {
     ]);
   });
 
+  it("authorizes a hashed session proof through the service boundary", async () => {
+    const { database, service } = fixture();
+    seed(database);
+
+    const read = await service.handle(
+      request("remote.operation.authorize", {
+        tokenHash: "b".repeat(64),
+        operation: "runs.read",
+        timestamp: "2026-07-29T08:01:00.000Z",
+        transportClass: "loopback",
+        originVerified: true,
+      }),
+    );
+    expect(read).toMatchObject({
+      decision: {
+        allowed: true,
+        operation: "runs.read",
+        capability: "runs:read",
+      },
+    });
+
+    const denied = await service.handle(
+      request("remote.operation.authorize", {
+        tokenHash: "b".repeat(64),
+        operation: "approval.r1.resolve",
+        timestamp: "2026-07-29T08:02:00.000Z",
+        transportClass: "loopback",
+        originVerified: true,
+      }),
+    );
+    expect(denied).toEqual({
+      decision: {
+        allowed: false,
+        operation: "approval.r1.resolve",
+        reason: "csrf_not_verified",
+      },
+    });
+  });
+
   it("rejects missing and mismatched idempotency keys before dispatch", () => {
     const params = {
       deviceId: DEVICE_ID,
@@ -114,7 +153,11 @@ function fixture() {
 }
 
 function request(
-  method: "remote.device.list" | "remote.session.list" | "remote.device.revoke",
+  method:
+    | "remote.device.list"
+    | "remote.session.list"
+    | "remote.device.revoke"
+    | "remote.operation.authorize",
   params: unknown,
   idempotencyKey?: string,
 ) {

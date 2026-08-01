@@ -271,6 +271,21 @@ export type RemoteAuthorizationDenial =
   | "capability_missing"
   | "operation_local_only";
 
+export const remoteAuthorizationDenialSchema = z.enum([
+  "unauthenticated",
+  "transport_not_secure",
+  "untrusted_network",
+  "origin_not_verified",
+  "csrf_not_verified",
+  "device_revoked",
+  "session_inactive",
+  "session_expired",
+  "session_epoch_stale",
+  "session_device_mismatch",
+  "capability_missing",
+  "operation_local_only",
+]);
+
 export type RemoteAuthorizationDecision =
   | {
       allowed: true;
@@ -286,12 +301,36 @@ export type RemoteAuthorizationDecision =
       reason: RemoteAuthorizationDenial;
     };
 
+export const remoteAuthorizationDecisionSchema = z.discriminatedUnion(
+  "allowed",
+  [
+    z
+      .object({
+        allowed: z.literal(true),
+        operation: remoteOperationSchema,
+        capability: remoteCapabilitySchema,
+        risk: remoteRiskSchema,
+        deviceId: z.string().uuid(),
+        sessionId: z.string().uuid(),
+      })
+      .strict(),
+    z
+      .object({
+        allowed: z.literal(false),
+        operation: remoteOperationSchema,
+        reason: remoteAuthorizationDenialSchema,
+      })
+      .strict(),
+  ],
+);
+
 export interface RemoteAuthorizationInput {
   operation: RemoteOperation;
   now: string;
   device?: RemoteDevice;
   session?: RemoteSession;
   tokenVerified: boolean;
+  loopbackVerified?: boolean;
   tlsVerified: boolean;
   trustedPrivateNetwork: boolean;
   originVerified: boolean;
@@ -305,10 +344,10 @@ export function authorizeRemoteOperation(
   if (!input.device || !input.session || !input.tokenVerified) {
     return denied(input.operation, "unauthenticated");
   }
-  if (!input.tlsVerified) {
+  if (!input.loopbackVerified && !input.tlsVerified) {
     return denied(input.operation, "transport_not_secure");
   }
-  if (!input.trustedPrivateNetwork) {
+  if (!input.loopbackVerified && !input.trustedPrivateNetwork) {
     return denied(input.operation, "untrusted_network");
   }
   if (!input.originVerified) {

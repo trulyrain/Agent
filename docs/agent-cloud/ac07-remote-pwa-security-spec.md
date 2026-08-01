@@ -1,6 +1,6 @@
 # AC-07 Remote PWA와 운영 보안 실행 규격
 
-상태: **AC-07C1 loopback Passkey·세션 기반 구현, remote bind 비활성**
+상태: **AC-07C2 인증된 loopback Run 투영 구현, remote bind 비활성**
 
 기준일: 2026-07-29
 
@@ -137,3 +137,26 @@ remote authentication route, PWA install surface와 network bind는 아직
 limit, authenticated Inbox/Run/approval projection, WebSocket epoch disconnect와 PWA가
 없으므로 `remoteBindEnabled=false`를 유지한다. 실제 OS Passkey ceremony는 사용자의
 Windows Hello 환경에서 별도 수동 canary가 필요하다.
+
+## 9. AC-07C2 현재 구현
+
+2026-08-01 기준 인증된 최소 관리 projection을 다음 범위로 연결했다.
+
+- Host RPC `remote.operation.authorize`가 token/CSRF 원문이 아닌 SHA-256 hash와
+  operation만 받아 device/session epoch, expiry와 capability를 판정한다.
+- 허용된 요청은 15분 idle expiry를 absolute expiry 안에서 sliding하고, 허용과
+  거부를 secret 없는 correlation hash 감사로 기록한다.
+- `/api/remote/inbox`, `/api/remote/runs`, Run 상세와 artifact manifest는
+  no-store, bounded projection만 반환한다.
+- provider/model, execution snapshot, task metadata, event data, workspace 절대경로와
+  artifact content는 remote response에서 제외한다.
+- R1 plan 승인·거절은 exact same-origin, double-submit CSRF, `approval:r1`
+  capability와 명시적 confirmation을 모두 요구한 뒤 기존 durable Run 명령을 쓴다.
+- R2/R3, terminal input, Settings/credential, Forge write와 private file content는
+  이 API에 route가 없고 core policy에서도 계속 거절한다.
+
+loopback은 OS 네트워크 경계가 이미 검증된 경우에만 HTTP 예외를 사용한다.
+향후 non-loopback transport는 TLS와 trusted private overlay를 모두 증명해야 한다.
+질문 응답과 실제 Git diff는 안전한 Host 계약이 아직 없어 성공한 척 추가하지
+않았다. WebSocket revoke, mobile PWA, private TLS/overlay 및 실제 원격 canary도
+남아 있으므로 `remoteBindEnabled=false`를 유지한다.

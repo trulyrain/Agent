@@ -35,6 +35,8 @@ import {
   remoteAuthenticationBeginResultSchema,
   remoteAuthenticationCompleteParamsSchema,
   remoteAuthenticationCompleteResultSchema,
+  remoteOperationAuthorizeParamsSchema,
+  remoteOperationAuthorizeResultSchema,
   remotePairingBeginParamsSchema,
   remotePairingBeginResultSchema,
   remotePairingCompleteParamsSchema,
@@ -940,6 +942,14 @@ export class AgentHostService {
         const input = remoteSessionRotateParamsSchema.parse(request.params);
         return remoteSessionRotateResultSchema.parse(
           this.remoteAuth.rotateSession(input),
+        );
+      }
+      case "remote.operation.authorize": {
+        const input = remoteOperationAuthorizeParamsSchema.parse(
+          request.params,
+        );
+        return remoteOperationAuthorizeResultSchema.parse(
+          this.remoteAuth.authorizeOperation(input),
         );
       }
     }

@@ -322,6 +322,19 @@ rotation 및 session 재검증을 제공하고 3개 viewport의 browser ceremony
 통과했다. 이 단계는 remote projection/TLS/private overlay/WebSocket/PWA를
 포함하지 않으므로 AC07-01~04와 remote bind는 아직 미완료다.
 
+### AC-07C2 현재 판정
+
+2026-08-01 기준 hash-only bearer/CSRF proof를 받는
+`remote.operation.authorize` Host RPC와 operation별 capability/R0·R1 정책,
+session idle sliding 및 허용·거부 감사를 연결했다. 인증된 loopback 전용
+`/api/remote`는 Inbox, Run 목록·상세, artifact metadata와 exact confirmation이
+필요한 R1 plan 승인·거절만 제공한다. projection은 provider/model/runtime
+snapshot, task metadata, event data와 artifact content를 반환하지 않는다.
+
+질문 응답, 실제 Git diff, WebSocket epoch disconnect, private TLS/overlay와 mobile
+PWA는 다음 묶음이다. 이 항목들이 없으므로 AC07-01~04와 remote bind를 완료로
+표시하지 않는다.
+
 ## AC-08 — Custom Agent Platform
 
 목표: 사용자가 향후 맞춤형 Agent를 안전하게 추가하고 평가·배포·rollback한다.

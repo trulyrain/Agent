@@ -200,6 +200,97 @@ describe("RemoteAuthRuntime", () => {
     ).toThrow(/invalid|expired/i);
     expect(() => runtime.completePairing(input)).toThrow(/consumed/i);
   });
+
+  it("authorizes scoped operations, slides idle expiry and requires CSRF for R1", () => {
+    let now = Date.parse("2026-07-30T00:00:00.000Z");
+    const database = fixtureDatabase();
+    const runtime = new RemoteAuthRuntime(database, () => now);
+    const credential = credentialFixture();
+    const pairing = runtime.beginPairing({
+      displayName: "원격 승인 장치",
+      platform: "desktop",
+      origin: ORIGIN,
+      rpId: RP_ID,
+    });
+    const registration = credential.registration(pairing.challenge);
+    const paired = runtime.completePairing({
+      challengeId: pairing.challengeId,
+      pairingSecret: pairing.pairingSecret,
+      origin: ORIGIN,
+      rpId: RP_ID,
+      credentialId: encodeBase64Url(credential.id),
+      clientDataJson: registration.clientData,
+      authenticatorData: encodeBase64Url(registration.authenticatorData),
+    });
+    now += 1_000;
+    const authentication = runtime.beginAuthentication({
+      deviceId: paired.device.id,
+      origin: ORIGIN,
+      rpId: RP_ID,
+    });
+    const assertion = credential.assertion(authentication.challenge, 1);
+    const authenticated = runtime.completeAuthentication({
+      challengeId: authentication.challengeId,
+      origin: ORIGIN,
+      rpId: RP_ID,
+      credentialId: encodeBase64Url(credential.id),
+      clientDataJson: assertion.clientData,
+      authenticatorData: encodeBase64Url(assertion.authenticatorData),
+      signature: encodeBase64Url(assertion.signature),
+    });
+    const tokenHash = secretHash(authenticated.accessToken);
+
+    now += 10 * 60_000;
+    const timestamp = new Date(now).toISOString();
+    expect(
+      runtime.authorizeOperation({
+        tokenHash,
+        operation: "runs.read",
+        timestamp,
+        transportClass: "loopback",
+        originVerified: true,
+      }).decision,
+    ).toMatchObject({ allowed: true, capability: "runs:read" });
+    expect(
+      runtime.inspectSession({ tokenHash, timestamp }).session,
+    ).toMatchObject({
+      lastSeenAt: timestamp,
+      idleExpiresAt: new Date(now + 15 * 60_000).toISOString(),
+    });
+
+    expect(
+      runtime.authorizeOperation({
+        tokenHash,
+        operation: "approval.r1.resolve",
+        timestamp,
+        transportClass: "loopback",
+        originVerified: true,
+      }).decision,
+    ).toEqual({
+      allowed: false,
+      operation: "approval.r1.resolve",
+      reason: "csrf_not_verified",
+    });
+    expect(
+      runtime.authorizeOperation({
+        tokenHash,
+        csrfSecretHash: secretHash(authenticated.csrfToken),
+        operation: "approval.r1.resolve",
+        timestamp: new Date(now + 1).toISOString(),
+        transportClass: "loopback",
+        originVerified: true,
+      }).decision.allowed,
+    ).toBe(true);
+    expect(
+      runtime.authorizeOperation({
+        tokenHash: "f".repeat(64),
+        operation: "runs.read",
+        timestamp,
+        transportClass: "loopback",
+        originVerified: true,
+      }).decision,
+    ).toMatchObject({ allowed: false, reason: "unauthenticated" });
+  });
 });
 
 function fixtureDatabase() {

@@ -31,6 +31,7 @@ import {
   runtimeTerminalDeferResultSchema,
   runtimeTerminalDeliveryClaimSchema,
   runtimeTerminalEventPayloadSchema,
+  remoteOperationAuthorizeParamsSchema,
   type RuntimeSessionRecordDto,
   type RuntimeSessionStartParams,
 } from "./protocol";
@@ -64,6 +65,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "runtime.terminal.ack",
         "runtime.terminal.defer",
         "runtime.terminal.consumerStatus",
+        "remote.operation.authorize",
         "terminal.status",
         "terminal.session.create",
         "terminal.session.get",
@@ -76,6 +78,35 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "terminal.session.terminate",
       ]),
     );
+  });
+
+  it("accepts only the bounded remote authorization RPC payload", () => {
+    const params = {
+      tokenHash: HASH_A,
+      csrfSecretHash: HASH_B,
+      operation: "approval.r1.resolve",
+      timestamp: TIMESTAMP,
+      transportClass: "loopback",
+      originVerified: true,
+    } as const;
+
+    expect(remoteOperationAuthorizeParamsSchema.safeParse(params).success).toBe(
+      true,
+    );
+    expect(
+      rpcRequestSchema.safeParse({
+        protocolVersion: 3,
+        requestId: "request-remote-authorization",
+        method: "remote.operation.authorize",
+        params,
+      }).success,
+    ).toBe(true);
+    expect(
+      remoteOperationAuthorizeParamsSchema.safeParse({
+        ...params,
+        accessToken: "raw-token-must-not-cross-rpc",
+      }).success,
+    ).toBe(false);
   });
 
   it("requires matching RPC and terminal idempotency keys", () => {

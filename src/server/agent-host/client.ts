@@ -17,6 +17,8 @@ import {
   remoteAuthenticationBeginResultSchema,
   remoteAuthenticationCompleteParamsSchema,
   remoteAuthenticationCompleteResultSchema,
+  remoteOperationAuthorizeParamsSchema,
+  remoteOperationAuthorizeResultSchema,
   remotePairingBeginParamsSchema,
   remotePairingBeginResultSchema,
   remotePairingCompleteParamsSchema,
@@ -1063,6 +1065,20 @@ export class AgentHostClient {
     const input = parseClientInput(remoteSessionRotateParamsSchema, params);
     const result = await this.rpc<unknown>("remote.session.rotate", input);
     return parseHostResult(remoteSessionRotateResultSchema, result);
+  }
+
+  async authorizeRemoteOperation(
+    params: z.input<typeof remoteOperationAuthorizeParamsSchema>,
+  ) {
+    const input = parseClientInput(
+      remoteOperationAuthorizeParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "remote.operation.authorize",
+      input,
+    );
+    return parseHostResult(remoteOperationAuthorizeResultSchema, result);
   }
 
   async getRuntimeSession(

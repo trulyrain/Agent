@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   publicRemoteDeviceSchema,
   publicRemoteSessionSchema,
+  remoteAuthorizationDecisionSchema,
+  remoteOperationSchema,
 } from "../../core/remote-access";
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -114,6 +116,22 @@ export const remoteSessionRotateResultSchema = z
   })
   .strict();
 
+export const remoteOperationAuthorizeParamsSchema = z
+  .object({
+    tokenHash: z.string().regex(SHA256_HEX),
+    csrfSecretHash: z.string().regex(SHA256_HEX).optional(),
+    operation: remoteOperationSchema,
+    timestamp: z.string().datetime(),
+    transportClass: z.enum(["loopback", "private-tls"]),
+    originVerified: z.boolean(),
+  })
+  .strict();
+export const remoteOperationAuthorizeResultSchema = z
+  .object({
+    decision: remoteAuthorizationDecisionSchema,
+  })
+  .strict();
+
 export type RemotePairingBeginParams = z.infer<
   typeof remotePairingBeginParamsSchema
 >;
@@ -125,4 +143,7 @@ export type RemoteAuthenticationBeginParams = z.infer<
 >;
 export type RemoteAuthenticationCompleteParams = z.infer<
   typeof remoteAuthenticationCompleteParamsSchema
+>;
+export type RemoteOperationAuthorizeParams = z.infer<
+  typeof remoteOperationAuthorizeParamsSchema
 >;

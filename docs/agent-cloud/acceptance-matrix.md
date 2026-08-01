@@ -217,6 +217,19 @@ desktop/tablet/mobile mock WebAuthn E2E를 통과했다. 실제 Windows Hello ca
 TLS/private overlay, 최소 remote projection, WebSocket epoch disconnect와 PWA가
 남았으므로 AC07-01~04를 완료로 변경하지 않는다.
 
+### AC-07C2 중간 판정
+
+2026-08-01 기준 Agent Host가 token hash와 operation을 기준으로 세션·device
+epoch·capability·origin·CSRF 및 local-only 강제 정책을 판정한다. 허용된 세션은
+absolute expiry를 넘지 않는 15분 idle sliding과 hash-only 감사를 같은 Host
+transaction에 기록한다. dedicated loopback API의 Inbox/Run/R1 승인·거절과
+artifact metadata projection은 미인증·권한 누락·CSRF 실패 시 Store를 읽거나
+변경하지 않고 fail closed한다.
+
+이는 AC07-01/03의 일부 부정 근거일 뿐이다. revoke 뒤 열린 WebSocket 종료,
+질문 응답·실제 diff를 포함한 mobile PWA와 TLS/private overlay canary가 없으므로
+AC07-01~04 전체와 remote bind는 계속 미완료다.
+
 ## 공통 보안 기준
 
 다음은 모든 단계의 상시 Critical 조건이다.
