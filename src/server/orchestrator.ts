@@ -37,9 +37,11 @@ import {
   type RoutingPolicy,
 } from "./router";
 import { redactText } from "./security";
-import type {
-  AriJsonStore,
-  SettleChatResponseInput,
+import {
+  StoreConflictError,
+  type AriJsonStore,
+  type ReserveWorkClarificationAnswerInput,
+  type SettleChatResponseInput,
 } from "./store";
 import {
   resolveExecutionSnapshot,
@@ -50,6 +52,16 @@ import {
   DURABLE_SYNTHESIS_TASK_ID,
   DURABLE_VERIFICATION_TASK_ID,
 } from "./agent-host/durable-work-contract";
+import {
+  answerCommitment,
+  createPendingWorkClarification,
+  parseWorkPlanningDecision,
+  pendingWorkClarification,
+  withPendingWorkClarification,
+  withoutPendingWorkClarification,
+  WORK_PLANNING_DECISION_SCHEMA,
+  type PendingWorkClarification,
+} from "./work-clarification";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -110,6 +122,20 @@ export interface OrchestratorPersistence {
   getRun?(runId: string): Awaitable<WorkRun | undefined>;
   listRunTasks?(runId: string): Awaitable<readonly RunTask[]>;
   updateRun?(runId: string, patch: Partial<WorkRun>): Awaitable<WorkRun>;
+  reserveWorkClarificationAnswer?(
+    input: ReserveWorkClarificationAnswerInput,
+  ): Awaitable<WorkRun>;
+  reopenWorkClarification?(input: {
+    runId: string;
+    gateId: string;
+    expectedVersion: number;
+  }): Awaitable<WorkRun>;
+  settleWorkClarification?(input: {
+    runId: string;
+    gateId: string;
+    expectedVersion: number;
+    patch: Partial<WorkRun>;
+  }): Awaitable<WorkRun>;
   appendRunEvent?(runId: string, event: NewRunEvent): Awaitable<RunEvent>;
   createRunTask?(task: NewRunTask): Awaitable<RunTask>;
   updateRunTask?(taskId: string, patch: Partial<RunTask>): Awaitable<RunTask>;
@@ -178,6 +204,17 @@ export interface DurableWorkCoordinator extends DurableAttemptLifecycle {
     run: WorkRun;
     plan: WorkPlan;
     proposedByAgentId?: string;
+  }): Awaitable<void>;
+  openClarification(input: {
+    runId: string;
+    gateId: string;
+    requestHash: string;
+  }): Awaitable<void>;
+  resolveClarification(input: {
+    runId: string;
+    gateId: string;
+    requestHash: string;
+    answerHash: string;
   }): Awaitable<void>;
   approvePlan(runId: string): Awaitable<void>;
   completeRun(runId: string, result: string): Awaitable<void>;
@@ -262,8 +299,18 @@ export interface PlanWorkInput {
 
 export interface PlanWorkResult {
   run: WorkRun;
-  plan: WorkPlan;
+  plan?: WorkPlan;
+  clarification?: PendingWorkClarification;
   route: RoutingDecision;
+}
+
+export interface RespondWorkClarificationInput {
+  runId: string;
+  gateId: string;
+  requestHash: string;
+  expectedVersion: number;
+  answer: string;
+  signal?: AbortSignal;
 }
 
 export interface ApproveWorkInput {
@@ -601,6 +648,8 @@ export class AriOrchestrator {
           role: "system",
           content:
             "Create a small, executable Work plan. Return only the requested JSON. " +
+            "If one essential fact is missing and guessing would materially change the result, return " +
+            "{\"kind\":\"clarify\",\"question\":\"one concise question\"} instead. " +
             "Use 1-8 specialist tasks, keep independent tasks dependency-free so they can run in parallel, " +
             "and use only researcher, coder, analyst, or verifier roles.",
         },
@@ -624,7 +673,7 @@ export class AriOrchestrator {
           mode: "work",
           sensitivity,
           responseFormat: "json",
-          schema: PLAN_SCHEMA,
+          schema: WORK_PLANNING_DECISION_SCHEMA,
           reasoningEffort: input.reasoningEffort,
           maxOutputTokens: 4_000,
           signal: input.signal,
@@ -645,10 +694,19 @@ export class AriOrchestrator {
         agentDefinitionId: input.agentDefinitionId,
         agentDefinitionRevision: input.agentDefinitionRevision,
       });
-      let plan: WorkPlan;
+      let plan: WorkPlan | undefined;
+      let clarificationQuestion: string | undefined;
       let planOrigin: WorkCompletionAssessment["planOrigin"] = "model";
       try {
-        plan = validatePlan(parseJsonText<unknown>(invoked.response.text));
+        const decision = parseWorkPlanningDecision(
+          parseJsonText<unknown>(invoked.response.text),
+          validatePlan,
+        );
+        if (decision.kind === "clarify") {
+          clarificationQuestion = decision.question;
+        } else {
+          plan = decision.plan;
+        }
       } catch (planError) {
         plan = fallbackWorkPlan(input.objective);
         planOrigin = "recovered";
@@ -659,6 +717,37 @@ export class AriOrchestrator {
           data: { fallback: true },
         });
       }
+      if (clarificationQuestion) {
+        const clarification = createPendingWorkClarification({
+          run,
+          question: clarificationQuestion,
+        });
+        run = await this.updateRun(run.id, {
+          provider: invoked.response.provider,
+          model: invoked.response.model,
+          executionSnapshot: invoked.snapshot,
+          metadata: withPendingWorkClarification(run.metadata, clarification),
+        });
+        runtime.run = run;
+        if (runtime.durableRegistered) {
+          await this.durableWorkCoordinator!.openClarification({
+            runId: run.id,
+            gateId: clarification.gateId,
+            requestHash: clarification.requestHash,
+          });
+        }
+        await this.event(run.id, {
+          type: "run.updated",
+          label: "Clarification requested",
+          data: {
+            gateId: clarification.gateId,
+            requestHash: clarification.requestHash,
+            version: clarification.version,
+          },
+        });
+        return { run: runtime.run, clarification, route: invoked.route };
+      }
+      if (!plan) throw new Error("The Work planner produced no decision.");
       const status: WorkRunStatus = run.approvalRequired
         ? "awaiting_approval"
         : "queued";
@@ -713,6 +802,167 @@ export class AriOrchestrator {
       });
       throw error;
     }
+  }
+
+  async respondWorkClarification(
+    input: RespondWorkClarificationInput,
+  ): Promise<PlanWorkResult> {
+    const answer = input.answer.trim();
+    if (!answer || answer.length > 4_000) {
+      throw new Error("The clarification answer must contain 1-4000 characters.");
+    }
+    if (
+      !this.persistence?.reserveWorkClarificationAnswer ||
+      !this.persistence.reopenWorkClarification ||
+      !this.persistence.settleWorkClarification
+    ) {
+      throw new Error("Durable clarification persistence is unavailable.");
+    }
+    const runtime = await this.runtimeWork(input.runId);
+    const current = pendingWorkClarification(runtime.run.metadata);
+    if (
+      runtime.run.status !== "planning" ||
+      !current ||
+      current.gateId !== input.gateId ||
+      current.requestHash !== input.requestHash ||
+      current.version !== input.expectedVersion ||
+      current.state !== "open"
+    ) {
+      throw new StoreConflictError(
+        "The clarification response is stale or already handled.",
+      );
+    }
+    const answerHash = answerCommitment({
+      runId: runtime.run.id,
+      gateId: current.gateId,
+      requestHash: current.requestHash,
+      answer,
+    });
+    runtime.run = await this.persistence.reserveWorkClarificationAnswer({
+      runId: runtime.run.id,
+      gateId: current.gateId,
+      requestHash: current.requestHash,
+      expectedVersion: current.version,
+      answerHash,
+    });
+    const reserved = pendingWorkClarification(runtime.run.metadata)!;
+
+    let invoked: InvokeResult;
+    let plan: WorkPlan;
+    try {
+      const messages: ChatMessage[] = [
+        {
+          role: "system",
+          content:
+            "Create the executable Work plan using the clarification answer. " +
+            "Return only the requested JSON plan with 1-8 researcher, coder, analyst, or verifier tasks.",
+        },
+        ...(await this.loadWorkContext(runtime.run.projectId, runtime.run.threadId)),
+        {
+          role: "user",
+          content: JSON.stringify({
+            objective: runtime.run.objective,
+            clarificationQuestion: current.question,
+            clarificationAnswer: answer,
+          }),
+        },
+      ];
+      invoked = await this.invoke({
+        request: {
+          messages,
+          role: "planner",
+          mode: "work",
+          sensitivity: runtime.run.sensitivity,
+          responseFormat: "json",
+          schema: PLAN_SCHEMA,
+          reasoningEffort: runtime.options.reasoningEffort,
+          maxOutputTokens: 4_000,
+          signal: input.signal,
+        },
+        route: {
+          role: "planner",
+          mode: "work",
+          sensitivity: runtime.run.sensitivity,
+          requiredCapabilities: ["json"],
+          preferredProvider: runtime.options.preferredProvider,
+          preferredModel: runtime.options.preferredModel,
+          policy: runtime.options.policy,
+          budgetUsd: runtime.options.budgetUsd,
+          estimatedInputTokens: estimateMessages(messages),
+          maxOutputTokens: 4_000,
+        },
+        context: { threadId: runtime.run.threadId, runId: runtime.run.id },
+        agentDefinitionId: runtime.options.agentDefinitionId,
+        agentDefinitionRevision: runtime.options.agentDefinitionRevision,
+      });
+      plan = validatePlan(parseJsonText<unknown>(invoked.response.text));
+    } catch (_error) {
+      runtime.run = await this.persistence.reopenWorkClarification({
+        runId: runtime.run.id,
+        gateId: current.gateId,
+        expectedVersion: reserved.version,
+      });
+      await this.event(runtime.run.id, {
+        type: "run.updated",
+        label: "Clarification response needs retry",
+        data: {
+          gateId: current.gateId,
+          version: pendingWorkClarification(runtime.run.metadata)!.version,
+        },
+      });
+      throw new StoreConflictError(
+        "Clarification planning did not complete. The answer was not retained; retry explicitly.",
+      );
+    }
+
+    const status: WorkRunStatus = runtime.run.approvalRequired
+      ? "awaiting_approval"
+      : "queued";
+    runtime.run = await this.persistence.settleWorkClarification({
+      runId: runtime.run.id,
+      gateId: current.gateId,
+      expectedVersion: reserved.version,
+      patch: {
+        plan,
+        status,
+        provider: invoked.response.provider,
+        model: invoked.response.model,
+        executionSnapshot: invoked.snapshot,
+        metadata: {
+          ...(withoutPendingWorkClarification(runtime.run.metadata) ?? {}),
+          planOrigin: "model",
+        },
+      },
+    });
+    if (runtime.durableRegistered) {
+      await this.durableWorkCoordinator!.proposePlan({
+        run: runtime.run,
+        plan,
+        proposedByAgentId: runtime.options.agentDefinitionId,
+      });
+      await this.durableWorkCoordinator!.resolveClarification({
+        runId: runtime.run.id,
+        gateId: current.gateId,
+        requestHash: current.requestHash,
+        answerHash,
+      });
+    }
+    await this.assignPlanTasks(runtime, plan);
+    await this.event(runtime.run.id, {
+      type: "run.updated",
+      label: runtime.run.approvalRequired
+        ? "Clarification accepted; plan awaiting approval"
+        : "Clarification accepted; plan queued",
+      data: { gateId: current.gateId, taskCount: plan.tasks.length },
+    });
+    if (!runtime.run.approvalRequired) {
+      if (runtime.durableRegistered) {
+        await this.durableWorkCoordinator!.approvePlan(runtime.run.id);
+      }
+      const completed = await this.executeWork(runtime, input.signal);
+      return { run: completed.run, plan, route: invoked.route };
+    }
+    return { run: runtime.run, plan, route: invoked.route };
   }
 
   async approveWork(input: ApproveWorkInput): Promise<ApproveWorkResult> {
@@ -2056,6 +2306,25 @@ export function createStorePersistence(store: AriJsonStore): OrchestratorPersist
         ...input
       } = patch;
       return store.updateRun(runId, input);
+    },
+    reserveWorkClarificationAnswer: (input) =>
+      store.reserveWorkClarificationAnswer(input),
+    reopenWorkClarification: (input) =>
+      store.reopenWorkClarification(input),
+    settleWorkClarification: ({ runId, gateId, expectedVersion, patch }) => {
+      const {
+        id: _id,
+        projectId: _projectId,
+        threadId: _threadId,
+        createdAt: _createdAt,
+        ...input
+      } = patch;
+      return store.settleWorkClarification({
+        runId,
+        gateId,
+        expectedVersion,
+        patch: input,
+      });
     },
     appendRunEvent: (runId, event) => {
       const { id: _id, createdAt: _createdAt, ...input } = event;

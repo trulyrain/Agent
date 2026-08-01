@@ -218,9 +218,21 @@ export async function POST(
       {
         mode: "work",
         run: toPublicRun(result.run),
-        plan: result.plan,
+        ...(result.plan ? { plan: result.plan } : {}),
+        ...(result.clarification
+          ? {
+              clarification: {
+                gateId: result.clarification.gateId,
+                requestHash: result.clarification.requestHash,
+                question: result.clarification.question,
+                state: result.clarification.state,
+                version: result.clarification.version,
+                createdAt: result.clarification.createdAt,
+              },
+            }
+          : {}),
       },
-      { status: 201 },
+      { status: result.clarification ? 202 : 201 },
     );
   } catch (error) {
     return apiError(error);

@@ -11,7 +11,7 @@ import {
   remoteLoopbackRpBinding,
   remoteTokenHash,
 } from "./remote-session-security";
-import { assertLoopbackSameOrigin } from "./request-security";
+import { assertRemoteSameOrigin } from "./request-security";
 import { ariRuntime } from "./runtime";
 import { StoreConflictError } from "./store";
 
@@ -23,7 +23,7 @@ export async function authorizeRemoteApiRequest(
   if (policy.mutation) {
     remoteLoopbackRpBinding(request);
   } else {
-    assertLoopbackSameOrigin(request);
+    assertRemoteSameOrigin(request);
   }
   const tokenHash = remoteTokenHash(remoteAccessToken(request));
   const csrfSecretHash = policy.mutation

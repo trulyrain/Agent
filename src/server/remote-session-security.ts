@@ -3,39 +3,16 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 
 import { StoreConflictError } from "./store";
-import { assertLoopbackSameOrigin } from "./request-security";
+import { remoteRpBinding } from "./remote-network-policy";
 
 export const REMOTE_ACCESS_COOKIE = "ari_remote_session";
 export const REMOTE_CSRF_COOKIE = "ari_remote_csrf";
 export const REMOTE_CSRF_HEADER = "x-ari-csrf";
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
-const LOOPBACK = new Set(["localhost", "127.0.0.1"]);
 
 export function remoteLoopbackRpBinding(request: Request) {
-  assertLoopbackSameOrigin(request);
-  const origin = request.headers.get("origin");
-  if (!origin) {
-    throw new StoreConflictError(
-      "Passkey 요청에는 정확한 same-origin 정보가 필요합니다.",
-    );
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    throw new StoreConflictError("Passkey origin이 올바르지 않습니다.");
-  }
-  if (
-    parsed.origin !== origin ||
-    parsed.protocol !== "http:" ||
-    !LOOPBACK.has(parsed.hostname.toLowerCase())
-  ) {
-    throw new StoreConflictError(
-      "현재 Passkey 연결은 loopback에서만 사용할 수 있습니다.",
-    );
-  }
-  return { origin, rpId: parsed.hostname.toLowerCase() };
+  return remoteRpBinding(request);
 }
 
 export function remoteTokenHash(value: string) {

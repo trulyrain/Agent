@@ -1,4 +1,5 @@
 import { StoreConflictError } from "./store";
+import { assertRemoteNetworkRequest } from "./remote-network-policy";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -24,6 +25,16 @@ export function assertLoopbackSameOrigin(request: Request) {
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     throw new StoreConflictError("Cross-site settings changes are not allowed.");
   }
+}
+
+export function assertRemoteSameOrigin(request: Request) {
+  const target = new URL(request.url);
+  const effectiveTarget = effectiveRequestTarget(request, target);
+  if (LOOPBACK.has(effectiveTarget.hostname.toLowerCase())) {
+    assertLoopbackSameOrigin(request);
+    return;
+  }
+  assertRemoteNetworkRequest(request);
 }
 
 /**

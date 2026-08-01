@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -269,6 +269,100 @@ describe("AriOrchestrator", () => {
     expect(completed.response?.text).toBe("final synthesized result");
     expect(completed.taskResults).toHaveLength(2);
     expect(provider.maxActiveSpecialists).toBe(2);
+  });
+
+  it("persists a clarification gate and never stores the answer plaintext", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ari-work-clarification-"));
+    try {
+      const store = new AriJsonStore({ dataDir: directory });
+      await store.initialize();
+      const project = (await store.listProjects())[0];
+      const thread = await store.createThread({ projectId: project.id, mode: "work" });
+      const provider = new LifecycleProvider();
+      provider.plannerResponseOverride = JSON.stringify({
+        kind: "clarify",
+        question: "Which release channel should be researched?",
+      });
+      const gateway = new ProviderGateway([provider]);
+      const orchestrator = new AriOrchestrator({
+        gateway,
+        router: new DeterministicModelRouter(gateway, "balanced"),
+        persistence: createStorePersistence(store),
+      });
+
+      const planned = await orchestrator.planWork({
+        projectId: project.id,
+        threadId: thread.id,
+        objective: "Research release notes",
+      });
+      expect(planned.plan).toBeUndefined();
+      expect(planned.run.status).toBe("planning");
+      expect(planned.clarification).toMatchObject({ state: "open", version: 1 });
+
+      provider.plannerResponseOverride = undefined;
+      const secretAnswer = "stable-only-secret-canary-7f4a";
+      const result = await orchestrator.respondWorkClarification({
+        runId: planned.run.id,
+        gateId: planned.clarification!.gateId,
+        requestHash: planned.clarification!.requestHash,
+        expectedVersion: planned.clarification!.version,
+        answer: secretAnswer,
+      });
+
+      expect(result.run.status).toBe("awaiting_approval");
+      expect(result.plan?.tasks).toHaveLength(1);
+      expect(result.run.metadata?.pendingClarification).toBeUndefined();
+      expect(await readFile(store.filePath, "utf8")).not.toContain(secretAnswer);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("reopens a clarification after a failed answer attempt without storing plaintext", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ari-work-clarification-retry-"));
+    try {
+      const store = new AriJsonStore({ dataDir: directory });
+      await store.initialize();
+      const project = (await store.listProjects())[0];
+      const thread = await store.createThread({ projectId: project.id, mode: "work" });
+      const provider = new LifecycleProvider();
+      provider.plannerResponseOverride = JSON.stringify({
+        kind: "clarify",
+        question: "Which target environment?",
+      });
+      const gateway = new ProviderGateway([provider]);
+      const orchestrator = new AriOrchestrator({
+        gateway,
+        router: new DeterministicModelRouter(gateway, "balanced"),
+        persistence: createStorePersistence(store),
+      });
+      const planned = await orchestrator.planWork({
+        projectId: project.id,
+        threadId: thread.id,
+        objective: "Prepare deployment",
+      });
+      provider.plannerResponseOverride = undefined;
+      provider.failNextPlanner = true;
+      const secretAnswer = "production-secret-canary-e219";
+
+      await expect(orchestrator.respondWorkClarification({
+        runId: planned.run.id,
+        gateId: planned.clarification!.gateId,
+        requestHash: planned.clarification!.requestHash,
+        expectedVersion: planned.clarification!.version,
+        answer: secretAnswer,
+      })).rejects.toThrow("answer was not retained");
+
+      const reopened = await store.getRun(planned.run.id);
+      expect(reopened?.status).toBe("planning");
+      expect(reopened?.metadata?.pendingClarification).toMatchObject({
+        state: "open",
+        version: 3,
+      });
+      expect(await readFile(store.filePath, "utf8")).not.toContain(secretAnswer);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("marks an auto-repaired plan as needs-review instead of completed", async () => {

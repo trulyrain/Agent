@@ -218,6 +218,14 @@ interface RunView {
     model?: string;
     reasoningEffort?: ReasoningEffort;
   };
+  clarification?: {
+    gateId: string;
+    requestHash: string;
+    question: string;
+    state: "open" | "answering";
+    version: number;
+    createdAt: string;
+  };
   tasks?: TaskView[];
   plan?: { summary?: string; tasks?: TaskView[] } | TaskView[];
   events?: EventView[];
@@ -533,6 +541,13 @@ function buildInboxItems(
         createdAt: run.updatedAt,
         busy,
       };
+      if (run.clarification?.state === "open") {
+        return [{
+          ...base,
+          kind: "question",
+          detail: run.clarification.question,
+        }];
+      }
       if (run.status === "awaiting_approval") {
         return [{
           ...base,
@@ -579,7 +594,7 @@ function buildInboxItems(
 }
 
 function inboxPriority(kind: AgentInboxItem["kind"]) {
-  return { approval: 0, error: 1, review: 2, completed: 3 }[kind];
+  return { question: 0, approval: 1, error: 2, review: 3, completed: 4 }[kind];
 }
 
 function buildRunReviewSummary(
@@ -1884,6 +1899,31 @@ export function AriApp() {
     }
   }
 
+  async function respondToClarification(answer: string) {
+    if (!activeRun?.clarification) return;
+    setSending(true);
+    setError(undefined);
+    try {
+      await requestJson(`/api/runs/${activeRun.id}/clarification`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          gateId: activeRun.clarification.gateId,
+          requestHash: activeRun.clarification.requestHash,
+          expectedVersion: activeRun.clarification.version,
+          answer,
+          confirmation: "respond-to-work-clarification",
+        }),
+      });
+      await loadState(true);
+    } catch (clarificationError) {
+      setError(cleanError(clarificationError));
+      await loadState(true);
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function cancelRun() {
     if (!activeRun) return;
     try {
@@ -2580,7 +2620,7 @@ export function AriApp() {
                   </div>
                 </article>
               ))}
-              {mode === "work" && activeRun && <WorkRunCard run={activeRun} onApprove={approveRun} onRevise={() => { setWorkFeedbackMode("revise"); setWorkFeedback(""); }} onReject={() => { setWorkFeedbackMode("reject"); setWorkFeedback(""); }} onCancel={cancelRun} onOpenDetails={openRunInspector} onForge={() => openForgeDraft(activeRun)} forgeAvailable={activeForgeConnections.length > 0} busy={sending} />}
+              {mode === "work" && activeRun && <WorkRunCard key={`${activeRun.id}:${activeRun.clarification?.gateId ?? "plan"}`} run={activeRun} onApprove={approveRun} onRespondClarification={respondToClarification} onRevise={() => { setWorkFeedbackMode("revise"); setWorkFeedback(""); }} onReject={() => { setWorkFeedbackMode("reject"); setWorkFeedback(""); }} onCancel={cancelRun} onOpenDetails={openRunInspector} onForge={() => openForgeDraft(activeRun)} forgeAvailable={activeForgeConnections.length > 0} busy={sending} />}
               {sending && mode === "chat" && !hasPendingChat && (
                 <article className="message assistant pending-message">
                   <div className="message-avatar"><Bot size={17} /></div>
@@ -3855,6 +3895,7 @@ function RunWorkbenchSurface({
 function WorkRunCard({
   run,
   onApprove,
+  onRespondClarification,
   onRevise,
   onReject,
   onCancel,
@@ -3865,6 +3906,7 @@ function WorkRunCard({
 }: {
   run: RunView;
   onApprove: () => void;
+  onRespondClarification: (answer: string) => void;
   onRevise: () => void;
   onReject: () => void;
   onCancel: () => void;
@@ -3873,6 +3915,7 @@ function WorkRunCard({
   forgeAvailable: boolean;
   busy: boolean;
 }) {
+  const [clarificationAnswer, setClarificationAnswer] = useState("");
   const tasks = runTasks(run);
   const visualStatus = run.completion?.outcome === "needs_review"
     ? "needs-review"
@@ -3888,6 +3931,56 @@ function WorkRunCard({
         <div className="work-assessment needs-review" role="status">
           모델 계획 형식 오류를 자동 복구했습니다. 승인 전에 작업 범위를 확인하세요.
         </div>
+      )}
+      {run.clarification && (
+        <form
+          className="clarification-card"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const answer = clarificationAnswer.trim();
+            if (answer && run.clarification?.state === "open" && !busy) {
+              onRespondClarification(answer);
+            }
+          }}
+        >
+          <div className="clarification-heading">
+            <MessageSquareText size={17} />
+            <div>
+              <strong>업무 범위를 확인해 주세요</strong>
+              <span>답변을 받은 뒤 Ari가 실행 계획을 완성합니다.</span>
+            </div>
+          </div>
+          <p>{run.clarification.question}</p>
+          <div className="clarification-response">
+            <label htmlFor={`clarification-${run.clarification.gateId}`}>
+              답변
+            </label>
+            <textarea
+              id={`clarification-${run.clarification.gateId}`}
+              value={clarificationAnswer}
+              onChange={(event) => setClarificationAnswer(event.target.value)}
+              maxLength={4_000}
+              rows={3}
+              disabled={busy || run.clarification.state === "answering"}
+              placeholder="필요한 범위나 기준을 입력하세요"
+            />
+            <button
+              type="submit"
+              disabled={
+                busy ||
+                run.clarification.state === "answering" ||
+                !clarificationAnswer.trim()
+              }
+            >
+              {busy || run.clarification.state === "answering" ? (
+                <LoaderCircle className="spin" size={15} />
+              ) : (
+                <ArrowUp size={15} />
+              )}
+              답변하고 계획 계속
+            </button>
+          </div>
+        </form>
       )}
       {run.completion && run.completion.outcome !== "completed" && (
         <div className={`work-assessment ${run.completion.outcome}`} role="status">

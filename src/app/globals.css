@@ -183,6 +183,22 @@ button { color: inherit; }
 .approval-row > div svg { color: var(--orange); }
 .approval-row > button { border: 0; border-radius: 8px; color: white; background: #29292c; height: 32px; padding: 0 12px; display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; font-weight: 600; }
 .approval-row > button:disabled { opacity: .55; }
+.clarification-card { margin: 14px 16px 16px; padding: 16px; border: 1px solid color-mix(in srgb, var(--purple) 28%, var(--line)); border-radius: 12px; background: color-mix(in srgb, var(--purple-soft) 52%, var(--surface)); }
+.clarification-heading { display: flex; align-items: flex-start; gap: 9px; color: var(--purple); }
+.clarification-heading > div { display: grid; gap: 2px; }
+.clarification-heading strong { color: var(--text); font-size: 13px; }
+.clarification-heading span { color: var(--muted); font-size: 11px; }
+.clarification-card > p { margin: 13px 0; color: var(--text); font-size: 14px; line-height: 1.55; }
+.clarification-response { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.clarification-response label { grid-column: 1 / -1; color: var(--muted); font-size: 11px; font-weight: 650; }
+.clarification-response textarea { width: 100%; min-height: 72px; resize: vertical; border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; line-height: 1.45; outline: none; }
+.clarification-response textarea:focus { border-color: var(--purple); box-shadow: 0 0 0 3px color-mix(in srgb, var(--purple) 14%, transparent); }
+.clarification-response button { min-height: 38px; border: 0; border-radius: 9px; padding: 0 13px; display: inline-flex; align-items: center; gap: 6px; background: #29292c; color: #fff; cursor: pointer; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.clarification-response button:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 600px) {
+  .clarification-response { grid-template-columns: 1fr; }
+  .clarification-response button { justify-content: center; }
+}
 .cancel-run { margin: 0 16px 14px auto; display: flex; align-items: center; gap: 5px; border: 0; background: transparent; color: var(--muted); font-size: 9px; cursor: pointer; }
 
 .composer-wrap { position: absolute; z-index: 4; bottom: 0; left: 0; right: 0; padding: 20px max(24px, calc((100% - 740px) / 2)) 11px; background: linear-gradient(to top, #fbfbfa 72%, rgba(251,251,250,0)); }

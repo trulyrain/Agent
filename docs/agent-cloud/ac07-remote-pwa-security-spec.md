@@ -1,8 +1,8 @@
 # AC-07 Remote PWA와 운영 보안 실행 규격
 
-상태: **AC-07C3a Host-owned diff 투영 구현, remote bind 비활성**
+상태: **AC-07 코드 기준선 구현, 실제 원격 canary와 일반 remote bind 승인 대기**
 
-기준일: 2026-07-29
+기준일: 2026-08-01
 
 ## 1. 목표와 활성화 원칙
 
@@ -178,5 +178,37 @@ loopback은 OS 네트워크 경계가 이미 검증된 경우에만 HTTP 예외�
   bound 안에서 처리하며 unsafe/control-character path는 거절한다.
 
 이는 private file content를 허용하는 기능이 아니다. 실제 patch review는 별도
-분류/redaction 정책이 생길 때까지 비활성이다. clarification 응답, WebSocket revoke,
-mobile PWA와 private TLS/overlay가 남아 있어 remote bind는 계속 false다.
+분류/redaction 정책이 생길 때까지 비활성이다.
+
+## 11. AC-07C3b~C6 구현 기준선
+
+2026-08-01 기준 다음 계약을 연결했다.
+
+- Work 계획이 불명확하면 Main 오케스트레이터는 실행을 시작하지 않고 단일
+  clarification gate를 연다. 질문 원문은 공개 projection에 허용하지만 답변 원문은
+  provider 호출 메모리에서만 사용하고 Ari JSON, Agent Host DB, outbox, 로그와
+  browser response에는 저장하지 않는다.
+- 답변은 version-fenced CAS로 한 번만 예약되고 성공 시 gate hash와 commitment만
+  Host v9 journal에 남는다. provider 실패 시 원문을 보존하지 않고 다시 질문 가능한
+  상태로 복구한다.
+- 인증 WebSocket은 HTTP session과 같은 device/session epoch를 주기적으로 다시
+  확인한다. revoke, token rotation 또는 expiry를 감지하면 content-free invalidation만
+  전달하고 close code `4001`로 연결을 종료한다.
+- `/remote` PWA는 Inbox, 질문 답변, R1 승인·거절, Run/Task 상태, artifact manifest와
+  Host-owned diff summary만 제공한다. Service Worker는 shell만 cache하고 `/api`는
+  항상 network-only/no-store로 처리한다.
+- non-loopback listener는 사설/CGNAT CIDR, exact HTTPS origin/RP ID, 유효한 SAN
+  certificate와 matching private key, 1시간 이하 canary 만료시각, 별도 loopback admin
+  port가 모두 있어야 시작되며 만료시 process가 listener를 종료한다. forwarding
+  header는 신뢰하지 않고 socket address를 서버가 주입한다.
+- 첫 장치 bootstrap은 loopback admin에서만 생성하는 5분 one-shot invitation을 쓴다.
+  invitation은 process memory에 hash만 보관하고 PWA는 fragment를 읽은 즉시 URL에서
+  제거한다.
+- R2/R3, terminal, Settings/credential, Forge write와 private file content는 remote
+  route에 없으며 capability 이름만으로 우회할 수 없다.
+
+기본 `npm start`와 `npm run dev`는 계속 `127.0.0.1` 전용이다. 원격 listener는
+필수 환경과 `ARI_REMOTE_CANARY_MODE=1`을 명시한 제한 canary에서만 시작하며,
+방화벽 변경이나 public tunnel을 자동 수행하지 않는다. 실제 Windows Hello와 외부
+장치·사설 overlay에서의 revoke canary가 통과하기 전에는 AC07-01~04의 운영 완료와
+일반 remote bind를 주장하지 않는다.

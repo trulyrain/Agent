@@ -13,6 +13,7 @@ import type {
   WorkPlanOrigin,
   WorkRun,
 } from "@/core/types";
+import { pendingWorkClarification } from "./work-clarification";
 
 export interface PublicProject {
   id: string;
@@ -143,6 +144,14 @@ export interface PublicRun {
     provider?: string;
     model?: string;
     reasoningEffort?: RunTask["reasoningEffort"];
+  };
+  clarification?: {
+    gateId: string;
+    requestHash: string;
+    question: string;
+    state: "open" | "answering";
+    version: number;
+    createdAt: string;
   };
   plan?: WorkRun["plan"];
   result?: string;
@@ -368,6 +377,7 @@ export function toPublicRun(
   const completion = publicCompletionAssessment(run.metadata);
   const mainAgent = publicMainAgent(run.metadata);
   const verificationAssignment = publicVerificationAssignment(run.metadata);
+  const clarification = pendingWorkClarification(run.metadata);
   return {
     id: run.id,
     projectId: run.projectId,
@@ -380,6 +390,18 @@ export function toPublicRun(
     ...(completion ? { completion } : {}),
     ...(mainAgent ? { mainAgent } : {}),
     ...(verificationAssignment ? { verificationAssignment } : {}),
+    ...(clarification
+      ? {
+          clarification: {
+            gateId: clarification.gateId,
+            requestHash: clarification.requestHash,
+            question: clarification.question,
+            state: clarification.state,
+            version: clarification.version,
+            createdAt: clarification.createdAt,
+          },
+        }
+      : {}),
     ...(run.plan ? { plan: structuredClone(run.plan) } : {}),
     ...(run.result !== undefined ? { result: run.result } : {}),
     ...(run.error !== undefined ? { error: run.error } : {}),

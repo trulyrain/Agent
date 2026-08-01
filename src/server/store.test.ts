@@ -27,6 +27,11 @@ import {
   StoreValidationError,
 } from "./store";
 import { prepareImport } from "./data-transfer";
+import {
+  createPendingWorkClarification,
+  pendingWorkClarification,
+  withPendingWorkClarification,
+} from "./work-clarification";
 
 const tempDirs: string[] = [];
 
@@ -513,6 +518,47 @@ describe("AriJsonStore", () => {
       cancelledTaskIds: [],
     });
     expect((await store.snapshot()).runEvents).toHaveLength(eventCount);
+  });
+
+  it("preserves open clarification gates and reopens an in-flight answer after restart", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const thread = await store.createThread({ projectId: project.id, mode: "work" });
+    const openRun = await store.createRun({
+      projectId: project.id,
+      threadId: thread.id,
+      objective: "Clarify the release channel",
+      status: "planning",
+    });
+    const open = createPendingWorkClarification({
+      run: openRun,
+      question: "Stable or nightly?",
+    });
+    await store.updateRun(openRun.id, {
+      metadata: withPendingWorkClarification(openRun.metadata, open),
+    });
+    await store.reserveWorkClarificationAnswer({
+      runId: openRun.id,
+      gateId: open.gateId,
+      requestHash: open.requestHash,
+      expectedVersion: open.version,
+      answerHash: "a".repeat(64),
+    });
+
+    await expect(store.normalizeInterruptedRuns()).resolves.toEqual({
+      interruptedRunIds: [],
+      cancelledRunIds: [],
+      interruptedTaskIds: [],
+      cancelledTaskIds: [],
+    });
+    const recovered = await store.getRun(openRun.id);
+    expect(recovered?.status).toBe("planning");
+    expect(pendingWorkClarification(recovered?.metadata)).toMatchObject({
+      gateId: open.gateId,
+      state: "open",
+      version: 3,
+    });
+    expect(JSON.stringify(recovered)).not.toContain("a".repeat(64));
   });
 
   it("marks orphaned pending Chat responses as interrupted after restart", async () => {

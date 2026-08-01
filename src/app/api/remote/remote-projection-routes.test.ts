@@ -9,6 +9,7 @@ const runtimeMock = vi.hoisted(() => ({
   registrySnapshot: vi.fn(),
   startApprovedRun: vi.fn(),
   rejectRun: vi.fn(),
+  respondWorkClarification: vi.fn(),
 }));
 const host = vi.hoisted(() => ({
   authorizeRemoteOperation: vi.fn(),
@@ -29,6 +30,9 @@ vi.mock("@/server/runtime", () => ({
     },
     startApprovedRun: runtimeMock.startApprovedRun,
     rejectRun: runtimeMock.rejectRun,
+    orchestrator: {
+      respondWorkClarification: runtimeMock.respondWorkClarification,
+    },
   },
 }));
 vi.mock("@/server/agent-host/client", () => ({
@@ -48,6 +52,7 @@ import { GET as getRun } from "./runs/[runId]/route";
 import { GET as getArtifacts } from "./runs/[runId]/artifacts/route";
 import { GET as getDiff } from "./runs/[runId]/diff/route";
 import { POST as resolveApproval } from "./runs/[runId]/approval/route";
+import { POST as respondClarification } from "./runs/[runId]/clarification/route";
 import { resetRemoteRateLimitsForTest } from "@/server/remote-rate-limit";
 import { derivedRepositoryId } from "@/server/agent-host/work-runtime-worktree";
 
@@ -137,6 +142,8 @@ describe("AC-07C2 authenticated remote projection", () => {
                 ? "artifacts:read"
                 : operation === "diff.read"
                   ? "diff:read"
+                : operation === "question.respond"
+                  ? "question:respond"
                 : operation === "approval.r1.resolve"
                   ? "approval:r1"
                   : "runs:read",
@@ -246,6 +253,71 @@ describe("AC-07C2 authenticated remote projection", () => {
     expect(runtimeMock.startApprovedRun).toHaveBeenCalledWith(
       RUN_ID,
       "계획을 승인합니다.",
+    );
+  });
+
+  it("projects open questions and accepts an authenticated answer without echoing it", async () => {
+    const clarificationRun = {
+      ...workRun(),
+      status: "planning",
+      plan: undefined,
+      metadata: {
+        pendingClarification: {
+          schemaVersion: 1,
+          gateId: "gate-clarification-1",
+          requestHash: "f".repeat(64),
+          question: "Stable or nightly?",
+          state: "open",
+          version: 1,
+          createdAt: "2026-08-01T00:01:00.000Z",
+        },
+      },
+    };
+    runtimeMock.listRuns.mockResolvedValueOnce([clarificationRun]);
+    const inbox = await getInbox(request("/api/remote/inbox"));
+    const inboxBody = await inbox.json();
+    expect(inboxBody.remoteInbox.questions).toEqual([
+      expect.objectContaining({
+        runId: RUN_ID,
+        clarification: expect.objectContaining({
+          gateId: "gate-clarification-1",
+          state: "open",
+        }),
+      }),
+    ]);
+
+    runtimeMock.respondWorkClarification.mockResolvedValueOnce({
+      run: { ...workRun(), status: "awaiting_approval" },
+      plan: workRun().plan,
+      route: {},
+    });
+    const secretAnswer = "stable-secret-answer-canary";
+    const response = await respondClarification(
+      request(`/api/remote/runs/${RUN_ID}/clarification`, true, {
+        method: "POST",
+        csrf: true,
+        body: {
+          gateId: "gate-clarification-1",
+          requestHash: "f".repeat(64),
+          expectedVersion: 1,
+          answer: secretAnswer,
+          confirmation: "respond-to-work-clarification",
+        },
+      }),
+      { params: Promise.resolve({ runId: RUN_ID }) },
+    );
+    const responseText = await response.text();
+    expect(response.status).toBe(200);
+    expect(responseText).not.toContain(secretAnswer);
+    expect(host.authorizeRemoteOperation).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "question.respond" }),
+    );
+    expect(runtimeMock.respondWorkClarification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: RUN_ID,
+        gateId: "gate-clarification-1",
+        answer: secretAnswer,
+      }),
     );
   });
 

@@ -93,6 +93,11 @@ import {
   validateAriStoreData,
   validateSettings,
 } from "./store-validator";
+import {
+  pendingWorkClarification,
+  withPendingWorkClarification,
+  withoutPendingWorkClarification,
+} from "./work-clarification";
 
 export { StoreConflictError, StoreCorruptError };
 
@@ -348,6 +353,14 @@ export interface RecoveryNormalizationResult {
   cancelledTaskIds: string[];
 }
 
+export interface ReserveWorkClarificationAnswerInput {
+  runId: string;
+  gateId: string;
+  requestHash: string;
+  expectedVersion: number;
+  answerHash: string;
+}
+
 const RESTART_ACTIVE_RUN_STATUSES = new Set<WorkRun["status"]>([
   "planning",
   "queued",
@@ -487,6 +500,30 @@ export class AriJsonStore {
 
       for (const run of data.runs) {
         if (!RESTART_ACTIVE_RUN_STATUSES.has(run.status)) continue;
+
+        const clarification = pendingWorkClarification(run.metadata);
+        if (run.status === "planning" && clarification && !run.cancelRequestedAt) {
+          if (clarification.state === "answering") {
+            const reopened = {
+              ...clarification,
+              state: "open" as const,
+              version: clarification.version + 1,
+            };
+            delete reopened.reservedAt;
+            delete reopened.answerHash;
+            run.metadata = withPendingWorkClarification(run.metadata, reopened);
+            run.updatedAt = now;
+            data.runEvents.push({
+              id: randomUUID(),
+              runId: run.id,
+              type: "run.updated",
+              label: "Clarification response reopened after restart",
+              data: { gateId: clarification.gateId, version: reopened.version },
+              createdAt: now,
+            });
+          }
+          continue;
+        }
 
         const previousRunStatus = run.status;
         const cancellationWon = Boolean(run.cancelRequestedAt);
@@ -2002,6 +2039,95 @@ export class AriJsonStore {
     return this.mutate((data) => {
       const run = required(data.runs.find((item) => item.id === id), "Run", id);
       Object.assign(run, patch, { updatedAt: isoNow() });
+      return run;
+    });
+  }
+
+  async reserveWorkClarificationAnswer(
+    input: ReserveWorkClarificationAnswerInput,
+  ): Promise<WorkRun> {
+    return this.mutate((data) => {
+      const run = required(data.runs.find((item) => item.id === input.runId), "Run", input.runId);
+      const clarification = pendingWorkClarification(run.metadata);
+      if (
+        run.status !== "planning" ||
+        !clarification ||
+        clarification.gateId !== input.gateId ||
+        clarification.requestHash !== input.requestHash ||
+        clarification.version !== input.expectedVersion ||
+        clarification.state !== "open"
+      ) {
+        throw new StoreConflictError("The clarification response is stale or already reserved.");
+      }
+      if (!/^[a-f0-9]{64}$/u.test(input.answerHash)) {
+        throw new StoreConflictError("The clarification answer commitment is invalid.");
+      }
+      const now = isoNow();
+      run.metadata = withPendingWorkClarification(run.metadata, {
+        ...clarification,
+        state: "answering",
+        version: clarification.version + 1,
+        answerHash: input.answerHash,
+        reservedAt: now,
+      });
+      run.updatedAt = now;
+      return run;
+    });
+  }
+
+  async reopenWorkClarification(input: {
+    runId: string;
+    gateId: string;
+    expectedVersion: number;
+  }): Promise<WorkRun> {
+    return this.mutate((data) => {
+      const run = required(data.runs.find((item) => item.id === input.runId), "Run", input.runId);
+      const clarification = pendingWorkClarification(run.metadata);
+      if (
+        run.status !== "planning" ||
+        !clarification ||
+        clarification.gateId !== input.gateId ||
+        clarification.version !== input.expectedVersion ||
+        clarification.state !== "answering"
+      ) {
+        throw new StoreConflictError("The clarification reservation is no longer current.");
+      }
+      const reopened = {
+        ...clarification,
+        state: "open" as const,
+        version: clarification.version + 1,
+      };
+      delete reopened.answerHash;
+      delete reopened.reservedAt;
+      run.metadata = withPendingWorkClarification(run.metadata, reopened);
+      run.updatedAt = isoNow();
+      return run;
+    });
+  }
+
+  async settleWorkClarification(input: {
+    runId: string;
+    gateId: string;
+    expectedVersion: number;
+    patch: RunUpdate;
+  }): Promise<WorkRun> {
+    return this.mutate((data) => {
+      const run = required(data.runs.find((item) => item.id === input.runId), "Run", input.runId);
+      const clarification = pendingWorkClarification(run.metadata);
+      if (
+        run.status !== "planning" ||
+        !clarification ||
+        clarification.gateId !== input.gateId ||
+        clarification.version !== input.expectedVersion ||
+        clarification.state !== "answering"
+      ) {
+        throw new StoreConflictError("The clarification reservation is no longer current.");
+      }
+      const metadata = withoutPendingWorkClarification(input.patch.metadata ?? run.metadata);
+      Object.assign(run, input.patch, {
+        ...(metadata ? { metadata } : { metadata: undefined }),
+        updatedAt: isoNow(),
+      });
       return run;
     });
   }

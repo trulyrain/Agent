@@ -20,6 +20,7 @@ import type {
 } from "../core/types";
 
 import { hashReadOnlyChatRuntimePolicy } from "./agent-host/runtime-policy";
+import { pendingWorkClarification } from "./work-clarification";
 
 export class StoreConflictError extends Error {
   constructor(message: string) {
@@ -163,6 +164,11 @@ export function validateAriStoreData(value: unknown): asserts value is AriStoreD
     if (runIds.has(run.id as string)) throw new StoreCorruptError("Duplicate run ID.");
     if (!executionSnapshotSchema.safeParse(run.executionSnapshot).success) {
       throw new StoreCorruptError("Run execution snapshot is invalid.");
+    }
+    try {
+      pendingWorkClarification((item as AriStoreData["runs"][number]).metadata);
+    } catch (cause) {
+      throw new StoreCorruptError("Run clarification metadata is invalid.", cause);
     }
     runIds.add(run.id as string);
   }

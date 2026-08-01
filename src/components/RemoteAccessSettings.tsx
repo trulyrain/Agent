@@ -3,6 +3,7 @@
 import {
   Ban,
   CheckCircle2,
+  Copy,
   Fingerprint,
   KeyRound,
   Laptop,
@@ -30,9 +31,9 @@ type DeviceInventoryResponse = {
   remoteAccess: {
     schemaVersion: 1;
     activation: {
-      state: "loopback_ready";
-      reasonCode: "remote_bind_disabled";
-      remoteBindEnabled: false;
+      state: "loopback_ready" | "bounded_canary";
+      reasonCode: "remote_bind_disabled" | "bounded_canary_active";
+      remoteBindEnabled: boolean;
     };
     devices: DeviceRecord[];
   };
@@ -126,6 +127,10 @@ export function RemoteAccessSettings() {
   const [localCredential, setLocalCredential] =
     useState<LocalCredentialReference>();
   const [browserSessionActive, setBrowserSessionActive] = useState(false);
+  const [pairingInvitation, setPairingInvitation] = useState<{
+    url: string;
+    expiresAt: string;
+  }>();
 
   const inspectBrowserSession = useCallback(async () => {
     try {
@@ -426,6 +431,26 @@ export function RemoteAccessSettings() {
     }
   }
 
+  async function createMobileInvitation() {
+    setCeremony("pairing");
+    setError(undefined);
+    try {
+      const result = await requestJson<{
+        pairingInvitation: { url: string; expiresAt: string };
+      }>("/api/remote-access/pairing/invitations", {
+        method: "POST",
+        body: "{}",
+      });
+      setPairingInvitation(result.pairingInvitation);
+      await navigator.clipboard.writeText(result.pairingInvitation.url);
+      setMessage("5분 동안 한 번만 사용할 수 있는 모바일 연결 링크를 복사했습니다.");
+    } catch (nextError) {
+      setError(ceremonyError(nextError, "모바일 연결 링크를 만들지 못했습니다."));
+    } finally {
+      setCeremony(undefined);
+    }
+  }
+
   return (
     <section className="remote-settings" aria-labelledby="remote-settings-title">
       <div className="remote-settings-hero">
@@ -448,6 +473,15 @@ export function RemoteAccessSettings() {
               className={loading ? "spinning" : undefined}
             />
             {loading ? "확인 중…" : "새로고침"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void createMobileInvitation()}
+            disabled={ceremony !== undefined}
+            title="bounded remote canary가 활성화된 경우에만 생성됩니다."
+          >
+            <Copy aria-hidden="true" />
+            모바일 연결 링크
           </button>
           <button
             type="button"
@@ -482,6 +516,16 @@ export function RemoteAccessSettings() {
         </div>
       </div>
 
+      {pairingInvitation && (
+        <div className="remote-feedback success" role="status">
+          <KeyRound aria-hidden="true" />
+          <span>
+            모바일에서 복사한 링크를 여세요. 링크는 {formatDate(pairingInvitation.expiresAt)}까지
+            한 번만 유효하며 페이지가 열리면 주소에서 즉시 제거됩니다.
+          </span>
+        </div>
+      )}
+
       <div className="remote-security-strip">
         <StatusItem
           icon={ShieldCheck}
@@ -492,8 +536,8 @@ export function RemoteAccessSettings() {
         <StatusItem
           icon={WifiOff}
           label="원격 포트"
-          value="비활성"
-          tone="blocked"
+          value={inventory?.activation.remoteBindEnabled ? "제한 canary" : "비활성"}
+          tone={inventory?.activation.remoteBindEnabled ? "ready" : "blocked"}
         />
         <StatusItem
           icon={Fingerprint}
@@ -510,9 +554,11 @@ export function RemoteAccessSettings() {
       >
         <ShieldAlert aria-hidden="true" />
         <span>
-          <strong>이 PC의 loopback에서 Passkey 등록과 로그인 시험이 가능합니다.</strong>
+          <strong>{inventory?.activation.remoteBindEnabled
+            ? "TLS와 private overlay로 제한된 canary listener가 활성화되었습니다."
+            : "이 PC의 loopback에서 Passkey 등록과 로그인 시험이 가능합니다."}</strong>
           challenge·origin·RP ID·UV·ES256 서명·CSRF·세션 회전을 Host가
-          검증합니다. TLS/private overlay와 원격 bind는 아직 비활성입니다.
+          검증합니다. 원격 listener는 최대 1시간의 명시적 canary 승인에서만 열립니다.
         </span>
       </div>
 

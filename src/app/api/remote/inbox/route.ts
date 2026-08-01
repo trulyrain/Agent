@@ -20,6 +20,13 @@ export async function GET(request: Request) {
             .filter((run) => run.status === "awaiting_approval")
             .slice(0, 50)
             .map(toRemoteRunSummary),
+          questions: runs
+            .filter((run) =>
+              run.status === "planning" &&
+              toRemoteRunSummary(run).clarification?.state === "open"
+            )
+            .slice(0, 50)
+            .map(toRemoteRunSummary),
         },
       },
       { headers: { "cache-control": "no-store" } },

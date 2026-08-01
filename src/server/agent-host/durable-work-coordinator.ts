@@ -53,6 +53,12 @@ export interface DurablePlanInput {
   proposedByAgentId?: string;
 }
 
+export interface DurableClarificationInput {
+  runId: string;
+  gateId: string;
+  requestHash: string;
+}
+
 /**
  * Bridges the Web Work projection to Agent Host's durable v8 journal.
  *
@@ -174,6 +180,36 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
         timestamp: new Date().toISOString(),
       },
       `plan-approve:${runId}:1`,
+    );
+  }
+
+  async openClarification(input: DurableClarificationInput): Promise<void> {
+    await this.command(
+      {
+        kind: "gate.open",
+        gateId: input.gateId,
+        runId: input.runId,
+        planRevision: 1,
+        gateKind: "clarification",
+        requestHash: input.requestHash,
+        timestamp: new Date().toISOString(),
+      },
+      `clarification-open:${input.runId}:${input.gateId}`,
+    );
+  }
+
+  async resolveClarification(input: DurableClarificationInput & {
+    answerHash: string;
+  }): Promise<void> {
+    await this.command(
+      {
+        kind: "gate.resolve",
+        gateId: input.gateId,
+        resolutionHash: input.answerHash,
+        accepted: true,
+        timestamp: new Date().toISOString(),
+      },
+      `clarification-resolve:${input.runId}:${input.gateId}:${input.answerHash}`,
     );
   }
 

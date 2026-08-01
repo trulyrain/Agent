@@ -6,7 +6,7 @@ import {
   remoteAccessToken,
   remoteTokenHash,
 } from "@/server/remote-session-security";
-import { assertLoopbackSameOrigin } from "@/server/request-security";
+import { assertRemoteSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   try {
-    assertLoopbackSameOrigin(request);
+    assertRemoteSameOrigin(request);
     const tokenHash = remoteTokenHash(remoteAccessToken(request));
     await ariRuntime.initialize();
     const result = await requireAgentHostClient().inspectRemoteSession({

@@ -9,6 +9,7 @@ import {
   GitPullRequest,
   Inbox,
   LoaderCircle,
+  MessageSquareText,
   RotateCw,
   ShieldCheck,
   X,
@@ -23,12 +24,17 @@ export type AgentInboxItem = {
   projectName: string;
   title: string;
   detail: string;
-  kind: "approval" | "review" | "error" | "completed";
+  kind: "question" | "approval" | "review" | "error" | "completed";
   createdAt: string;
   busy?: boolean;
 };
 
 const kindMeta = {
+  question: {
+    label: "답변 필요",
+    icon: MessageSquareText,
+    description: "Ari가 실행 계획을 완성할 수 있도록 범위를 알려주세요.",
+  },
   approval: {
     label: "승인 필요",
     icon: ShieldCheck,
@@ -102,7 +108,7 @@ export function AgentInboxPanel({
           <span>조치 필요</span>
         </div>
         <p>
-          승인·오류·검토 항목만 우선 표시합니다. 항목을 열면 원래 프로젝트와
+          질문·승인·오류·검토 항목을 우선 표시합니다. 항목을 열면 원래 프로젝트와
           대화의 Run으로 이동합니다.
         </p>
       </div>
@@ -175,6 +181,7 @@ export function AgentInboxPanel({
         )}
       </div>
       <footer className="inbox-legend" aria-label="Inbox 상태 설명">
+        <span><MessageSquareText size={12} /> 질문</span>
         <span><ShieldCheck size={12} /> 승인</span>
         <span><GitPullRequest size={12} /> 검토</span>
         <span><XCircle size={12} /> 오류</span>

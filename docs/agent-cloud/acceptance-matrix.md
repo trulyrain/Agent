@@ -241,6 +241,26 @@ unsafe path·head drift·base ancestry·Run ownership 불일치는 fail closed�
 답변, mobile UI, WebSocket revoke와 실제 TLS/private remote canary가 없으므로
 AC07-01~04 전체 완료 판정은 변경하지 않는다.
 
+### AC-07 Final 후보 판정
+
+2026-08-01 기준 clarification 답변의 비저장 경계, 인증 WebSocket의 epoch 재검증과
+revoke close, mobile PWA, private TLS/overlay startup gate 및 one-shot pairing
+invitation까지 코드 기준선에 연결했다. 격리 통합 테스트와 mock WebAuthn 기반
+desktop/tablet/360px PWA E2E에서 다음을 확인했다.
+
+- 미인증·폐기·권한 누락 요청은 projection과 Store mutation 전에 거절
+- 질문 답변 원문은 durable store와 browser 응답에 남지 않음
+- synthetic revoke 뒤 WebSocket close code `4001`
+- 질문 답변, R1 승인·거절, Run/diff/artifact metadata 조회
+- serious/critical accessibility violation과 horizontal overflow 0
+- remote listener 기본 비활성, public CIDR·HTTP·인증서 불일치·장시간 canary 거절
+
+AC07-03의 강제 원격 제한과 AC07-04의 UI 기능은 자동화 기준선을 충족한다.
+그러나 AC07-01/02/04의 최종 운영 판정에는 실제 Windows Hello 등록, 별도 모바일
+장치의 사설 TLS 접속, revoke 뒤 실제 token/WebSocket 차단과 canary 만료 후 listener
+종료 증거가 필요하다. 이 외부 canary 전에는 표 전체를 완료로 표시하지 않고
+`remote bind 비활성`을 기본값으로 유지한다.
+
 ## 공통 보안 기준
 
 다음은 모든 단계의 상시 Critical 조건이다.

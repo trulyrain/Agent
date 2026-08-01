@@ -4,7 +4,7 @@
   "private": true,
   "description": "A local-first, multi-model personal agent with Chat and Work modes.",
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/ari-web-server.mjs --dev",
     "dev:agent-cloud": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-agent-cloud.ps1 -EnableCodexRuntime -EnableGitRuntime",
     "dev:agent-cloud:codex": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-agent-cloud.ps1 -EnableCodexRuntime",
     "dev:agent-cloud:forge": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-agent-cloud.ps1 -EnableForgeRuntime",
@@ -23,7 +23,8 @@
     "rollback:agent-host:v8": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v8.ps1",
     "upgrade:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade-agent-host-schema-v9.ps1",
     "rollback:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v9.ps1",
-    "start": "next start -H 127.0.0.1",
+    "start": "node scripts/ari-web-server.mjs --hostname 127.0.0.1",
+    "start:remote-canary": "node scripts/ari-web-server.mjs",
     "start:agent-host": "npm run build:agent-host && node .ari-build/agent-host/main.js",
     "lint": "eslint . --cache --cache-location .cache/eslint --cache-strategy content",
     "lint:full": "eslint . --no-cache",
@@ -62,7 +63,7 @@
     "test:e2e:report": "playwright show-report",
     "check:secrets": "node scripts/check-secrets.mjs",
     "check:fast": "node scripts/run-fast-check.mjs",
-    "check:ac07c": "npm run check:fast && npm run test:e2e:fast -- tests/e2e/remote-access-settings.spec.ts",
+    "check:ac07c": "npm run check:fast && npm run test:e2e:fast -- tests/e2e/remote-access-settings.spec.ts tests/e2e/remote-pwa.spec.ts",
     "check": "npm run check:secrets && npm run typecheck && npm run build:agent-host && npm run lint:full && npm test && npm run build && npm run test:agent-host:restart"
   },
   "engines": {

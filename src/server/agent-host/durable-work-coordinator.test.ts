@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentHostDatabase } from "@/agent-host/database";
+import type { OrchestrationHostCommand } from "@/agent-host/orchestration/orchestration-host-protocol";
 import { AgentHostServer } from "@/agent-host/server";
 import type {
   ModelResponse,
@@ -39,6 +40,40 @@ afterEach(async () => {
 });
 
 describe("Web Work to durable Agent Host integration", () => {
+  it("opens and resolves a hash-only clarification gate", async () => {
+    const commands: Array<Record<string, unknown>> = [];
+    const coordinator = new AgentHostDurableWorkCoordinator({
+      orchestrationCommand: async (command: OrchestrationHostCommand) => {
+        commands.push(command as unknown as Record<string, unknown>);
+        return {};
+      },
+      orchestrationSnapshot: async () => ({}),
+    } as unknown as AgentHostClient);
+    await coordinator.openClarification({
+      runId: "run-clarification",
+      gateId: "gate-clarification",
+      requestHash: "a".repeat(64),
+    });
+    await coordinator.resolveClarification({
+      runId: "run-clarification",
+      gateId: "gate-clarification",
+      requestHash: "a".repeat(64),
+      answerHash: "b".repeat(64),
+    });
+    expect(commands).toEqual([
+      expect.objectContaining({
+        kind: "gate.open",
+        gateKind: "clarification",
+        requestHash: "a".repeat(64),
+      }),
+      expect.objectContaining({
+        kind: "gate.resolve",
+        resolutionHash: "b".repeat(64),
+      }),
+    ]);
+    expect(JSON.stringify(commands)).not.toContain("clarificationAnswer");
+  });
+
   it("persists exact specialist dispatches, usage and history across a real Host restart", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ari-web-host-work-"));
     roots.push(root);

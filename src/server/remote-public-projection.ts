@@ -1,8 +1,10 @@
 import type { RunEvent, RunTask, WorkRun } from "@/core/types";
 
 import { toPublicRunTask } from "./public-projection";
+import { pendingWorkClarification } from "./work-clarification";
 
 export function toRemoteRunSummary(run: WorkRun) {
+  const clarification = pendingWorkClarification(run.metadata);
   return {
     schemaVersion: 1 as const,
     runId: run.id,
@@ -13,6 +15,18 @@ export function toRemoteRunSummary(run: WorkRun) {
     approvalRequired: run.approvalRequired,
     approvalPending: run.status === "awaiting_approval",
     ...(run.plan ? { planSummary: run.plan.summary } : {}),
+    ...(clarification
+      ? {
+          clarification: {
+            gateId: clarification.gateId,
+            requestHash: clarification.requestHash,
+            question: clarification.question,
+            state: clarification.state,
+            version: clarification.version,
+            createdAt: clarification.createdAt,
+          },
+        }
+      : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     ...(run.startedAt ? { startedAt: run.startedAt } : {}),
