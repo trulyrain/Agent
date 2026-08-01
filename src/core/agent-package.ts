@@ -203,6 +203,29 @@ export const agentPackageManifestSchema = z
 
 export type AgentPackageManifest = z.infer<typeof agentPackageManifestSchema>;
 
+/**
+ * Returns the semantic bytes covered by source.digestSha256. The digest and
+ * archive signature are deliberately excluded so the package hash is not
+ * circular. File entries are sorted to make independently produced bundles
+ * byte-for-byte reproducible.
+ */
+export function canonicalAgentPackagePayload(
+  manifest: AgentPackageManifest,
+): string {
+  return stableJson({
+    schemaVersion: manifest.schemaVersion,
+    packageId: manifest.packageId,
+    version: manifest.version,
+    displayName: manifest.displayName,
+    publisher: manifest.publisher,
+    sourceKind: manifest.source.kind,
+    agent: manifest.agent,
+    files: [...manifest.files].sort((left, right) =>
+      left.path.localeCompare(right.path, "en"),
+    ),
+  });
+}
+
 export interface AgentPackageReviewPolicy {
   allowUnsignedLocal: boolean;
   verifiedSigningKeyIds: readonly string[];
@@ -433,4 +456,19 @@ function minimumDeclaredRisk(
     return "R1";
   }
   return "R0";
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right, "en"));
+    return `{${entries
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
 }

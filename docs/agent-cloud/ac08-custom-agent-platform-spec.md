@@ -1,6 +1,6 @@
 # AC-08 Custom Agent Platform 실행 규격
 
-상태: **AC-08A package manifest·정책 review 구현, 설치·publish·dispatch 비활성**
+상태: **AC-08B content-addressed bundle staging 구현, publish·dispatch 비활성**
 
 기준일: 2026-08-02
 
@@ -42,8 +42,9 @@ AC-08A manifest + policy review
 
 절대경로, `..`, backslash, control character, 중복 경로, 64 MiB 초과 inventory,
 instruction hash drift와 schema 밖 credential 필드는 parsing 단계에서 거절한다.
-현재 API는 JSON으로 정규화된 manifest만 받는다. `agent.yaml` archive 해제와 YAML
-parser는 AC-08B의 bounded staging 뒤에 추가하며 이번 단계에는 새 dependency를
+review API는 JSON으로 정규화된 manifest만 받는다. staging API도 archive를 직접
+해제하지 않고 정규화된 JSON bundle과 canonical base64 file bytes만 받는다. 따라서
+archive parser 취약점과 zip bomb 경계를 현재 신뢰영역에 들이지 않으며 새 dependency를
 도입하지 않는다.
 
 ## 4. 서버 소유 review 정책
@@ -68,21 +69,44 @@ no-store read-only API다. browser가 grant policy를 보내지 못하고 서버
 `dispatchAuthorized`는 `false`다. AC-08C에서 exact package digest와 Agent revision,
 evaluation result, 사용자 승인을 결합하기 전에는 실행할 수 없다.
 
-## 5. 현재 검증
+## 5. AC-08B staging 계약
+
+`POST /api/agent-studio/packages/stage`는 loopback same-origin 전용, 8 MiB 제한,
+no-store API다. 먼저 전체 bundle을 메모리에서 schema/policy 검증한 다음 모든 실제
+file의 canonical base64, strict UTF-8, byte count와 SHA-256을 inventory와 대조한다.
+manifest의 source digest는 digest/signature를 제외한 canonical semantic payload로
+재계산한다.
+
+credential 형태가 감지된 file, 누락·추가·중복 file, hash/byte drift와 비정상 UTF-8은
+저장 경계를 만들기 전에 거절한다. 성공한 bytes만
+`storage/agent-packages/blobs/sha256/...` 아래 content-addressed immutable blob으로
+기록한다. receipt는 path/hash/byte/blob reference만 포함하고 file content나 secret
+purpose를 포함하지 않는다. 같은 digest의 재시도와 재시작은 기존 blob을 다시 hash
+검증한 뒤 동일 receipt를 반환한다.
+
+이 storage는 비권위적 staging cache다. Registry, AgentDefinition, Run과 dispatch는
+변경하지 않으며 모든 receipt의 `dispatchAuthorized`는 false다. authoritative publish
+catalog는 AC-08C에서 Agent Host sole-writer 경계로 추가한다.
+
+## 6. 현재 검증
 
 - bounded local manifest staging review와 content-free projection
 - 미승인 Tool/Runtime/secret/network/workspace/R3 요청 뒤 실행 함수 호출 0
 - 미검증 Ed25519 key 차단과 검증 key ID 정책
 - traversal, duplicate inventory, instruction hash drift 거절
 - credential-shaped field, malformed origin, hostile origin, malformed JSON과 oversized body 거절
+- content-addressed blob과 restart/idempotent receipt
+- 실제 file의 missing/extra/hash/byte/base64/UTF-8/credential-like 입력 선행 차단
+- immutable blob 변조 시 fail closed
 
 집중 명령:
 
 ```text
 npx vitest run src/core/agent-package.test.ts \
+  src/server/agent-studio/bundle-store.test.ts \
   src/app/api/agent-studio/agent-package-routes.test.ts
 
-2 files / 9 tests passed
+3 files / 19 tests passed
 ```
 
 전체 저장소 게이트도 통과했다.
@@ -96,9 +120,9 @@ Next.js production build passed
 Gateway restart: protocol 3 / schema 9, Host identity·PID·lease stable
 ```
 
-## 6. 미완료와 다음 묶음
+## 7. 미완료와 다음 묶음
 
-- archive/file content를 아직 받거나 저장하지 않는다.
+- arbitrary archive/YAML을 직접 받거나 해제하지 않는다.
 - signature bytes를 cryptographically verify하지 않는다.
 - package를 AgentDefinition revision으로 publish하지 않는다.
 - evaluation/canary를 실행하지 않는다.
@@ -109,7 +133,7 @@ Gateway restart: protocol 3 / schema 9, Host identity·PID·lease stable
 publish acceptance는 미완료다. AC08-02도 package 입력 경계의 선행 부정 근거일 뿐,
 실제 dispatch 결합 전에는 완료로 표시하지 않는다.
 
-다음 AC-08B는 임시 격리 디렉터리에서 archive size/count/path를 먼저 검사하고,
-content-addressed blob을 만든 뒤 manifest inventory와 실제 bytes를 대조한다. 실패한
-staging은 Registry를 변경하지 않으며 source, log와 browser에 private content나
-secret을 남기지 않는다.
+다음 AC-08C는 authoritative immutable package catalog를 Agent Host에 추가하고
+publish/default promotion/rollback을 사용자 승인 및 evaluation gate와 결합한다. 신규
+Run은 선택 시점의 exact package digest와 AgentDefinition revision을 snapshot으로
+고정하고 기존 Run은 default 변경의 영향을 받지 않아야 한다.

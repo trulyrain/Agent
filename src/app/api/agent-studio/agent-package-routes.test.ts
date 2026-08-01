@@ -3,12 +3,18 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentPackageManifest } from "@/core/agent-package";
 
 const runtime = vi.hoisted(() => ({ initialize: vi.fn() }));
+const packageStore = vi.hoisted(() => ({ stage: vi.fn() }));
 
 vi.mock("@/server/runtime", () => ({
   ariRuntime: { initialize: runtime.initialize },
 }));
 
+vi.mock("@/server/agent-studio/bundle-store", () => ({
+  createAgentPackageBundleStore: () => packageStore,
+}));
+
 import { POST as reviewPackage } from "./packages/review/route";
+import { POST as stagePackage } from "./packages/stage/route";
 
 const HASH = "a".repeat(64);
 
@@ -62,6 +68,55 @@ describe("AC-08 loopback Agent package review route", () => {
       loopbackRequest(manifest(), false, { "content-length": "262145" }),
     );
     expect(oversized.status).toBe(400);
+  });
+});
+
+describe("AC-08B loopback Agent package staging route", () => {
+  it("returns only the immutable receipt with no-store", async () => {
+    packageStore.stage.mockResolvedValueOnce({
+      schemaVersion: 1,
+      bundleId: `sha256:${HASH}`,
+      packageId: "ari.research",
+      version: "1.0.0",
+      digestSha256: HASH,
+      fileCount: 1,
+      totalBytes: 4,
+      files: [{
+        path: "instructions.md",
+        sha256: HASH,
+        byteCount: 4,
+        blobRef: `blobs/sha256/aa/${HASH}`,
+      }],
+      stagedAt: "2026-08-02T00:00:00.000Z",
+      dispatchAuthorized: false,
+    });
+    const response = await stagePackage(loopbackRequest({ manifest: manifest(), files: [] }));
+    expect(response.status).toBe(201);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const text = await response.text();
+    expect(text).toContain("dispatchAuthorized");
+    expect(text).not.toContain("contentBase64");
+  });
+
+  it("rejects hostile origins and oversized declarations before staging", async () => {
+    const hostile = await stagePackage(
+      new Request("http://127.0.0.1:3100/api/agent-studio/packages/stage", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:3100",
+          origin: "https://attacker.example",
+          "sec-fetch-site": "cross-site",
+          "content-type": "application/json",
+        },
+        body: "{}",
+      }),
+    );
+    expect(hostile.status).toBe(409);
+    const oversized = await stagePackage(
+      loopbackRequest({}, false, { "content-length": String(8 * 1024 * 1024 + 1) }),
+    );
+    expect(oversized.status).toBe(400);
+    expect(packageStore.stage).toHaveBeenCalledTimes(1);
   });
 });
 
