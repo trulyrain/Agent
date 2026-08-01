@@ -34,6 +34,7 @@ type DeviceInventoryResponse = {
       state: "loopback_ready" | "bounded_canary";
       reasonCode: "remote_bind_disabled" | "bounded_canary_active";
       remoteBindEnabled: boolean;
+      canaryExpiresAt?: string;
     };
     devices: DeviceRecord[];
   };
@@ -555,7 +556,11 @@ export function RemoteAccessSettings() {
         <ShieldAlert aria-hidden="true" />
         <span>
           <strong>{inventory?.activation.remoteBindEnabled
-            ? "TLS와 private overlay로 제한된 canary listener가 활성화되었습니다."
+            ? `TLS와 private overlay로 제한된 canary listener가 ${
+                inventory.activation.canaryExpiresAt
+                  ? `${formatDate(inventory.activation.canaryExpiresAt)}까지 `
+                  : ""
+              }활성화되었습니다.`
             : "이 PC의 loopback에서 Passkey 등록과 로그인 시험이 가능합니다."}</strong>
           challenge·origin·RP ID·UV·ES256 서명·CSRF·세션 회전을 Host가
           검증합니다. 원격 listener는 최대 1시간의 명시적 canary 승인에서만 열립니다.

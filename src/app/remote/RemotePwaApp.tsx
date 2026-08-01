@@ -87,6 +87,7 @@ export function RemotePwaApp() {
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string>();
   const [pairingInvitation, setPairingInvitation] = useState<string>();
+  const [transport, setTransport] = useState<"loopback" | "remote">();
   const selectedRunIdRef = useRef<string | undefined>(undefined);
 
   const inspectSession = useCallback(async () => {
@@ -132,6 +133,12 @@ export function RemotePwaApp() {
   }, []);
 
   useEffect(() => {
+    const hostname = location.hostname.toLowerCase();
+    queueMicrotask(() => setTransport(
+      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
+        ? "loopback"
+        : "remote",
+    ));
     const invitation = new URLSearchParams(location.hash.slice(1)).get("pair");
     if (invitation) {
       queueMicrotask(() => setPairingInvitation(invitation));
@@ -181,7 +188,10 @@ export function RemotePwaApp() {
       setConnected(false);
       if (event.code === 4001) {
         setAuthenticated(false);
-        setError("세션이 만료되었거나 이 장치의 권한이 폐기되었습니다.");
+        setError(
+          `세션이 만료되었거나 이 장치의 권한이 폐기되었습니다. ` +
+            `(WebSocket 4001 · ${new Date().toLocaleTimeString()})`,
+        );
       }
     });
     return () => socket.close(1000, "view closed");
@@ -348,7 +358,7 @@ export function RemotePwaApp() {
               이 장치 연결
             </button>
           )}
-          <small><ShieldCheck /> 원격 bind는 보안 canary 승인 전까지 비활성입니다.</small>
+          <small><ShieldCheck /> {remoteBoundaryLabel(transport)}</small>
         </section>
       </main>
     );
@@ -421,6 +431,12 @@ export function RemotePwaApp() {
 
 function Connection({ connected }: { connected: boolean }) {
   return <span className={`${styles.connection} ${connected ? styles.online : ""}`}>{connected ? <Wifi /> : <WifiOff />}{connected ? "실시간" : "재연결 중"}</span>;
+}
+
+function remoteBoundaryLabel(transport: "loopback" | "remote" | undefined) {
+  if (transport === "loopback") return "원격 bind는 보안 canary 승인 전까지 비활성입니다.";
+  if (transport === "remote") return "사설 TLS canary와 Passkey 경계로 보호됩니다.";
+  return "Passkey와 최소 권한 원격 경계로 보호됩니다.";
 }
 
 async function requestJson<T = unknown>(url: string, init?: RequestInit): Promise<T> {

@@ -42,6 +42,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-07C2 인증된 원격 Run 투영 보고서](./ac07c2-authenticated-run-projection-report.md): Host 권한 판정, Inbox/Run/R1 승인과 artifact metadata의 loopback 최소 투영
 - [AC-07C3a Host-owned diff 투영 보고서](./ac07c3a-host-owned-diff-report.md): exact Run/Task/Attempt/workspace provenance와 content-free Git numstat projection
 - [AC-07 최종 구현 보고서](./ac07-final-report.md): clarification, authenticated WebSocket revoke, mobile PWA, private TLS/overlay gate와 실제 canary 보류 경계
+- [AC-07 실제 원격 canary 실행서](./ac07-remote-canary-runbook.md): 비밀 비노출 preflight, 단일 Host/Web launcher, 모바일 검증과 revoke evidence 절차
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계

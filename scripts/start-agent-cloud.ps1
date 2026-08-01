@@ -18,7 +18,9 @@ param(
 
     [switch]$EnableForgeRuntime,
 
-    [switch]$EnableForgeGitPush
+    [switch]$EnableForgeGitPush,
+
+    [string]$RemoteHostname = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -242,6 +244,40 @@ function Test-AgentHostWriterMarkerReleased {
 if ($Port -eq $AgentHostPort) {
     throw "Ari Web and Agent Host must use different loopback ports."
 }
+$remoteCanaryRequested = -not [string]::IsNullOrWhiteSpace($RemoteHostname)
+$remoteAdminPort = 0
+if ($remoteCanaryRequested) {
+    if (
+        $RemoteHostname -eq "127.0.0.1" -or
+        $RemoteHostname -eq "localhost" -or
+        $RemoteHostname -eq "::1"
+    ) {
+        throw "RemoteHostname must be a non-loopback private overlay IPv4 address."
+    }
+    $remoteAdminPortText = if (
+        [string]::IsNullOrWhiteSpace($env:ARI_REMOTE_ADMIN_PORT)
+    ) {
+        "3101"
+    }
+    else {
+        $env:ARI_REMOTE_ADMIN_PORT
+    }
+    if (
+        -not [int]::TryParse($remoteAdminPortText, [ref]$remoteAdminPort) -or
+        $remoteAdminPort -lt 1 -or
+        $remoteAdminPort -gt 65535 -or
+        $remoteAdminPort -eq $Port -or
+        $remoteAdminPort -eq $AgentHostPort
+    ) {
+        throw "The AC-07 loopback remote-admin port is invalid or conflicts with another Ari port."
+    }
+    & node (Join-Path $PSScriptRoot "preflight-ac07-remote-canary.mjs") `
+        --hostname $RemoteHostname `
+        --port $Port
+    if ($LASTEXITCODE -ne 0) {
+        throw "AC-07 remote canary preflight failed. No listener was opened."
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($AriDataDir)) {
     $AriDataDir = if ([string]::IsNullOrWhiteSpace($env:ARI_DATA_DIR)) {
@@ -311,6 +347,11 @@ if ($gitRuntimeLaunchRequested) {
 
 Assert-LoopbackPortFree -CandidatePort $Port -Label "Ari Web"
 Assert-LoopbackPortFree -CandidatePort $AgentHostPort -Label "Agent Host"
+if ($remoteCanaryRequested) {
+    Assert-LoopbackPortFree `
+        -CandidatePort $remoteAdminPort `
+        -Label "Ari remote admin"
+}
 
 $tokenBytes = New-Object byte[] 48
 $tokenGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -412,12 +453,23 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Agent Host build failed with exit code $LASTEXITCODE."
     }
+    if ($remoteCanaryRequested) {
+        & npm.cmd run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Ari production Web build failed with exit code $LASTEXITCODE."
+        }
+    }
 
     # Build time can be long enough for another local process to claim a port.
     # Recheck storage and both ports before the Host can open its durable database.
     Assert-NonReparseDatabasePath -DatabasePath $AgentHostDb
     Assert-LoopbackPortFree -CandidatePort $Port -Label "Ari Web"
     Assert-LoopbackPortFree -CandidatePort $AgentHostPort -Label "Agent Host"
+    if ($remoteCanaryRequested) {
+        Assert-LoopbackPortFree `
+            -CandidatePort $remoteAdminPort `
+            -Label "Ari remote admin"
+    }
 
     Remove-Item -LiteralPath $hostOutput -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $hostError -Force -ErrorAction SilentlyContinue
@@ -463,8 +515,15 @@ try {
 
     Write-Host "Ari Agent Host is ready on 127.0.0.1:$AgentHostPort (PID $($hostProcess.Id))."
     Assert-LoopbackPortFree -CandidatePort $Port -Label "Ari Web"
-    Write-Host "Starting Ari Web Gateway on http://127.0.0.1:$Port"
-    & npm.cmd run dev -- --hostname 127.0.0.1 --port $Port
+    if ($remoteCanaryRequested) {
+        Write-Host "Starting bounded AC-07 remote canary. It will stop at the approved expiry."
+        Write-Host "Loopback administration remains available on http://127.0.0.1:$remoteAdminPort"
+        & npm.cmd run start:remote-canary -- --hostname $RemoteHostname --port $Port
+    }
+    else {
+        Write-Host "Starting Ari Web Gateway on http://127.0.0.1:$Port"
+        & npm.cmd run dev -- --hostname 127.0.0.1 --port $Port
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Ari Web Gateway exited with code $LASTEXITCODE."
     }

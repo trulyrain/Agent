@@ -27,6 +27,12 @@ export async function GET(request: Request) {
               ? "bounded_canary_active"
               : "remote_bind_disabled",
             remoteBindEnabled: remoteActive,
+            ...(remoteActive
+              ? {
+                  canaryExpiresAt:
+                    process.env.ARI_REMOTE_CANARY_EXPIRES_AT,
+                }
+              : {}),
           },
           devices: inventory.devices,
         },

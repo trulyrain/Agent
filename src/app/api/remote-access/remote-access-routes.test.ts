@@ -93,6 +93,44 @@ describe("AC-07 loopback remote access administration routes", () => {
     expect(JSON.stringify(sessionsBody)).not.toMatch(/token|csrf|authEpoch/i);
   });
 
+  it("projects only the bounded canary state and expiry to the loopback administrator", async () => {
+    host.listRemoteDevices.mockResolvedValue({ devices: [] });
+    const names = [
+      "ARI_REMOTE_BIND_ENABLED",
+      "ARI_REMOTE_ORIGIN",
+      "ARI_REMOTE_RP_ID",
+      "ARI_REMOTE_TRUSTED_CIDRS",
+      "ARI_REMOTE_LISTENER_ACTIVE",
+      "ARI_REMOTE_CANARY_EXPIRES_AT",
+    ] as const;
+    const previous = Object.fromEntries(
+      names.map((name) => [name, process.env[name]]),
+    );
+    Object.assign(process.env, {
+      ARI_REMOTE_BIND_ENABLED: "1",
+      ARI_REMOTE_ORIGIN: "https://ari.private.test:3443",
+      ARI_REMOTE_RP_ID: "ari.private.test",
+      ARI_REMOTE_TRUSTED_CIDRS: "10.8.0.0/24",
+      ARI_REMOTE_LISTENER_ACTIVE: "1",
+      ARI_REMOTE_CANARY_EXPIRES_AT: "2026-07-29T08:45:00.000Z",
+    });
+    try {
+      const response = await listDevices(loopbackRequest("/devices"));
+      const body = await response.json();
+      expect(body.remoteAccess.activation).toEqual({
+        state: "bounded_canary",
+        reasonCode: "bounded_canary_active",
+        remoteBindEnabled: true,
+        canaryExpiresAt: "2026-07-29T08:45:00.000Z",
+      });
+    } finally {
+      for (const name of names) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+    }
+  });
+
   it("turns one explicit local confirmation into an exact idempotent Host revoke", async () => {
     host.revokeRemoteDevice.mockResolvedValue({
       device: {

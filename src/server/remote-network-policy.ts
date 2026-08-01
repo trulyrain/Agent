@@ -120,7 +120,14 @@ function exactHttpsOrigin(value: string | undefined) {
   } catch {
     throw new StoreConflictError("The remote HTTPS origin is invalid.");
   }
-  if (parsed.protocol !== "https:" || parsed.origin !== value || parsed.username || parsed.password || parsed.pathname !== "/") {
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.origin !== value ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    isIP(parsed.hostname) !== 0
+  ) {
     throw new StoreConflictError("The remote origin must be an exact HTTPS origin.");
   }
   return parsed.origin;

@@ -29,6 +29,7 @@ describe("AC-07C6 remote listener startup gate", () => {
         ARI_REMOTE_CANARY_MODE: "1",
         ARI_REMOTE_CANARY_EXPIRES_AT: new Date(Date.now() - 1_000).toISOString(),
       },
+      { localAddresses: ["100.70.1.5"] },
     )).toThrow("canary approval");
     expect(() => resolveRemoteBindConfig(
       { hostname: "172.16.1.5", port: 3100 },
@@ -38,6 +39,7 @@ describe("AC-07C6 remote listener startup gate", () => {
         ARI_REMOTE_RP_ID: "ari.private.test",
         ARI_REMOTE_TRUSTED_CIDRS: "172.16.0.0/8",
       },
+      { localAddresses: ["172.16.1.5"] },
     )).toThrow("CIDR list");
     expect(() => resolveRemoteBindConfig(
       { hostname: "100.70.1.5", port: 3100 },
@@ -47,7 +49,38 @@ describe("AC-07C6 remote listener startup gate", () => {
         ARI_REMOTE_RP_ID: "ari.private.test",
         ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
       },
+      { localAddresses: ["100.70.1.5"] },
     )).toThrow("origin port");
+    expect(() => resolveRemoteBindConfig(
+      { hostname: "100.70.1.5", port: 3100 },
+      {
+        ARI_REMOTE_BIND_ENABLED: "1",
+        ARI_REMOTE_ORIGIN: "https://100.70.1.5:3100",
+        ARI_REMOTE_RP_ID: "100.70.1.5",
+        ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
+      },
+      { localAddresses: ["100.70.1.5"] },
+    )).toThrow("exact HTTPS origin");
+    expect(() => resolveRemoteBindConfig(
+      { hostname: "192.168.1.20", port: 3100 },
+      {
+        ARI_REMOTE_BIND_ENABLED: "1",
+        ARI_REMOTE_ORIGIN: "https://ari.private.test:3100",
+        ARI_REMOTE_RP_ID: "ari.private.test",
+        ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
+      },
+      { localAddresses: ["192.168.1.20"] },
+    )).toThrow("inside the trusted overlay");
+    expect(() => resolveRemoteBindConfig(
+      { hostname: "100.70.1.5", port: 3100 },
+      {
+        ARI_REMOTE_BIND_ENABLED: "1",
+        ARI_REMOTE_ORIGIN: "https://ari.private.test:3100",
+        ARI_REMOTE_RP_ID: "ari.private.test",
+        ARI_REMOTE_TRUSTED_CIDRS: "100.64.0.0/10",
+      },
+      { localAddresses: ["100.70.1.6"] },
+    )).toThrow("local network interface");
   });
 
   it("never treats public addresses as part of a private overlay CIDR", () => {

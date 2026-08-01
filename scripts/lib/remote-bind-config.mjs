@@ -4,11 +4,19 @@ import {
   createPrivateKey,
   createPublicKey,
 } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import path from "node:path";
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
+import { fileURLToPath } from "node:url";
 
-export function resolveRemoteBindConfig(options, environment = process.env) {
+export function resolveRemoteBindConfig(
+  options,
+  environment = process.env,
+  system = { localAddresses: localIpv4Addresses() },
+) {
   const loopback = isLoopback(options.hostname);
   if (loopback) {
     return {
@@ -30,6 +38,15 @@ export function resolveRemoteBindConfig(options, environment = process.env) {
     throw new Error("The remote RP ID does not match the HTTPS origin.");
   }
   const trustedCidrs = parseTrustedCidrs(environment.ARI_REMOTE_TRUSTED_CIDRS);
+  if (
+    isIP(options.hostname) !== 4 ||
+    !trustedCidrs.some((cidr) => addressInCidr(options.hostname, cidr))
+  ) {
+    throw new Error("The remote listener must use an IPv4 address inside the trusted overlay CIDRs.");
+  }
+  if (!system.localAddresses?.includes(options.hostname)) {
+    throw new Error("The remote listener address is not assigned to a local network interface.");
+  }
   const adminPort = Number(environment.ARI_REMOTE_ADMIN_PORT ?? 3101);
   if (!Number.isInteger(adminPort) || adminPort < 1 || adminPort > 65_535 || adminPort === options.port) {
     throw new Error("The loopback remote-admin port is invalid.");
@@ -43,10 +60,17 @@ export function resolveRemoteBindConfig(options, environment = process.env) {
   ) {
     throw new Error("A bounded AC-07 remote canary approval is required before remote bind.");
   }
+  (system.assertPrivateKeyAcl ?? assertWindowsPrivateKeyAcl)(environment);
   const certPath = secureFile(environment.ARI_REMOTE_TLS_CERT_PATH, "TLS certificate");
   const keyPath = secureFile(environment.ARI_REMOTE_TLS_KEY_PATH, "TLS private key");
-  const cert = readFileSync(certPath);
-  const key = readFileSync(keyPath);
+  let cert;
+  let key;
+  try {
+    cert = readFileSync(certPath);
+    key = readFileSync(keyPath);
+  } catch {
+    throw new Error("The remote TLS certificate or private key could not be read safely.");
+  }
   const certificate = new X509Certificate(cert);
   const now = Date.now();
   if (Date.parse(certificate.validFrom) > now || Date.parse(certificate.validTo) <= now) {
@@ -116,18 +140,68 @@ const PRIVATE_RANGES = [
 
 function secureFile(value, label) {
   if (!value || !isAbsolute(value)) throw new Error(`${label} path must be absolute.`);
-  const real = realpathSync(value);
-  const stat = lstatSync(value);
+  let real;
+  let stat;
+  try {
+    real = realpathSync(value);
+    stat = lstatSync(value);
+  } catch {
+    throw new Error(`${label} file is unavailable.`);
+  }
   if (!stat.isFile() || stat.isSymbolicLink() || real !== value) {
     throw new Error(`${label} must be a canonical non-link file.`);
   }
   return real;
 }
 
+function assertWindowsPrivateKeyAcl(environment) {
+  if (process.platform !== "win32") {
+    throw new Error("The AC-07 private key ACL verifier is available only on Windows.");
+  }
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  if (!systemRoot) throw new Error("The Windows ACL verifier is unavailable.");
+  const powershell = path.join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  const script = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "assert-ac07-private-key-acl.ps1",
+  );
+  const child = spawnSync(
+    powershell,
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+    {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: {
+        SystemRoot: systemRoot,
+        WINDIR: systemRoot,
+        ARI_REMOTE_TLS_KEY_PATH: environment.ARI_REMOTE_TLS_KEY_PATH ?? "",
+      },
+    },
+  );
+  if (child.status !== 0 || child.error) {
+    throw new Error("The remote TLS private key ACL is not restricted to approved principals.");
+  }
+}
+
 function exactHttpsOrigin(value) {
   if (!value) throw new Error("The remote HTTPS origin is missing.");
   const parsed = new URL(value);
-  if (parsed.protocol !== "https:" || parsed.origin !== value || parsed.pathname !== "/" || parsed.username || parsed.password) {
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.origin !== value ||
+    parsed.pathname !== "/" ||
+    parsed.username ||
+    parsed.password ||
+    isIP(parsed.hostname) !== 0
+  ) {
     throw new Error("The remote origin must be an exact HTTPS origin.");
   }
   return parsed.origin;
@@ -140,6 +214,13 @@ function normalizedAddress(value) {
 
 function isLoopback(value) {
   return value === "127.0.0.1" || value === "::1" || value === "localhost";
+}
+
+function localIpv4Addresses() {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter((entry) => entry?.family === "IPv4" && !entry.internal)
+    .map((entry) => entry.address);
 }
 
 function ipv4(value) {

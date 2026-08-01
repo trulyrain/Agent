@@ -49,14 +49,18 @@ ARI_REMOTE_CANARY_EXPIRES_AT=<future-ISO-time-within-1-hour>
 ARI_REMOTE_ADMIN_PORT=<loopback-only-port>
 ```
 
-그 뒤 `npm run start:remote-canary -- --hostname <private-overlay-ip> --port <tls-port>`를
-사용한다. certificate validity, SAN, key match, CIDR 또는 canary 만료 조건 하나라도
-실패하면 process가 listener를 열기 전에 종료한다.
+먼저 `npm run preflight:ac07:remote-canary -- --hostname <private-overlay-ip>
+--port <tls-port>`로 비밀값을 출력하지 않는 사전점검을 통과한다. 실제 실행은
+`npm run dev:agent-cloud:remote-canary -- -RemoteHostname <private-overlay-ip>
+-Port <tls-port>`를 사용한다. 이 launcher가 Agent Host와 production Web Gateway를
+같은 임시 Host token 경계로 기동하고 종료 시 함께 drain한다. certificate validity,
+SAN, key match, 로컬 interface, CIDR 또는 canary 만료 조건 하나라도 실패하면
+listener를 열기 전에 종료한다.
 
 ## 4. 자동 검증 evidence
 
 - `npm run check`: secret scan, 앱 TypeScript, Agent Host build, 전체 ESLint,
-  Vitest `161 files / 1,234 tests` 통과(의도된 skip 1 file / 1 test), production
+  Vitest `161 files / 1,235 tests` 통과(의도된 skip 1 file / 1 test), production
   Next.js build와 schema v9 Gateway/Host restart 통과
 - clarification/store/orchestrator/public projection/Host coordinator 통합 테스트
 - remote auth/projection/network policy와 startup gate 부정 테스트
