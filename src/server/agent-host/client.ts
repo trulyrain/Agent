@@ -65,6 +65,11 @@ import {
   capabilityToolUpsertParamsSchema,
   type CapabilityPublisherUpsertParams,
   type CapabilityToolUpsertParams,
+  managedToolRuntimeGetParamsSchema,
+  managedToolRuntimeGetResultSchema,
+  managedToolRuntimeMutationResultSchema,
+  managedToolRuntimeUpsertParamsSchema,
+  type ManagedToolRuntimeUpsertParams,
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
   templateRegistryGetParamsSchema,
@@ -560,6 +565,18 @@ export class AgentHostClient {
       input.idempotencyKey,
     );
     return parseHostResult(capabilityRegistryMutationResultSchema, result);
+  }
+
+  async getManagedToolRuntimes() {
+    const input = parseClientInput(managedToolRuntimeGetParamsSchema, {});
+    const result = await this.rpc<unknown>("tool.runtime.get", input);
+    return parseHostResult(managedToolRuntimeGetResultSchema, result);
+  }
+
+  async configureManagedToolRuntime(params: ManagedToolRuntimeUpsertParams) {
+    const input = parseClientInput(managedToolRuntimeUpsertParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.runtime.configure", input, input.idempotencyKey);
+    return parseHostResult(managedToolRuntimeMutationResultSchema, result);
   }
 
   async getCustomAgentTemplates() {

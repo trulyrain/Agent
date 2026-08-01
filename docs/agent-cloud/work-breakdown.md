@@ -379,6 +379,33 @@ state로 소유한다. Project/Agent team template은 적용 전에 모든 packa
 후에도 기존 project와 기존 Run은 변하지 않는다. AC08-01~03은 최종 통과로 판정한다.
 세부 evidence는 [AC-08 최종 구현 보고서](./ac08-final-report.md)를 따른다.
 
+## AC-09 — Managed Tools & Browser Runtime
+
+목표: AC-08에서 승인된 Tool/MCP capability를 Host-owned credential, probe,
+supervised invocation과 managed Browser에 연결한다.
+
+작업:
+
+- exact capability revision에 결합된 managed tool runtime profile
+- set-only credential slot과 bounded partial-health probe
+- MCP stdio/HTTPS supervisor, invocation lease, approval와 output redaction
+- Host-owned Browser session, origin policy와 artifact capture
+- Settings/Workbench 관측 UI와 orchestrator tool loop
+- cancel/restart/crash/idempotency/secret/accessibility 검증
+
+완료 조건: 등록되지 않은 process/origin/credential/workspace 권한은 실행 전에
+차단되고, 실제 invocation이 exact Run/Task/Attempt와 runtime revision에 귀속되며,
+재시작·취소·crash 뒤 중복 실행과 orphan이 없다.
+
+### AC-09A 현재 판정
+
+2026-08-02 기준 별도 Host aggregate와 RPC, loopback same-origin API를 추가했다.
+capability revision/kind/command/origin/R2·R3 정책 drift를 fail closed하며 새 profile은
+항상 `unprobed`, `dispatchReady=false`다. browser projection은 command/origin과
+credential slot ID를 제거한다. 실제 probe/process/network/credential/Tool 호출은
+아직 없으므로 AC-09 전체 완료가 아니다. 세부 계약은
+[AC-09 Managed Tools & Browser Runtime 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
+
 ## 첫 구현 묶음
 
 Phase 1이 닫힌 직후에는 다음 순서만 수행한다.

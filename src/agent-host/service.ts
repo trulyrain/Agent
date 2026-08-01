@@ -71,6 +71,13 @@ import {
 } from "./custom-agent/capability-registry-protocol";
 import { AgentCapabilityRegistryJournal } from "./custom-agent/capability-registry-journal";
 import {
+  managedToolRuntimeGetParamsSchema,
+  managedToolRuntimeGetResultSchema,
+  managedToolRuntimeMutationResultSchema,
+  managedToolRuntimeUpsertParamsSchema,
+} from "./tools/managed-tool-runtime-protocol";
+import { ManagedToolRuntimeJournal } from "./tools/managed-tool-runtime-journal";
+import {
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
   templateRegistryGetParamsSchema,
@@ -215,6 +222,7 @@ export class AgentHostService {
   readonly remoteAuth: RemoteAuthRuntime;
   readonly agentPackages: AgentPackageCatalogJournal;
   readonly agentCapabilities: AgentCapabilityRegistryJournal;
+  readonly managedToolRuntimes: ManagedToolRuntimeJournal;
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   private readonly processId: number;
   private readonly leaseName: string;
@@ -293,6 +301,7 @@ export class AgentHostService {
     this.forgeRuntime = options.forgeRuntime;
     this.agentPackages = new AgentPackageCatalogJournal(database);
     this.agentCapabilities = new AgentCapabilityRegistryJournal(database);
+    this.managedToolRuntimes = new ManagedToolRuntimeJournal(database);
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.runtime = new RuntimeSessionRuntime({
       database,
@@ -951,6 +960,16 @@ export class AgentHostService {
         const input = capabilityToolUpsertParamsSchema.parse(request.params);
         return capabilityRegistryMutationResultSchema.parse(
           this.agentCapabilities.upsertTool(input),
+        );
+      }
+      case "tool.runtime.get": {
+        managedToolRuntimeGetParamsSchema.parse(request.params);
+        return managedToolRuntimeGetResultSchema.parse({ registry: this.managedToolRuntimes.get() });
+      }
+      case "tool.runtime.configure": {
+        const input = managedToolRuntimeUpsertParamsSchema.parse(request.params);
+        return managedToolRuntimeMutationResultSchema.parse(
+          this.managedToolRuntimes.upsert(input, this.agentCapabilities.get()),
         );
       }
       case "agent.template.get": {

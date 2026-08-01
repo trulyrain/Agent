@@ -55,6 +55,10 @@ import {
   capabilityToolUpsertParamsSchema,
 } from "./custom-agent/capability-registry-protocol";
 import {
+  managedToolRuntimeGetParamsSchema,
+  managedToolRuntimeUpsertParamsSchema,
+} from "./tools/managed-tool-runtime-protocol";
+import {
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
   templateRegistryGetParamsSchema,
@@ -92,6 +96,18 @@ export {
   type CapabilityPublisherUpsertParams,
   type CapabilityToolUpsertParams,
 } from "./custom-agent/capability-registry-protocol";
+export {
+  managedToolRuntimeGetParamsSchema,
+  managedToolRuntimeGetResultSchema,
+  managedToolRuntimeMutationResultSchema,
+  managedToolRuntimeProfileSchema,
+  managedToolRuntimeRegistrySchema,
+  managedToolRuntimeSchema,
+  managedToolRuntimeUpsertParamsSchema,
+  type ManagedToolRuntime,
+  type ManagedToolRuntimeRegistry,
+  type ManagedToolRuntimeUpsertParams,
+} from "./tools/managed-tool-runtime-protocol";
 export {
   agentTeamTemplateSchema,
   customAgentTemplateRegistrySchema,
@@ -1105,6 +1121,8 @@ export const rpcMethodSchema = z.enum([
   "agent.capability.get",
   "agent.capability.upsertPublisher",
   "agent.capability.upsertTool",
+  "tool.runtime.get",
+  "tool.runtime.configure",
   "agent.template.get",
   "agent.template.upsertTeam",
   "agent.template.upsertProject",
@@ -1322,6 +1340,10 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return capabilityPublisherUpsertParamsSchema;
     case "agent.capability.upsertTool":
       return capabilityToolUpsertParamsSchema;
+    case "tool.runtime.get":
+      return managedToolRuntimeGetParamsSchema;
+    case "tool.runtime.configure":
+      return managedToolRuntimeUpsertParamsSchema;
     case "agent.template.get":
       return templateRegistryGetParamsSchema;
     case "agent.template.upsertTeam":
@@ -1421,6 +1443,7 @@ function packageMutationMethod(method: RpcMethod): boolean {
     method === "agent.package.setDefault" ||
     method === "agent.capability.upsertPublisher" ||
     method === "agent.capability.upsertTool" ||
+    method === "tool.runtime.configure" ||
     method === "agent.template.upsertTeam" ||
     method === "agent.template.upsertProject";
 }
