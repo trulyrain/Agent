@@ -11,9 +11,10 @@ const repositoryRoot = process.cwd();
 const expectedProtocolVersion = 3;
 const expectedSchemaVersion = 9;
 const hostEntry = path.join(repositoryRoot, ".ari-build", "agent-host", "main.js");
-const gatewayEntry = path.join(repositoryRoot, ".next", "standalone", "server.js");
-if (!existsSync(hostEntry) || !existsSync(gatewayEntry)) {
-  throw new Error("Agent Host and Next standalone builds are required before the restart test.");
+const gatewayEntry = path.join(repositoryRoot, "scripts", "ari-web-server.mjs");
+const nextBuildId = path.join(repositoryRoot, ".next", "BUILD_ID");
+if (!existsSync(hostEntry) || !existsSync(gatewayEntry) || !existsSync(nextBuildId)) {
+  throw new Error("Agent Host and custom Next server builds are required before the restart test.");
 }
 
 const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "ari-gateway-restart-"));
@@ -101,24 +102,26 @@ try {
 }
 
 function startGateway() {
-  return startChild(gatewayEntry, {
-    NODE_ENV: "production",
-    HOSTNAME: "127.0.0.1",
-    PORT: String(gatewayPort),
-    ARI_AGENT_HOST_URL: `http://127.0.0.1:${hostPort}`,
-    ARI_AGENT_HOST_TOKEN: token,
-    ARI_AGENT_HOST_TIMEOUT_MS: "5000",
-    ARI_DATA_DIR: path.join(temporaryRoot, "json"),
-    ARI_WORKSPACE_ROOT: path.join(temporaryRoot, "workspaces"),
-    ARI_DEMO_MODE: "true",
-    LOCAL_LLM_ENABLED: "false",
-    CODEX_WORKER_ENABLED: "false",
-  });
+  return startChild(
+    gatewayEntry,
+    {
+      NODE_ENV: "production",
+      ARI_AGENT_HOST_URL: `http://127.0.0.1:${hostPort}`,
+      ARI_AGENT_HOST_TOKEN: token,
+      ARI_AGENT_HOST_TIMEOUT_MS: "5000",
+      ARI_DATA_DIR: path.join(temporaryRoot, "json"),
+      ARI_WORKSPACE_ROOT: path.join(temporaryRoot, "workspaces"),
+      ARI_DEMO_MODE: "true",
+      LOCAL_LLM_ENABLED: "false",
+      CODEX_WORKER_ENABLED: "false",
+    },
+    ["--hostname", "127.0.0.1", "--port", String(gatewayPort)],
+  );
 }
 
-function startChild(entry, extraEnvironment) {
+function startChild(entry, extraEnvironment, args = []) {
   const output = [];
-  const child = spawn(process.execPath, [entry], {
+  const child = spawn(process.execPath, [entry, ...args], {
     cwd: repositoryRoot,
     env: childEnvironment(extraEnvironment),
     windowsHide: true,

@@ -60,7 +60,8 @@ launcher는 다음을 순서대로 수행한다.
 
 1. 같은 preflight 재검증
 2. Agent Host schema v9 build와 production Web build
-3. 임시 48-byte Host token으로 loopback Host 기동
+3. WebSocket을 포함한 production custom Gateway와 임시 48-byte Host token으로
+   loopback Host 기동
 4. private overlay IPv4에 HTTPS listener, `127.0.0.1:3101`에 admin listener 기동
 5. 승인 만료시 Web listener 자동 종료
 6. Web 종료 뒤 Agent Host safe drain과 writer marker 해제

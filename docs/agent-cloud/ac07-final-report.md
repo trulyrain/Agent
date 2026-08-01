@@ -69,6 +69,8 @@ listener를 열기 전에 종료한다.
   serious/critical accessibility violation 0
 - production build 기반 Playwright: 원격 Settings·mock Passkey·PWA를
   desktop/tablet/360px에서 `9/9` 통과
+- production Gateway는 WebSocket을 포함한 `ari-web-server.mjs` custom server를
+  직접 사용하며, restart gate도 같은 entrypoint를 재시작한다.
 
 ## 5. 남은 외부 acceptance
 
