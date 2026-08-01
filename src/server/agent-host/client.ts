@@ -13,8 +13,20 @@ import {
   remoteDeviceListResultSchema,
   remoteDeviceRevokeParamsSchema,
   remoteDeviceRevokeResultSchema,
+  remoteAuthenticationBeginParamsSchema,
+  remoteAuthenticationBeginResultSchema,
+  remoteAuthenticationCompleteParamsSchema,
+  remoteAuthenticationCompleteResultSchema,
+  remotePairingBeginParamsSchema,
+  remotePairingBeginResultSchema,
+  remotePairingCompleteParamsSchema,
+  remotePairingCompleteResultSchema,
+  remoteSessionInspectParamsSchema,
+  remoteSessionInspectResultSchema,
   remoteSessionListParamsSchema,
   remoteSessionListResultSchema,
+  remoteSessionRotateParamsSchema,
+  remoteSessionRotateResultSchema,
   rpcResponseSchema,
   runtimeSessionCancelParamsSchema,
   runtimeSessionCancelResultSchema,
@@ -982,6 +994,75 @@ export class AgentHostClient {
       idempotencyKey,
     );
     return parseHostResult(remoteDeviceRevokeResultSchema, result);
+  }
+
+  async beginRemotePairing(
+    params: z.input<typeof remotePairingBeginParamsSchema>,
+  ) {
+    const input = parseClientInput(remotePairingBeginParamsSchema, params);
+    const result = await this.rpc<unknown>("remote.pairing.begin", input);
+    return parseHostResult(remotePairingBeginResultSchema, result);
+  }
+
+  async completeRemotePairing(
+    params: z.input<typeof remotePairingCompleteParamsSchema>,
+  ) {
+    const input = parseClientInput(
+      remotePairingCompleteParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "remote.pairing.complete",
+      input,
+    );
+    return parseHostResult(remotePairingCompleteResultSchema, result);
+  }
+
+  async beginRemoteAuthentication(
+    params: z.input<typeof remoteAuthenticationBeginParamsSchema>,
+  ) {
+    const input = parseClientInput(
+      remoteAuthenticationBeginParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "remote.authentication.begin",
+      input,
+    );
+    return parseHostResult(remoteAuthenticationBeginResultSchema, result);
+  }
+
+  async completeRemoteAuthentication(
+    params: z.input<typeof remoteAuthenticationCompleteParamsSchema>,
+  ) {
+    const input = parseClientInput(
+      remoteAuthenticationCompleteParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "remote.authentication.complete",
+      input,
+    );
+    return parseHostResult(
+      remoteAuthenticationCompleteResultSchema,
+      result,
+    );
+  }
+
+  async inspectRemoteSession(
+    params: z.input<typeof remoteSessionInspectParamsSchema>,
+  ) {
+    const input = parseClientInput(remoteSessionInspectParamsSchema, params);
+    const result = await this.rpc<unknown>("remote.session.inspect", input);
+    return parseHostResult(remoteSessionInspectResultSchema, result);
+  }
+
+  async rotateRemoteSession(
+    params: z.input<typeof remoteSessionRotateParamsSchema>,
+  ) {
+    const input = parseClientInput(remoteSessionRotateParamsSchema, params);
+    const result = await this.rpc<unknown>("remote.session.rotate", input);
+    return parseHostResult(remoteSessionRotateResultSchema, result);
   }
 
   async getRuntimeSession(

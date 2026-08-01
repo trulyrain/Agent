@@ -78,6 +78,16 @@ export interface RemoteDeviceAdminRecord {
   version: number;
 }
 
+export interface RemotePairingVerificationSnapshot {
+  id: string;
+  pairingSecretHash: string;
+  webauthnChallengeHash: string;
+  requestedDisplayName: string;
+  requestedPlatform: RemotePairingChallenge["requestedPlatform"];
+  expiresAt: string;
+  consumed: boolean;
+}
+
 export class RemoteAccessJournalV9 {
   constructor(private readonly database: Database.Database) {}
 
@@ -119,27 +129,78 @@ export class RemoteAccessJournalV9 {
     assertHash(input.pairingSecretHash);
     assertHash(input.correlationHash);
     const device = remoteDeviceSchema.parse(input.device);
+    const pairing = this.consumePairingForVerification(
+      input.challengeId,
+      input.timestamp,
+    );
     if (
       !input.webauthnChallengeVerified ||
+      pairing.pairingSecretHash !== input.pairingSecretHash ||
+      Date.parse(pairing.expiresAt) <= Date.parse(input.timestamp) ||
       device.status !== "active" ||
       device.authEpoch !== 1 ||
       device.revokedAt
     ) {
       throw new AgentHostConflictError(
-        "The remote pairing proof is invalid.",
+        "The remote pairing proof is invalid or expired.",
       );
     }
+    return this.recordClaimedPairing({
+      challengeId: input.challengeId,
+      consumedAt: input.timestamp,
+      device,
+      timestamp: input.timestamp,
+      auditEventId: input.auditEventId,
+      correlationHash: input.correlationHash,
+    });
+  }
+
+  consumePairingForVerification(
+    challengeId: string,
+    timestamp: string,
+  ): RemotePairingVerificationSnapshot {
+    return this.database.transaction(() => {
+      const pairing = this.pairing(challengeId);
+      if (pairing.consumed_at) {
+        throw new AgentHostConflictError(
+          "The remote pairing challenge was already consumed.",
+        );
+      }
+      const consumed = this.database
+        .prepare(
+          `UPDATE remote_pairing_challenges_v9 SET consumed_at = ?
+           WHERE challenge_id = ? AND consumed_at IS NULL`,
+        )
+        .run(timestamp, challengeId);
+      if (consumed.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The remote pairing challenge was already consumed.",
+        );
+      }
+      return pairingSnapshot(pairing, true);
+    }).immediate();
+  }
+
+  recordClaimedPairing(input: {
+    challengeId: string;
+    consumedAt: string;
+    device: RemoteDevice;
+    timestamp: string;
+    auditEventId: string;
+    correlationHash: string;
+  }): PublicRemoteDevice {
+    assertHash(input.correlationHash);
+    const device = remoteDeviceSchema.parse(input.device);
     return this.database.transaction(() => {
       const pairing = this.pairing(input.challengeId);
       if (
-        pairing.consumed_at ||
-        pairing.pairing_secret_hash !== input.pairingSecretHash ||
+        pairing.consumed_at !== input.consumedAt ||
         Date.parse(pairing.expires_at) <= Date.parse(input.timestamp) ||
         pairing.requested_display_name !== device.displayName ||
         pairing.requested_platform !== device.platform
       ) {
         throw new AgentHostConflictError(
-          "The remote pairing challenge is invalid or expired.",
+          "The claimed remote pairing challenge is invalid or expired.",
         );
       }
       this.database
@@ -163,17 +224,6 @@ export class RemoteAccessJournalV9 {
           device.createdAt,
           input.timestamp,
         );
-      const consumed = this.database
-        .prepare(
-          `UPDATE remote_pairing_challenges_v9 SET consumed_at = ?
-           WHERE challenge_id = ? AND consumed_at IS NULL`,
-        )
-        .run(input.timestamp, input.challengeId);
-      if (consumed.changes !== 1) {
-        throw new AgentHostConflictError(
-          "The remote pairing challenge was already consumed.",
-        );
-      }
       this.audit({
         eventId: input.auditEventId,
         deviceId: device.id,
@@ -227,6 +277,81 @@ export class RemoteAccessJournalV9 {
         timestamp: session.issuedAt,
       });
       return projectRemoteSession(session);
+    }).immediate();
+  }
+
+  issueSessionAfterAssertion(input: {
+    deviceId: string;
+    expectedDeviceVersion: number;
+    expectedSignCount: number;
+    nextSignCount: number;
+    session: RemoteSession;
+    timestamp: string;
+    auditEventId: string;
+    correlationHash: string;
+  }): {
+    device: PublicRemoteDevice;
+    deviceVersion: number;
+    session: PublicRemoteSession;
+  } {
+    assertHash(input.correlationHash);
+    const session = remoteSessionSchema.parse(input.session);
+    return this.database.transaction(() => {
+      const current = this.device(input.deviceId);
+      if (
+        current.status !== "active" ||
+        current.device_version !== input.expectedDeviceVersion ||
+        current.credential_sign_count !== input.expectedSignCount ||
+        session.deviceId !== current.device_id ||
+        session.authEpoch !== current.auth_epoch ||
+        session.status !== "active" ||
+        session.capabilities.some(
+          (capability) =>
+            !parseCapabilities(current.capabilities_json).includes(capability),
+        )
+      ) {
+        throw new AgentHostConflictError(
+          "The remote assertion lost its device fence.",
+        );
+      }
+      const changed = this.database
+        .prepare(
+          `UPDATE remote_devices_v9
+           SET credential_sign_count = ?, last_seen_at = ?, updated_at = ?,
+               device_version = device_version + 1
+           WHERE device_id = ? AND device_version = ?
+             AND credential_sign_count = ? AND status = 'active'`,
+        )
+        .run(
+          input.nextSignCount,
+          input.timestamp,
+          input.timestamp,
+          input.deviceId,
+          input.expectedDeviceVersion,
+          input.expectedSignCount,
+        );
+      if (changed.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The remote assertion lost its durable counter fence.",
+        );
+      }
+      this.insertSession(session);
+      this.audit({
+        eventId: input.auditEventId,
+        deviceId: input.deviceId,
+        sessionId: session.id,
+        operation: "session.issue",
+        decision: "recorded",
+        reasonCode: "webauthn_assertion_verified",
+        correlationHash: input.correlationHash,
+        timestamp: input.timestamp,
+      });
+      const updated = this.device(input.deviceId);
+      return {
+        device: projectRemoteDevice(this.mapDevice(updated)),
+        deviceVersion: updated.device_version,
+        session: projectRemoteSession(session),
+      };
     }).immediate();
   }
 
@@ -362,6 +487,24 @@ export class RemoteAccessJournalV9 {
       session: this.mapSession(session),
       deviceVersion: device.device_version,
       sessionVersion: session.session_version,
+    };
+  }
+
+  pairingForVerification(
+    challengeId: string,
+  ): RemotePairingVerificationSnapshot {
+    const row = this.pairing(challengeId);
+    return pairingSnapshot(row, row.consumed_at !== null);
+  }
+
+  deviceForAuthentication(deviceId: string): {
+    device: RemoteDevice;
+    version: number;
+  } {
+    const row = this.device(deviceId);
+    return {
+      device: this.mapDevice(row),
+      version: row.device_version,
     };
   }
 
@@ -552,6 +695,21 @@ function parseCapabilities(value: string) {
       "A durable remote capability snapshot is invalid.",
     );
   }
+}
+
+function pairingSnapshot(
+  row: PairingRow,
+  consumed: boolean,
+): RemotePairingVerificationSnapshot {
+  return {
+    id: row.challenge_id,
+    pairingSecretHash: row.pairing_secret_hash,
+    webauthnChallengeHash: row.webauthn_challenge_hash,
+    requestedDisplayName: row.requested_display_name,
+    requestedPlatform: row.requested_platform,
+    expiresAt: row.expires_at,
+    consumed,
+  };
 }
 
 function assertHash(value: string) {

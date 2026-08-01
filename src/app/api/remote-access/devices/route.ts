@@ -18,8 +18,8 @@ export async function GET(request: Request) {
         remoteAccess: {
           schemaVersion: 1,
           activation: {
-            state: "blocked",
-            reasonCode: "webauthn_not_configured",
+            state: "loopback_ready",
+            reasonCode: "remote_bind_disabled",
             remoteBindEnabled: false,
           },
           devices: inventory.devices,

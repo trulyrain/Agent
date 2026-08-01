@@ -313,6 +313,15 @@ assertion, dedicated authenticated `/api/remote` projection, TLS/private
 overlay, CSRF/rate-limit, WebSocket epoch disconnect를 순서대로 구현한다.
 이 gate 전까지 `remoteBindEnabled=false`와 loopback-only를 유지한다.
 
+### AC-07C1 현재 판정
+
+2026-08-01 기준 loopback WebAuthn ES256 등록/assertion, 실패 시에도 소비되는
+one-shot challenge, Host-owned short-lived session, HttpOnly bearer, CSRF,
+rotation과 process-local rate limit을 구현했다. Settings는 Passkey 등록·로그인·
+rotation 및 session 재검증을 제공하고 3개 viewport의 browser ceremony E2E를
+통과했다. 이 단계는 remote projection/TLS/private overlay/WebSocket/PWA를
+포함하지 않으므로 AC07-01~04와 remote bind는 아직 미완료다.
+
 ## AC-08 — Custom Agent Platform
 
 목표: 사용자가 향후 맞춤형 Agent를 안전하게 추가하고 평가·배포·rollback한다.

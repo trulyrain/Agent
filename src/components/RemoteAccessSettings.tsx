@@ -3,9 +3,12 @@
 import {
   Ban,
   CheckCircle2,
+  Fingerprint,
   KeyRound,
   Laptop,
+  LogIn,
   RefreshCw,
+  RefreshCcw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -27,8 +30,8 @@ type DeviceInventoryResponse = {
   remoteAccess: {
     schemaVersion: 1;
     activation: {
-      state: "blocked";
-      reasonCode: "webauthn_not_configured";
+      state: "loopback_ready";
+      reasonCode: "remote_bind_disabled";
       remoteBindEnabled: false;
     };
     devices: DeviceRecord[];
@@ -42,6 +45,49 @@ type SessionInventoryResponse = {
     sessions: PublicRemoteSession[];
   };
 };
+
+type PairingOptionsResponse = {
+  pairing: {
+    schemaVersion: 1;
+    challengeId: string;
+    pairingSecret: string;
+    expiresAt: string;
+    publicKey: {
+      challenge: string;
+      rp: { id: string; name: string };
+      user: { id: string; name: string; displayName: string };
+      pubKeyCredParams: Array<{ type: "public-key"; alg: number }>;
+      timeout: number;
+      attestation: AttestationConveyancePreference;
+      authenticatorSelection: {
+        residentKey: ResidentKeyRequirement;
+        userVerification: UserVerificationRequirement;
+      };
+    };
+  };
+};
+
+type AuthenticationOptionsResponse = {
+  authentication: {
+    schemaVersion: 1;
+    challengeId: string;
+    expiresAt: string;
+    publicKey: {
+      challenge: string;
+      rpId: string;
+      timeout: number;
+      userVerification: UserVerificationRequirement;
+    };
+  };
+};
+
+type LocalCredentialReference = {
+  schemaVersion: 1;
+  deviceId: string;
+  credentialId: string;
+};
+
+const LOCAL_CREDENTIAL_KEY = "ari.remote-credential.v1";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -74,6 +120,21 @@ export function RemoteAccessSettings() {
   const [revoking, setRevoking] = useState(false);
   const [message, setMessage] = useState<string>();
   const [error, setError] = useState<string>();
+  const [ceremony, setCeremony] = useState<
+    "pairing" | "authentication" | "rotation"
+  >();
+  const [localCredential, setLocalCredential] =
+    useState<LocalCredentialReference>();
+  const [browserSessionActive, setBrowserSessionActive] = useState(false);
+
+  const inspectBrowserSession = useCallback(async () => {
+    try {
+      await requestJson("/api/remote/session");
+      setBrowserSessionActive(true);
+    } catch {
+      setBrowserSessionActive(false);
+    }
+  }, []);
 
   const loadSessions = useCallback(async (deviceId: string) => {
     setSessionsLoading(true);
@@ -128,6 +189,31 @@ export function RemoteAccessSettings() {
     queueMicrotask(() => void loadInventory());
   }, [loadInventory]);
 
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_CREDENTIAL_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as LocalCredentialReference;
+      if (
+        parsed.schemaVersion === 1 &&
+        typeof parsed.deviceId === "string" &&
+        typeof parsed.credentialId === "string"
+      ) {
+        queueMicrotask(() => setLocalCredential(parsed));
+      }
+    } catch {
+      window.localStorage.removeItem(LOCAL_CREDENTIAL_KEY);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!localCredential) {
+      queueMicrotask(() => setBrowserSessionActive(false));
+      return;
+    }
+    queueMicrotask(() => void inspectBrowserSession());
+  }, [inspectBrowserSession, localCredential]);
+
   const selectedRecord = useMemo(
     () =>
       inventory?.devices.find(
@@ -167,6 +253,11 @@ export function RemoteAccessSettings() {
       setMessage(
         `${revokeTarget.device.displayName} 장치와 활성 세션을 폐기했습니다.`,
       );
+      if (localCredential?.deviceId === revokeTarget.device.id) {
+        window.localStorage.removeItem(LOCAL_CREDENTIAL_KEY);
+        setLocalCredential(undefined);
+        setBrowserSessionActive(false);
+      }
       setRevokeTarget(undefined);
       await loadInventory(revokeTarget.device.id);
     } catch (nextError) {
@@ -177,6 +268,161 @@ export function RemoteAccessSettings() {
       );
     } finally {
       setRevoking(false);
+    }
+  }
+
+  async function pairThisBrowser() {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      setError("이 브라우저는 Passkey(WebAuthn)를 지원하지 않습니다.");
+      return;
+    }
+    setCeremony("pairing");
+    setError(undefined);
+    setMessage(undefined);
+    try {
+      const options = await requestJson<PairingOptionsResponse>(
+        "/api/remote-access/pairing/options",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            displayName: browserDeviceName(),
+            platform: browserPlatform(),
+          }),
+        },
+      );
+      const credential = await navigator.credentials.create({
+        publicKey: {
+          ...options.pairing.publicKey,
+          challenge: decodeBase64Url(options.pairing.publicKey.challenge),
+          user: {
+            ...options.pairing.publicKey.user,
+            id: decodeBase64Url(options.pairing.publicKey.user.id),
+          },
+        },
+      });
+      if (
+        !(credential instanceof PublicKeyCredential) ||
+        !(credential.response instanceof AuthenticatorAttestationResponse) ||
+        typeof credential.response.getAuthenticatorData !== "function"
+      ) {
+        throw new Error("브라우저가 필요한 Passkey 등록 정보를 제공하지 않았습니다.");
+      }
+      const credentialId = encodeBase64Url(credential.rawId);
+      const completed = await requestJson<{
+        pairing: { device: PublicRemoteDevice };
+      }>("/api/remote-access/pairing/complete", {
+        method: "POST",
+        body: JSON.stringify({
+          challengeId: options.pairing.challengeId,
+          pairingSecret: options.pairing.pairingSecret,
+          credentialId,
+          clientDataJson: encodeBase64Url(
+            credential.response.clientDataJSON,
+          ),
+          authenticatorData: encodeBase64Url(
+            credential.response.getAuthenticatorData(),
+          ),
+        }),
+      });
+      const reference: LocalCredentialReference = {
+        schemaVersion: 1,
+        deviceId: completed.pairing.device.id,
+        credentialId,
+      };
+      window.localStorage.setItem(
+        LOCAL_CREDENTIAL_KEY,
+        JSON.stringify(reference),
+      );
+      setLocalCredential(reference);
+      setMessage("이 브라우저의 Passkey를 안전하게 등록했습니다.");
+      await loadInventory(reference.deviceId);
+    } catch (nextError) {
+      setError(ceremonyError(nextError, "Passkey를 등록하지 못했습니다."));
+    } finally {
+      setCeremony(undefined);
+    }
+  }
+
+  async function authenticateThisBrowser() {
+    if (!localCredential) return;
+    setCeremony("authentication");
+    setError(undefined);
+    setMessage(undefined);
+    try {
+      const options = await requestJson<AuthenticationOptionsResponse>(
+        "/api/remote/auth/options",
+        {
+          method: "POST",
+          body: JSON.stringify({ deviceId: localCredential.deviceId }),
+        },
+      );
+      const credential = await navigator.credentials.get({
+        publicKey: {
+          ...options.authentication.publicKey,
+          challenge: decodeBase64Url(
+            options.authentication.publicKey.challenge,
+          ),
+          allowCredentials: [
+            {
+              type: "public-key",
+              id: decodeBase64Url(localCredential.credentialId),
+            },
+          ],
+        },
+      });
+      if (
+        !(credential instanceof PublicKeyCredential) ||
+        !(credential.response instanceof AuthenticatorAssertionResponse)
+      ) {
+        throw new Error("브라우저가 필요한 Passkey 인증 정보를 제공하지 않았습니다.");
+      }
+      await requestJson("/api/remote/auth/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          challengeId: options.authentication.challengeId,
+          credentialId: encodeBase64Url(credential.rawId),
+          clientDataJson: encodeBase64Url(
+            credential.response.clientDataJSON,
+          ),
+          authenticatorData: encodeBase64Url(
+            credential.response.authenticatorData,
+          ),
+          signature: encodeBase64Url(credential.response.signature),
+        }),
+      });
+      setBrowserSessionActive(true);
+      setMessage("Passkey 로그인이 확인되었습니다. 원격 포트는 여전히 닫혀 있습니다.");
+      await loadInventory(localCredential.deviceId);
+    } catch (nextError) {
+      setBrowserSessionActive(false);
+      setError(ceremonyError(nextError, "Passkey 로그인에 실패했습니다."));
+    } finally {
+      setCeremony(undefined);
+    }
+  }
+
+  async function rotateBrowserSession() {
+    const csrf = cookieValue("ari_remote_csrf");
+    if (!csrf) {
+      setError("먼저 이 브라우저에서 Passkey 로그인을 완료하세요.");
+      return;
+    }
+    setCeremony("rotation");
+    setError(undefined);
+    try {
+      await requestJson("/api/remote/session/rotate", {
+        method: "POST",
+        headers: { "x-ari-csrf": csrf },
+        body: "{}",
+      });
+      setBrowserSessionActive(true);
+      setMessage("세션을 교체했고 이전 토큰은 즉시 무효화되었습니다.");
+      if (localCredential) await loadSessions(localCredential.deviceId);
+    } catch (nextError) {
+      setBrowserSessionActive(false);
+      setError(ceremonyError(nextError, "세션을 교체하지 못했습니다."));
+    } finally {
+      setCeremony(undefined);
     }
   }
 
@@ -206,12 +452,33 @@ export function RemoteAccessSettings() {
           <button
             type="button"
             className="primary"
-            disabled
-            aria-describedby="remote-pairing-blocked"
+            onClick={() => void pairThisBrowser()}
+            disabled={ceremony !== undefined}
+            aria-describedby="remote-loopback-note"
           >
             <KeyRound aria-hidden="true" />
-            새 장치 연결
+            {ceremony === "pairing" ? "Passkey 확인 중…" : "이 브라우저 연결"}
           </button>
+          {localCredential && (
+            <button
+              type="button"
+              onClick={() => void authenticateThisBrowser()}
+              disabled={ceremony !== undefined}
+            >
+              <LogIn aria-hidden="true" />
+              {ceremony === "authentication" ? "로그인 중…" : "Passkey 로그인 시험"}
+            </button>
+          )}
+          {browserSessionActive && (
+            <button
+              type="button"
+              onClick={() => void rotateBrowserSession()}
+              disabled={ceremony !== undefined}
+            >
+              <RefreshCcw aria-hidden="true" />
+              {ceremony === "rotation" ? "교체 중…" : "세션 교체 시험"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -229,24 +496,23 @@ export function RemoteAccessSettings() {
           tone="blocked"
         />
         <StatusItem
-          icon={KeyRound}
+          icon={Fingerprint}
           label="Passkey"
-          value="구성 필요"
-          tone="blocked"
+          value="Loopback 준비"
+          tone="ready"
         />
       </div>
 
       <div
-        id="remote-pairing-blocked"
+        id="remote-loopback-note"
         className="remote-blocked-note"
         role="note"
       >
         <ShieldAlert aria-hidden="true" />
         <span>
-          <strong>새 장치 연결은 아직 잠겨 있습니다.</strong>
-          WebAuthn challenge 검증, TLS/private overlay, CSRF 및 rate limit
-          게이트가 모두 통과된 뒤에만 활성화됩니다. 현재 서버는 loopback-only
-          상태를 유지합니다.
+          <strong>이 PC의 loopback에서 Passkey 등록과 로그인 시험이 가능합니다.</strong>
+          challenge·origin·RP ID·UV·ES256 서명·CSRF·세션 회전을 Host가
+          검증합니다. TLS/private overlay와 원격 bind는 아직 비활성입니다.
         </span>
       </div>
 
@@ -463,6 +729,52 @@ export function RemoteAccessSettings() {
       </div>
     </section>
   );
+}
+
+function decodeBase64Url(value: string) {
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+  const binary = window.atob(padded);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function encodeBase64Url(value: ArrayBuffer) {
+  const bytes = new Uint8Array(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return window
+    .btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/u, "");
+}
+
+function browserDeviceName() {
+  const platform = navigator.platform;
+  return `${platform || "Browser"} · Ari`;
+}
+
+function browserPlatform(): PublicRemoteDevice["platform"] {
+  const agent = navigator.userAgent.toLowerCase();
+  if (/iphone|ipad|ipod/u.test(agent)) return "ios";
+  if (/android/u.test(agent)) return "android";
+  return "desktop";
+}
+
+function cookieValue(name: string) {
+  const prefix = `${name}=`;
+  return document.cookie
+    .split(";")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith(prefix))
+    ?.slice(prefix.length);
+}
+
+function ceremonyError(error: unknown, fallback: string) {
+  if (error instanceof DOMException && error.name === "NotAllowedError") {
+    return "Passkey 요청이 취소되었거나 제한 시간 안에 완료되지 않았습니다.";
+  }
+  return error instanceof Error ? error.message : fallback;
 }
 
 function StatusItem({

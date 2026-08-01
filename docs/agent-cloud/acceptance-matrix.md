@@ -208,6 +208,15 @@ projection, WebSocket revoke와 mobile Inbox/approval/diff가 남아 있으므�
 `remoteBindEnabled=false`다. loopback 관리 API를 AC07-01의 remote
 authentication 증거로 사용하지 않는다.
 
+### AC-07C1 중간 판정
+
+2026-08-01 기준 WebAuthn ES256 registration/assertion, exact loopback RP binding,
+실패 포함 one-shot challenge, hash-only short-lived session, HttpOnly bearer,
+double-submit CSRF와 token rotation을 Host 경계에 연결했다. 브라우저 ceremony는
+desktop/tablet/mobile mock WebAuthn E2E를 통과했다. 실제 Windows Hello canary,
+TLS/private overlay, 최소 remote projection, WebSocket epoch disconnect와 PWA가
+남았으므로 AC07-01~04를 완료로 변경하지 않는다.
+
 ## 공통 보안 기준
 
 다음은 모든 단계의 상시 Critical 조건이다.

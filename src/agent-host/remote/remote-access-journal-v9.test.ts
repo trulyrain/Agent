@@ -49,6 +49,24 @@ describe("RemoteAccessJournalV9", () => {
     ).toThrow(/consumed|invalid/);
   });
 
+  it("consumes a pairing challenge on the first failed proof", () => {
+    const { journal } = fixture();
+    journal.createPairing(pairing());
+    const attempt = (pairingSecretHash: string) =>
+      journal.completePairing({
+        challengeId: CHALLENGE_ID,
+        pairingSecretHash,
+        webauthnChallengeVerified: true,
+        device: device(),
+        timestamp: NOW,
+        auditEventId: "40000000-0000-4000-8000-000000000009",
+        correlationHash: "1".repeat(64),
+      });
+    expect(() => attempt("c".repeat(64))).toThrow(/invalid/);
+    expect(() => attempt("d".repeat(64))).toThrow(/consumed/);
+    expect(journal.listDevices()).toEqual([]);
+  });
+
   it("issues and rotates a session without projecting bearer-equivalent hashes", () => {
     const { journal } = pairedFixture();
     const first = journal.issueSession({

@@ -1793,7 +1793,13 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 }
 .remote-settings-hero h3 { margin: 0; font-size: 20px; letter-spacing: -.025em; }
 .remote-settings-hero p { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
-.remote-settings-actions { display: flex; align-items: center; gap: 8px; }
+.remote-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .remote-settings-actions button,
 .remote-danger-zone button,
 .remote-revoke-confirm button {
@@ -2146,8 +2152,12 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
   .settings-section { padding: 16px 14px 24px; }
   .remote-settings { padding: 16px 14px 24px; }
   .remote-settings-hero { flex-direction: column; gap: 13px; }
-  .remote-settings-actions { width: 100%; }
-  .remote-settings-actions button { flex: 1; }
+  .remote-settings-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .remote-settings-actions button { width: 100%; min-width: 0; }
   .remote-security-strip { grid-template-columns: 1fr; }
   .remote-security-strip > div { border-right: 0; border-bottom: 1px solid var(--line); }
   .remote-security-strip > div:last-child { border-bottom: 0; }

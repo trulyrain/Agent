@@ -31,8 +31,20 @@ import {
   remoteDeviceListResultSchema,
   remoteDeviceRevokeParamsSchema,
   remoteDeviceRevokeResultSchema,
+  remoteAuthenticationBeginParamsSchema,
+  remoteAuthenticationBeginResultSchema,
+  remoteAuthenticationCompleteParamsSchema,
+  remoteAuthenticationCompleteResultSchema,
+  remotePairingBeginParamsSchema,
+  remotePairingBeginResultSchema,
+  remotePairingCompleteParamsSchema,
+  remotePairingCompleteResultSchema,
+  remoteSessionInspectParamsSchema,
+  remoteSessionInspectResultSchema,
   remoteSessionListParamsSchema,
   remoteSessionListResultSchema,
+  remoteSessionRotateParamsSchema,
+  remoteSessionRotateResultSchema,
   type AgentHostSafeHealth,
   type RpcRequest,
   type RuntimeSessionRecordDto,
@@ -87,6 +99,7 @@ import {
   forgeActionGetParamsSchema,
 } from "./forge/forge-host-protocol";
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
+import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -169,6 +182,7 @@ export class AgentHostService {
   readonly gitWorkspaceRuntime?: GitWorkspaceRuntime;
   readonly forgeRuntime?: ForgeHostRuntime;
   readonly orchestration: OrchestrationHostRuntime;
+  readonly remoteAuth: RemoteAuthRuntime;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
@@ -255,6 +269,7 @@ export class AgentHostService {
       leaseEpoch: () => this.leaseEpoch,
     });
     this.orchestration = new OrchestrationHostRuntime(database);
+    this.remoteAuth = new RemoteAuthRuntime(database, this.now);
   }
 
   async start(): Promise<void> {
@@ -883,6 +898,48 @@ export class AgentHostService {
               }),
             }),
           ),
+        );
+      }
+      case "remote.pairing.begin": {
+        const input = remotePairingBeginParamsSchema.parse(request.params);
+        return remotePairingBeginResultSchema.parse(
+          this.remoteAuth.beginPairing(input),
+        );
+      }
+      case "remote.pairing.complete": {
+        const input = remotePairingCompleteParamsSchema.parse(
+          request.params,
+        );
+        return remotePairingCompleteResultSchema.parse(
+          this.remoteAuth.completePairing(input),
+        );
+      }
+      case "remote.authentication.begin": {
+        const input = remoteAuthenticationBeginParamsSchema.parse(
+          request.params,
+        );
+        return remoteAuthenticationBeginResultSchema.parse(
+          this.remoteAuth.beginAuthentication(input),
+        );
+      }
+      case "remote.authentication.complete": {
+        const input = remoteAuthenticationCompleteParamsSchema.parse(
+          request.params,
+        );
+        return remoteAuthenticationCompleteResultSchema.parse(
+          this.remoteAuth.completeAuthentication(input),
+        );
+      }
+      case "remote.session.inspect": {
+        const input = remoteSessionInspectParamsSchema.parse(request.params);
+        return remoteSessionInspectResultSchema.parse(
+          this.remoteAuth.inspectSession(input),
+        );
+      }
+      case "remote.session.rotate": {
+        const input = remoteSessionRotateParamsSchema.parse(request.params);
+        return remoteSessionRotateResultSchema.parse(
+          this.remoteAuth.rotateSession(input),
         );
       }
     }

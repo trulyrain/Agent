@@ -1,6 +1,6 @@
 # AC-07 Remote PWA와 운영 보안 실행 규격
 
-상태: **AC-07B loopback 관리 기반 완료, remote bind 비활성**
+상태: **AC-07C1 loopback Passkey·세션 기반 구현, remote bind 비활성**
 
 기준일: 2026-07-29
 
@@ -120,3 +120,20 @@ remote authentication route, PWA install surface와 network bind는 아직
 - R3/local-only operation 허용
 - raw token/pairing/CSRF secret 저장 또는 projection
 - revoke 뒤 기존 WebSocket/token 생존
+
+## 8. AC-07C1 현재 구현
+
+2026-08-01 기준 loopback에서만 다음 첫 slice를 연결했다.
+
+- ES256/P-256 COSE public key 등록과 assertion 서명 검증
+- exact origin/RP ID, challenge hash, UP/UV, credential ID와 sign counter 검증
+- 실패 시에도 즉시 소비되는 one-shot pairing/authentication challenge
+- Host-owned hash-only bearer/CSRF session, 15분 idle과 8시간 absolute expiry
+- HttpOnly bearer cookie, double-submit CSRF와 이전 token을 폐기하는 rotation
+- process-local bounded rate limit과 dedicated `/api/remote/auth`, `/api/remote/session`
+- Settings의 loopback Passkey 등록·로그인·rotation과 새로고침 후 session 재검증
+
+이 구현은 원격 접속 활성화가 아니다. private overlay/TLS, durable/distributed rate
+limit, authenticated Inbox/Run/approval projection, WebSocket epoch disconnect와 PWA가
+없으므로 `remoteBindEnabled=false`를 유지한다. 실제 OS Passkey ceremony는 사용자의
+Windows Hello 환경에서 별도 수동 canary가 필요하다.

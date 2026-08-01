@@ -71,8 +71,8 @@ describe("AC-07 loopback remote access administration routes", () => {
     expect(devicesResponse.headers.get("cache-control")).toBe("no-store");
     expect(devicesBody.remoteAccess).toMatchObject({
       activation: {
-        state: "blocked",
-        reasonCode: "webauthn_not_configured",
+        state: "loopback_ready",
+        reasonCode: "remote_bind_disabled",
         remoteBindEnabled: false,
       },
       devices: [{ device: { id: DEVICE_ID }, version: 1 }],

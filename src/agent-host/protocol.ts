@@ -32,10 +32,33 @@ import {
   forgeActionExecuteParamsSchema,
   forgeActionGetParamsSchema,
 } from "./forge/forge-host-protocol";
+import {
+  remoteAuthenticationBeginParamsSchema,
+  remoteAuthenticationCompleteParamsSchema,
+  remotePairingBeginParamsSchema,
+  remotePairingCompleteParamsSchema,
+  remoteSessionInspectParamsSchema,
+  remoteSessionRotateParamsSchema,
+} from "./remote/remote-auth-protocol";
+
+export {
+  remoteAuthenticationBeginParamsSchema,
+  remoteAuthenticationBeginResultSchema,
+  remoteAuthenticationCompleteParamsSchema,
+  remoteAuthenticationCompleteResultSchema,
+  remotePairingBeginParamsSchema,
+  remotePairingBeginResultSchema,
+  remotePairingCompleteParamsSchema,
+  remotePairingCompleteResultSchema,
+  remoteSessionInspectParamsSchema,
+  remoteSessionInspectResultSchema,
+  remoteSessionRotateParamsSchema,
+  remoteSessionRotateResultSchema,
+} from "./remote/remote-auth-protocol";
 
 export const AGENT_HOST_PROTOCOL_VERSION = 3 as const;
 export const AGENT_HOST_SCHEMA_VERSION = 9 as const;
-export const AGENT_HOST_VERSION = "0.4.0-ac07";
+export const AGENT_HOST_VERSION = "0.4.1-ac07c";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -999,6 +1022,12 @@ export const rpcMethodSchema = z.enum([
   "remote.device.list",
   "remote.session.list",
   "remote.device.revoke",
+  "remote.pairing.begin",
+  "remote.pairing.complete",
+  "remote.authentication.begin",
+  "remote.authentication.complete",
+  "remote.session.inspect",
+  "remote.session.rotate",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -1261,6 +1290,18 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return remoteSessionListParamsSchema;
     case "remote.device.revoke":
       return remoteDeviceRevokeParamsSchema;
+    case "remote.pairing.begin":
+      return remotePairingBeginParamsSchema;
+    case "remote.pairing.complete":
+      return remotePairingCompleteParamsSchema;
+    case "remote.authentication.begin":
+      return remoteAuthenticationBeginParamsSchema;
+    case "remote.authentication.complete":
+      return remoteAuthenticationCompleteParamsSchema;
+    case "remote.session.inspect":
+      return remoteSessionInspectParamsSchema;
+    case "remote.session.rotate":
+      return remoteSessionRotateParamsSchema;
     default:
       return undefined;
   }
