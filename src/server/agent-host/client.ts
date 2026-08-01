@@ -133,6 +133,8 @@ import {
   repositoryRegisterResultSchema,
   worktreeCreateParamsSchema,
   worktreeCreateResultSchema,
+  worktreeDiffParamsSchema,
+  worktreeDiffResultSchema,
   worktreeGetParamsSchema,
   worktreeGetResultSchema,
   worktreeMaterializeParamsSchema,
@@ -143,6 +145,8 @@ import {
   type RepositoryRegisterResult,
   type WorktreeCreateParams,
   type WorktreeCreateResult,
+  type WorktreeDiffParams,
+  type WorktreeDiffResult,
   type WorktreeGetParams,
   type WorktreeGetResult,
   type WorktreeMaterializeParams,
@@ -872,6 +876,14 @@ export class AgentHostClient {
     const input = parseClientInput(worktreeGetParamsSchema, params);
     const result = await this.rpc<unknown>("git.worktree.get", input);
     return parseHostResult(worktreeGetResultSchema, result);
+  }
+
+  async getGitWorktreeDiff(
+    params: WorktreeDiffParams,
+  ): Promise<WorktreeDiffResult> {
+    const input = parseClientInput(worktreeDiffParamsSchema, params);
+    const result = await this.rpc<unknown>("git.worktree.diff", input);
+    return parseHostResult(worktreeDiffResultSchema, result);
   }
 
   async materializeGitWorktree(

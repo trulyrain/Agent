@@ -86,6 +86,7 @@ import {
   artifactCaptureParamsSchema,
   repositoryRegisterParamsSchema,
   worktreeCreateParamsSchema,
+  worktreeDiffParamsSchema,
   worktreeGetParamsSchema,
   worktreeMaterializeParamsSchema,
 } from "./workspace/git-protocol";
@@ -820,6 +821,11 @@ export class AgentHostService {
         const runtime = this.requiredGitWorkspaceRuntime();
         const input = worktreeGetParamsSchema.parse(request.params);
         return runtime.getWorktree(input);
+      }
+      case "git.worktree.diff": {
+        const runtime = this.requiredGitWorkspaceRuntime();
+        const input = worktreeDiffParamsSchema.parse(request.params);
+        return runtime.diffWorktree(input);
       }
       case "git.worktree.materialize": {
         const runtime = this.requiredGitWorkspaceRuntime();

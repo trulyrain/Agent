@@ -230,6 +230,17 @@ artifact metadata projection은 미인증·권한 누락·CSRF 실패 시 Store�
 질문 응답·실제 diff를 포함한 mobile PWA와 TLS/private overlay canary가 없으므로
 AC07-01~04 전체와 remote bind는 계속 미완료다.
 
+### AC-07C3a 중간 판정
+
+2026-08-01 기준 remote `diff:read`는 Host-owned worktree의 exact provenance와
+source repository 재-attestation을 통과한 committed base→head numstat만 반환한다.
+absolute path, patch hunk, file content, Provider/Model metadata는 응답 계약에 없고,
+unsafe path·head drift·base ancestry·Run ownership 불일치는 fail closed한다.
+
+이 결과는 AC07-04의 Run/diff 조회 기반 중 diff metadata 부분만 충족한다. 질문
+답변, mobile UI, WebSocket revoke와 실제 TLS/private remote canary가 없으므로
+AC07-01~04 전체 완료 판정은 변경하지 않는다.
+
 ## 공통 보안 기준
 
 다음은 모든 단계의 상시 Critical 조건이다.

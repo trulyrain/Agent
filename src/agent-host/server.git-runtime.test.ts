@@ -187,6 +187,31 @@ describe("Agent Host Git workspace RPC", () => {
         await readFile(path.join(worktreePath, "README.md"), "utf8"),
       ).toBe("implemented\n");
 
+      await client.stageGitRepository({ registration, repositoryPath: repository });
+      const diff = await client.getGitWorktreeDiff({
+        protocolVersion: GIT_WORKSPACE_PROTOCOL_VERSION,
+        attemptId: "attempt-one",
+        projectId: "project-one",
+        runId: "run-one",
+        taskId: "task-one",
+        expectedStateVersion: materialized.attempt.stateVersion,
+        baseSha: materialized.attempt.baseSha,
+        headSha: materialized.attempt.headSha,
+      });
+      expect(diff).toMatchObject({
+        attemptId: "attempt-one",
+        fileCount: 2,
+        additions: 2,
+        deletions: 1,
+        truncated: false,
+        files: [
+          { relativePath: "README.md", additions: 1, deletions: 1 },
+          { relativePath: "src/result.txt", additions: 1, deletions: 0 },
+        ],
+      });
+      expect(JSON.stringify(diff)).not.toContain(root);
+      expect(JSON.stringify(diff)).not.toContain("implemented");
+
       await client.stageGitEdit(edit);
       await client.stageGitRepository({ registration, repositoryPath: repository });
       expect(
@@ -249,6 +274,22 @@ describe("Agent Host Git workspace RPC", () => {
       expect(
         await restartedClient.materializeGitWorktree(materialize),
       ).toEqual({ ...materialized, replayed: true });
+      await restartedClient.stageGitRepository({
+        registration,
+        repositoryPath: repository,
+      });
+      expect(
+        await restartedClient.getGitWorktreeDiff({
+          protocolVersion: GIT_WORKSPACE_PROTOCOL_VERSION,
+          attemptId: "attempt-one",
+          projectId: "project-one",
+          runId: "run-one",
+          taskId: "task-one",
+          expectedStateVersion: materialized.attempt.stateVersion,
+          baseSha: materialized.attempt.baseSha,
+          headSha: materialized.attempt.headSha,
+        }),
+      ).toEqual(diff);
     } finally {
       if (restartedServer) await restartedServer.close();
       if (!originalClosed) await server.close();

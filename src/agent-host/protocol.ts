@@ -7,6 +7,7 @@ import {
   artifactCaptureParamsSchema,
   repositoryRegisterParamsSchema,
   worktreeCreateParamsSchema,
+  worktreeDiffParamsSchema,
   worktreeGetParamsSchema,
   worktreeMaterializeParamsSchema,
 } from "./workspace/git-protocol";
@@ -61,7 +62,7 @@ export {
 
 export const AGENT_HOST_PROTOCOL_VERSION = 3 as const;
 export const AGENT_HOST_SCHEMA_VERSION = 9 as const;
-export const AGENT_HOST_VERSION = "0.4.2-ac07c2";
+export const AGENT_HOST_VERSION = "0.4.3-ac07c3";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -1015,6 +1016,7 @@ export const rpcMethodSchema = z.enum([
   "git.repository.register",
   "git.worktree.create",
   "git.worktree.get",
+  "git.worktree.diff",
   "git.worktree.materialize",
   "git.artifact.capture",
   "forge.action.execute",
@@ -1274,6 +1276,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return worktreeCreateParamsSchema;
     case "git.worktree.get":
       return worktreeGetParamsSchema;
+    case "git.worktree.diff":
+      return worktreeDiffParamsSchema;
     case "git.worktree.materialize":
       return worktreeMaterializeParamsSchema;
     case "git.artifact.capture":

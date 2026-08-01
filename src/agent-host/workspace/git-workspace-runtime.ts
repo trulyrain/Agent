@@ -4,12 +4,15 @@ import path from "node:path";
 import { AgentHostDatabase } from "../database";
 import { AgentHostError } from "../errors";
 import {
+  GIT_WORKSPACE_PROTOCOL_VERSION,
   artifactCaptureParamsSchema,
   artifactCaptureResultSchema,
   repositoryRegisterParamsSchema,
   repositoryRegisterResultSchema,
   worktreeCreateParamsSchema,
   worktreeCreateResultSchema,
+  worktreeDiffParamsSchema,
+  worktreeDiffResultSchema,
   worktreeGetParamsSchema,
   worktreeGetResultSchema,
   worktreeMaterializeParamsSchema,
@@ -17,6 +20,7 @@ import {
   type ArtifactCaptureResult,
   type RepositoryRegisterResult,
   type WorktreeCreateResult,
+  type WorktreeDiffResult,
   type WorktreeGetResult,
   type WorktreeMaterializeResult,
 } from "./git-protocol";
@@ -186,6 +190,73 @@ export class GitWorkspaceRuntime {
     const attempt = this.#journal.attempt(input.attemptId);
     if (!attempt) throw runtimeError("git_worktree_not_found", 404);
     return worktreeGetResultSchema.parse({ attempt });
+  }
+
+  async diffWorktree(params: unknown): Promise<WorktreeDiffResult> {
+    const input = worktreeDiffParamsSchema.parse(params);
+    const attempt = this.#journal.attempt(input.attemptId);
+    if (
+      !attempt ||
+      attempt.projectId !== input.projectId ||
+      attempt.runId !== input.runId ||
+      attempt.taskId !== input.taskId ||
+      attempt.stateVersion !== input.expectedStateVersion ||
+      attempt.baseSha !== input.baseSha ||
+      attempt.headSha !== input.headSha ||
+      !["ready", "retained"].includes(attempt.state)
+    ) {
+      throw runtimeError("git_diff_provenance_invalid", 409);
+    }
+    const repositoryRecord = this.#journal.repository(
+      attempt.repositoryId,
+      attempt.repositoryRevision,
+    );
+    if (
+      !repositoryRecord ||
+      repositoryRecord.projectId !== input.projectId ||
+      repositoryRecord.state !== "ready"
+    ) {
+      throw runtimeError("git_diff_repository_unavailable", 409);
+    }
+    const staged = this.staging.take(
+      attempt.repositoryId,
+      attempt.repositoryRevision,
+    );
+    if (
+      staged.registration.projectId !== input.projectId ||
+      staged.registration.workspaceBindingId !==
+        repositoryRecord.workspaceBindingId ||
+      staged.registration.workspaceBindingRevision !==
+        repositoryRecord.workspaceBindingRevision
+    ) {
+      throw runtimeError("git_diff_stage_mismatch", 409);
+    }
+    const manager = await this.manager(input.projectId);
+    const repository = await manager.attestRepository({
+      repositoryId: attempt.repositoryId,
+      repositoryPath: staged.canonicalPath,
+    });
+    if (
+      repository.receipt.canonicalHash !==
+        repositoryRecord.canonicalRepositoryHash ||
+      repository.receipt.canonicalByteCount !==
+        repositoryRecord.canonicalRepositoryByteCount
+    ) {
+      throw runtimeError("git_repository_identity_changed", 409);
+    }
+    const worktree = await manager.claimExisting(
+      repository.claim,
+      attempt,
+    );
+    return worktreeDiffResultSchema.parse({
+      protocolVersion: GIT_WORKSPACE_PROTOCOL_VERSION,
+      ...(await manager.diffSummary({
+        worktree,
+        attemptId: input.attemptId,
+        baseSha: input.baseSha,
+        headSha: input.headSha,
+      })),
+    });
   }
 
   async materializeWorktree(

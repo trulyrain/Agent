@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-07C2 인증된 loopback Run 투영 기반 완료, remote bind 비활성, 실제 GitLab first Run 보류**
+상태: **AC-07C3a Host-owned diff 투영 완료, remote bind 비활성, 실제 GitLab first Run 보류**
 작성 기준일: 2026-07-29
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -40,6 +40,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-07B loopback 관리 기반 보고서](./ac07b-loopback-remote-admin-report.md): schema v9 migration/rollback, redacted Host RPC, 관리 API/UI와 remote activation 보류 근거
 - [AC-07C1 loopback Passkey·세션 보고서](./ac07c-loopback-passkey-session-report.md): WebAuthn ES256, one-shot ceremony, short-lived cookie session과 rotation의 첫 보안 slice
 - [AC-07C2 인증된 원격 Run 투영 보고서](./ac07c2-authenticated-run-projection-report.md): Host 권한 판정, Inbox/Run/R1 승인과 artifact metadata의 loopback 최소 투영
+- [AC-07C3a Host-owned diff 투영 보고서](./ac07c3a-host-owned-diff-report.md): exact Run/Task/Attempt/workspace provenance와 content-free Git numstat projection
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계

@@ -6,10 +6,16 @@ const runtimeMock = vi.hoisted(() => ({
   getRun: vi.fn(),
   listRunTasks: vi.fn(),
   listRunEvents: vi.fn(),
+  registrySnapshot: vi.fn(),
   startApprovedRun: vi.fn(),
   rejectRun: vi.fn(),
 }));
-const host = vi.hoisted(() => ({ authorizeRemoteOperation: vi.fn() }));
+const host = vi.hoisted(() => ({
+  authorizeRemoteOperation: vi.fn(),
+  getGitWorktree: vi.fn(),
+  stageGitRepository: vi.fn(),
+  getGitWorktreeDiff: vi.fn(),
+}));
 
 vi.mock("@/server/runtime", () => ({
   ariRuntime: {
@@ -19,6 +25,7 @@ vi.mock("@/server/runtime", () => ({
       getRun: runtimeMock.getRun,
       listRunTasks: runtimeMock.listRunTasks,
       listRunEvents: runtimeMock.listRunEvents,
+      registrySnapshot: runtimeMock.registrySnapshot,
     },
     startApprovedRun: runtimeMock.startApprovedRun,
     rejectRun: runtimeMock.rejectRun,
@@ -27,17 +34,34 @@ vi.mock("@/server/runtime", () => ({
 vi.mock("@/server/agent-host/client", () => ({
   requireAgentHostClient: () => host,
 }));
+vi.mock("@/server/workspaces/backend", () => ({
+  LocalWorkspaceBackend: class {
+    async resolveGitRepositoryWorkspace() {
+      return { takeCanonicalRoot: () => "E:\\private\\source" };
+    }
+  },
+}));
 
 import { GET as getInbox } from "./inbox/route";
 import { GET as getRuns } from "./runs/route";
 import { GET as getRun } from "./runs/[runId]/route";
 import { GET as getArtifacts } from "./runs/[runId]/artifacts/route";
+import { GET as getDiff } from "./runs/[runId]/diff/route";
 import { POST as resolveApproval } from "./runs/[runId]/approval/route";
 import { resetRemoteRateLimitsForTest } from "@/server/remote-rate-limit";
+import { derivedRepositoryId } from "@/server/agent-host/work-runtime-worktree";
 
 const RUN_ID = "40000000-0000-4000-8000-000000000001";
 const TOKEN = Buffer.alloc(32, 0x11).toString("base64url");
 const CSRF = Buffer.alloc(32, 0x22).toString("base64url");
+const SOURCE_BINDING_ID = "workspace-source";
+const REPOSITORY_ID = derivedRepositoryId({
+  projectId: "project-1",
+  selection: {
+    sourceWorkspaceBindingId: SOURCE_BINDING_ID,
+    sourceRepositoryRelativePath: "",
+  },
+});
 
 describe("AC-07C2 authenticated remote projection", () => {
   beforeEach(() => {
@@ -48,6 +72,51 @@ describe("AC-07C2 authenticated remote projection", () => {
     runtimeMock.getRun.mockResolvedValue(run);
     runtimeMock.listRunTasks.mockResolvedValue([runTask()]);
     runtimeMock.listRunEvents.mockResolvedValue([runEvent()]);
+    runtimeMock.registrySnapshot.mockResolvedValue({
+      workspaceBindings: [
+        {
+          id: SOURCE_BINDING_ID,
+          projectId: "project-1",
+          revision: 1,
+          enabled: true,
+          userDisabled: false,
+          status: "ready",
+        },
+      ],
+    });
+    host.getGitWorktree.mockResolvedValue({
+      attempt: {
+        attemptId: "attempt-1",
+        projectId: "project-1",
+        runId: RUN_ID,
+        taskId: "task-1",
+        repositoryId: REPOSITORY_ID,
+        repositoryRevision: 1,
+        stateVersion: 3,
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+      },
+    });
+    host.stageGitRepository.mockResolvedValue({});
+    host.getGitWorktreeDiff.mockResolvedValue({
+      protocolVersion: 1,
+      attemptId: "attempt-1",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      diffSha256: "d".repeat(64),
+      fileCount: 1,
+      additions: 3,
+      deletions: 1,
+      truncated: false,
+      files: [
+        {
+          relativePath: "reports/result.md",
+          additions: 3,
+          deletions: 1,
+          binary: false,
+        },
+      ],
+    });
     runtimeMock.startApprovedRun.mockResolvedValue({
       ...run,
       status: "queued",
@@ -66,6 +135,8 @@ describe("AC-07C2 authenticated remote projection", () => {
               ? "inbox:read"
               : operation === "artifacts.read"
                 ? "artifacts:read"
+                : operation === "diff.read"
+                  ? "diff:read"
                 : operation === "approval.r1.resolve"
                   ? "approval:r1"
                   : "runs:read",
@@ -176,6 +247,61 @@ describe("AC-07C2 authenticated remote projection", () => {
       RUN_ID,
       "계획을 승인합니다.",
     );
+  });
+
+  it("returns Host-owned diff metadata without path or patch content", async () => {
+    const response = await getDiff(
+      request(`/api/remote/runs/${RUN_ID}/diff?attemptId=attempt-1`),
+      { params: Promise.resolve({ runId: RUN_ID }) },
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(body.remoteDiff).toMatchObject({
+      runId: RUN_ID,
+      taskId: "task-1",
+      attemptId: "attempt-1",
+      fileCount: 1,
+      files: [{ relativePath: "reports/result.md" }],
+    });
+    expect(host.stageGitRepository).toHaveBeenCalledWith(
+      expect.objectContaining({
+        registration: expect.objectContaining({
+          repositoryId: REPOSITORY_ID,
+          workspaceBindingId: SOURCE_BINDING_ID,
+        }),
+      }),
+    );
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain("private\\source");
+    expect(serialized).not.toContain("raw-private-content");
+    expect(serialized).not.toContain("patch");
+  });
+
+  it("rejects a diff whose Host attempt no longer matches the Run receipt", async () => {
+    host.getGitWorktree.mockResolvedValueOnce({
+      attempt: {
+        attemptId: "attempt-1",
+        projectId: "project-1",
+        runId: RUN_ID,
+        taskId: "task-1",
+        repositoryId: REPOSITORY_ID,
+        repositoryRevision: 1,
+        stateVersion: 3,
+        baseSha: "a".repeat(40),
+        headSha: "e".repeat(40),
+      },
+    });
+
+    const response = await getDiff(
+      request(`/api/remote/runs/${RUN_ID}/diff?attemptId=attempt-1`),
+      { params: Promise.resolve({ runId: RUN_ID }) },
+    );
+
+    expect(response.status).toBe(409);
+    expect(host.stageGitRepository).not.toHaveBeenCalled();
+    expect(host.getGitWorktreeDiff).not.toHaveBeenCalled();
   });
 });
 

@@ -223,6 +223,44 @@ describe("GitWorktreeManager real local Git acceptance", () => {
         "utf8",
       ),
     ).toBe("generated\n");
+    const diff = await fixture.manager.diffSummary({
+      worktree: attempt.worktree,
+      attemptId: "attempt-materialize",
+      baseSha: attempt.record.baseSha,
+      headSha: first.commitSha,
+    });
+    expect(diff).toMatchObject({
+      attemptId: "attempt-materialize",
+      baseSha: attempt.record.baseSha,
+      headSha: first.commitSha,
+      fileCount: 2,
+      additions: 2,
+      deletions: 1,
+      truncated: false,
+      files: [
+        {
+          relativePath: "README.md",
+          additions: 1,
+          deletions: 1,
+          binary: false,
+        },
+        {
+          relativePath: "src/generated.txt",
+          additions: 1,
+          deletions: 0,
+          binary: false,
+        },
+      ],
+    });
+    expect(JSON.stringify(diff)).not.toContain("updated");
+    await expect(
+      fixture.manager.diffSummary({
+        worktree: attempt.worktree,
+        attemptId: "attempt-materialize",
+        baseSha: attempt.record.baseSha,
+        headSha: attempt.record.baseSha,
+      }),
+    ).rejects.toMatchObject({ code: "git_diff_head_mismatch" });
     expect(
       await fixture.manager.status(attempt.worktree),
     ).toMatchObject({

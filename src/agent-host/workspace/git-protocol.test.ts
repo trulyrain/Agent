@@ -5,6 +5,8 @@ import {
   gitBranchNameSchema,
   repositoryRegisterParamsSchema,
   worktreeCreateParamsSchema,
+  worktreeDiffParamsSchema,
+  worktreeDiffResultSchema,
 } from "./git-protocol";
 
 describe("AC-04 Git workspace protocol", () => {
@@ -111,6 +113,61 @@ describe("AC-04 Git workspace protocol", () => {
         artifactRecordSchema.safeParse({
           ...input,
           relativePath,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("projects bounded diff metadata without patch content or absolute paths", () => {
+    const params = {
+      protocolVersion: 1,
+      attemptId: "attempt-one",
+      projectId: "project-one",
+      runId: "run-one",
+      taskId: "task-one",
+      expectedStateVersion: 3,
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+    };
+    expect(worktreeDiffParamsSchema.parse(params)).toEqual(params);
+    expect(
+      worktreeDiffParamsSchema.safeParse({
+        ...params,
+        worktreePath: "C:\\private\\attempt",
+      }).success,
+    ).toBe(false);
+
+    const result = {
+      protocolVersion: 1,
+      attemptId: "attempt-one",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      diffSha256: "c".repeat(64),
+      fileCount: 1,
+      additions: 2,
+      deletions: 1,
+      truncated: false,
+      files: [
+        {
+          relativePath: "src/result.ts",
+          additions: 2,
+          deletions: 1,
+          binary: false,
+        },
+      ],
+    };
+    expect(worktreeDiffResultSchema.parse(result)).toEqual(result);
+    expect(
+      worktreeDiffResultSchema.safeParse({
+        ...result,
+        files: [{ ...result.files[0], patch: "+ private content" }],
+      }).success,
+    ).toBe(false);
+    for (const relativePath of ["C:/secret", "../secret", "bad\nname.ts"]) {
+      expect(
+        worktreeDiffResultSchema.safeParse({
+          ...result,
+          files: [{ ...result.files[0], relativePath }],
         }).success,
       ).toBe(false);
     }

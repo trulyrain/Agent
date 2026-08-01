@@ -1,6 +1,6 @@
 # AC-07 Remote PWA와 운영 보안 실행 규격
 
-상태: **AC-07C2 인증된 loopback Run 투영 구현, remote bind 비활성**
+상태: **AC-07C3a Host-owned diff 투영 구현, remote bind 비활성**
 
 기준일: 2026-07-29
 
@@ -160,3 +160,23 @@ loopback은 OS 네트워크 경계가 이미 검증된 경우에만 HTTP 예외�
 질문 응답과 실제 Git diff는 안전한 Host 계약이 아직 없어 성공한 척 추가하지
 않았다. WebSocket revoke, mobile PWA, private TLS/overlay 및 실제 원격 canary도
 남아 있으므로 `remoteBindEnabled=false`를 유지한다.
+
+## 10. AC-07C3a 현재 구현
+
+2026-08-01 기준 diff 조회는 다음 안전 경계로 연결됐다.
+
+- browser는 Run ID와 public Attempt ID만 지정하며 filesystem path를 전달하지 않는다.
+- Next.js는 RunTask의 Host-issued worktree receipt, Host journal Attempt와 exact
+  project/run/task/base/head/state version을 교차 검증한다.
+- source workspace binding과 derived repository identity가 일치할 때만 canonical
+  repository path를 one-shot private stage로 Host에 전달한다.
+- Host는 repository identity와 owned worktree를 다시 attestation하고 base가 head의
+  ancestor인지 확인한 뒤 fixed Git `diff --numstat --no-renames`만 실행한다.
+- browser에는 상대경로, additions/deletions, binary flag와 diff hash만 전달한다.
+  patch hunk와 file content는 Host RPC 및 browser projection에 포함하지 않는다.
+- 결과는 최대 500 files, 전체 입력은 최대 10,000 files와 기존 Git 8 MiB output
+  bound 안에서 처리하며 unsafe/control-character path는 거절한다.
+
+이는 private file content를 허용하는 기능이 아니다. 실제 patch review는 별도
+분류/redaction 정책이 생길 때까지 비활성이다. clarification 응답, WebSocket revoke,
+mobile PWA와 private TLS/overlay가 남아 있어 remote bind는 계속 false다.

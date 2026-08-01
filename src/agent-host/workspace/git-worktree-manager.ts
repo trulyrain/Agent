@@ -25,6 +25,8 @@ import {
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u;
 const OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+const MAX_DIFF_FILES = 10_000;
+const MAX_PUBLIC_DIFF_FILES = 500;
 
 export interface AttestedRepository {
   repositoryId: string;
@@ -378,6 +380,80 @@ export class GitWorktreeManager {
     };
   }
 
+  async diffSummary(input: {
+    worktree: ManagedWorktreeClaim;
+    attemptId: string;
+    baseSha: string;
+    headSha: string;
+  }): Promise<{
+    attemptId: string;
+    baseSha: string;
+    headSha: string;
+    diffSha256: string;
+    fileCount: number;
+    additions: number;
+    deletions: number;
+    truncated: boolean;
+    files: Array<{
+      relativePath: string;
+      additions: number;
+      deletions: number;
+      binary: boolean;
+    }>;
+  }> {
+    assertIdentifier(input.attemptId);
+    assertObjectId(input.baseSha);
+    assertObjectId(input.headSha);
+    const proof = await this.#verifyOwnedWorktree(input.worktree);
+    if (proof.attemptId !== input.attemptId) {
+      throw worktreeError("git_worktree_unowned", 409);
+    }
+    const observedHead = await this.#text(proof.canonicalWorktree, [
+      "rev-parse",
+      "HEAD",
+    ]);
+    if (observedHead !== input.headSha) {
+      throw worktreeError("git_diff_head_mismatch", 409);
+    }
+    const ancestry = await this.#executor.run({
+      cwd: proof.canonicalWorktree,
+      args: ["merge-base", "--is-ancestor", input.baseSha, input.headSha],
+      allowExitCodes: [1],
+      maxOutputBytes: 64 * 1024,
+    });
+    ancestry.stdout.fill(0);
+    ancestry.stderr.fill(0);
+    if (ancestry.exitCode !== 0) {
+      throw worktreeError("git_diff_base_mismatch", 409);
+    }
+    const output = await this.#run(proof.canonicalWorktree, [
+      "diff",
+      "--numstat",
+      "--no-renames",
+      "-z",
+      input.baseSha,
+      input.headSha,
+      "--",
+    ]);
+    try {
+      const diffSha256 = createHash("sha256").update(output).digest("hex");
+      const files = parseNumstat(output);
+      return {
+        attemptId: input.attemptId,
+        baseSha: input.baseSha,
+        headSha: input.headSha,
+        diffSha256,
+        fileCount: files.length,
+        additions: files.reduce((total, file) => total + file.additions, 0),
+        deletions: files.reduce((total, file) => total + file.deletions, 0),
+        truncated: files.length > MAX_PUBLIC_DIFF_FILES,
+        files: files.slice(0, MAX_PUBLIC_DIFF_FILES),
+      };
+    } finally {
+      output.fill(0);
+    }
+  }
+
   async materializeTextFiles(input: {
     worktree: ManagedWorktreeClaim;
     attemptId: string;
@@ -715,6 +791,47 @@ function isInside(parent: string, candidate: string): boolean {
     !relative.startsWith("..") &&
     !path.isAbsolute(relative)
   );
+}
+
+function parseNumstat(value: Buffer): Array<{
+  relativePath: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}> {
+  const text = value.toString("utf8");
+  if (text.includes("\uFFFD")) {
+    throw worktreeError("git_diff_encoding_invalid", 409);
+  }
+  const records = text.split("\0").filter(Boolean);
+  if (records.length > MAX_DIFF_FILES) {
+    throw worktreeError("git_diff_too_large", 413);
+  }
+  return records.map((record) => {
+    const first = record.indexOf("\t");
+    const second = record.indexOf("\t", first + 1);
+    if (first < 1 || second <= first + 1) {
+      throw worktreeError("git_diff_format_invalid", 409);
+    }
+    const additionsText = record.slice(0, first);
+    const deletionsText = record.slice(first + 1, second);
+    const relativePath = record.slice(second + 1);
+    artifactRelativePathSchema.parse(relativePath);
+    if (/[\u0000-\u001f\u007f]/u.test(relativePath)) {
+      throw worktreeError("git_diff_path_invalid", 409);
+    }
+    const binary = additionsText === "-" && deletionsText === "-";
+    const additions = binary ? 0 : Number(additionsText);
+    const deletions = binary ? 0 : Number(deletionsText);
+    if (
+      (!binary && (!/^\d+$/u.test(additionsText) || !/^\d+$/u.test(deletionsText))) ||
+      !Number.isSafeInteger(additions) ||
+      !Number.isSafeInteger(deletions)
+    ) {
+      throw worktreeError("git_diff_format_invalid", 409);
+    }
+    return { relativePath, additions, deletions, binary };
+  });
 }
 
 function trimText(value: Buffer): string {

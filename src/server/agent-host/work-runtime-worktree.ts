@@ -214,8 +214,14 @@ export class HostOwnedWorkRuntimeWorktreeProvisioner {
   }
 }
 
-function derivedRepositoryId(
-  input: WorkRuntimeWorktreeInput,
+export function derivedRepositoryId(
+  input: Pick<WorkRuntimeWorktreeInput, "projectId"> & {
+    selection: Pick<
+      WorkRuntimeWorktreeSelection,
+      | "sourceWorkspaceBindingId"
+      | "sourceRepositoryRelativePath"
+    >;
+  },
 ): string {
   const digest = createHash("sha256")
     .update(input.projectId, "utf8")

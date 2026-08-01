@@ -76,6 +76,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "terminal.session.resize",
         "terminal.session.signal",
         "terminal.session.terminate",
+        "git.worktree.diff",
       ]),
     );
   });

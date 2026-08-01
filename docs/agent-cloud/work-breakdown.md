@@ -335,6 +335,19 @@ snapshot, task metadata, event data와 artifact content를 반환하지 않는�
 PWA는 다음 묶음이다. 이 항목들이 없으므로 AC07-01~04와 remote bind를 완료로
 표시하지 않는다.
 
+### AC-07C3a 현재 판정
+
+2026-08-01 기준 `git.worktree.diff` Host RPC와 인증된
+`/api/remote/runs/{runId}/diff`를 연결했다. diff는 Agent Host의 attested Git
+실행기가 exact base→head commit을 직접 계산하며 Run/Task/Attempt, worktree state
+version, repository/workspace revision과 canonical source stage가 모두 일치해야 한다.
+browser projection은 patch/file content 없이 상대경로, additions/deletions,
+binary 여부와 전체 SHA-256만 최대 500개 제공한다.
+
+Main Agent clarification 생성과 답변의 one-shot 실제 소비 계약은 아직 제품 실행
+흐름에 없으므로 `question.respond` route를 성공한 척 추가하지 않았다. WebSocket
+epoch disconnect, private TLS/overlay와 mobile PWA도 계속 다음 묶음이다.
+
 ## AC-08 — Custom Agent Platform
 
 목표: 사용자가 향후 맞춤형 Agent를 안전하게 추가하고 평가·배포·rollback한다.

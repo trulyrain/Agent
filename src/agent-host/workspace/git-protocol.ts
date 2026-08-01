@@ -228,6 +228,48 @@ export const worktreeGetResultSchema = z
   })
   .strict();
 
+const diffRelativePathSchema = artifactRelativePathSchema.refine(
+  (value) => !/[\u0000-\u001f\u007f]/u.test(value),
+  "The diff path contains control characters.",
+);
+
+export const worktreeDiffParamsSchema = z
+  .object({
+    protocolVersion: z.literal(GIT_WORKSPACE_PROTOCOL_VERSION),
+    attemptId: identifierSchema,
+    projectId: identifierSchema,
+    runId: identifierSchema,
+    taskId: identifierSchema,
+    expectedStateVersion: positiveIntegerSchema,
+    baseSha: gitObjectIdSchema,
+    headSha: gitObjectIdSchema,
+  })
+  .strict();
+
+export const worktreeDiffFileSchema = z
+  .object({
+    relativePath: diffRelativePathSchema,
+    additions: nonnegativeIntegerSchema,
+    deletions: nonnegativeIntegerSchema,
+    binary: z.boolean(),
+  })
+  .strict();
+
+export const worktreeDiffResultSchema = z
+  .object({
+    protocolVersion: z.literal(GIT_WORKSPACE_PROTOCOL_VERSION),
+    attemptId: identifierSchema,
+    baseSha: gitObjectIdSchema,
+    headSha: gitObjectIdSchema,
+    diffSha256: sha256Schema,
+    fileCount: nonnegativeIntegerSchema.max(10_000),
+    additions: nonnegativeIntegerSchema,
+    deletions: nonnegativeIntegerSchema,
+    truncated: z.boolean(),
+    files: z.array(worktreeDiffFileSchema).max(500),
+  })
+  .strict();
+
 export const materializedTextFileSchema = z
   .object({
     path: artifactRelativePathSchema,
@@ -304,6 +346,8 @@ export type WorktreeCreateResult = z.infer<
 >;
 export type WorktreeGetParams = z.infer<typeof worktreeGetParamsSchema>;
 export type WorktreeGetResult = z.infer<typeof worktreeGetResultSchema>;
+export type WorktreeDiffParams = z.infer<typeof worktreeDiffParamsSchema>;
+export type WorktreeDiffResult = z.infer<typeof worktreeDiffResultSchema>;
 export type WorktreeMaterializeParams = z.infer<
   typeof worktreeMaterializeParamsSchema
 >;
