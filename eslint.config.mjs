@@ -5,6 +5,9 @@ export default defineConfig([
   ...nextVitals,
   globalIgnores([
     ".next/**",
+    ".ari-build/**",
+    ".cache/**",
+    ".tmp-*/**",
     ".playwright/**",
     "playwright-report/**",
     "coverage/**",

@@ -2,6 +2,8 @@
 node_modules/
 .next/
 .ari-build/
+.cache/
+.tmp-*/
 out/
 coverage/
 *.tsbuildinfo

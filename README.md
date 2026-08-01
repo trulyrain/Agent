@@ -198,11 +198,30 @@ source branch는 remote에 미리 존재해야 합니다. merge, deploy, delete�
 ### 3. 검증 명령
 
 ```powershell
+npm run check:fast
 npm run check
+npm run test:e2e:prepare
+npm run test:e2e:fast -- tests/e2e/<scenario>.spec.ts
 npm run test:e2e
 ```
 
-`check`는 값 비노출 secret scan, typecheck, lint, unit test와 production build를 순서대로 실행합니다. E2E는 Playwright Chromium을 사용하며 Demo 모드, loopback 주소와 운영 데이터가 아닌 임시 `ARI_DATA_DIR`에서 desktop·tablet·mobile 기준선을 검사합니다. 처음 실행할 때 browser binary가 없다면 `npx playwright install chromium`이 필요합니다.
+`check:fast`는 개발 반복용 게이트입니다. secret scan, 증분 typecheck와 Agent Host
+build, 캐시된 lint, 현재 Git 변경과 연관된 Vitest를 실행하고 단계별 시간을 JSON으로
+출력합니다. 동일한 파일 내용으로 이미 성공한 연관 테스트는 콘텐츠 hash를 확인한 뒤
+재사용하며 `npm run test:changed:force`로 강제 재실행할 수 있습니다. 이 성공 캐시는
+로컬 개발 편의를 위한 것이며 CI에서는 사용하지 않습니다.
+
+`check`는 최종 acceptance 게이트로 값 비노출 secret scan, 전체 typecheck, Agent Host
+build, lint, 전체 unit test, production build와 Gateway restart를 계속 순서대로
+실행합니다. `check:fast`는 이를 대체하지 않습니다.
+
+빠른 E2E는 먼저 `test:e2e:prepare`로 현재 production build를 한 번 만들고 이후
+`test:e2e:fast`에서 해당 build를 재사용합니다. source나 설정이 build보다 새로우면
+fail closed하고 다시 prepare하라는 메시지를 표시합니다. `test:e2e:smoke`는 desktop
+한 화면만 빠르게 확인합니다. 전체 E2E는 기존 `npm run test:e2e`로 Demo 모드,
+loopback 주소와 운영 데이터가 아닌 임시 `ARI_DATA_DIR`에서 desktop·tablet·mobile
+기준선을 검사합니다. 처음 실행할 때 browser binary가 없다면
+`npx playwright install chromium`이 필요합니다.
 
 ### 4. 공급자 연결 진단과 복구 상태
 

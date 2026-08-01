@@ -25,11 +25,17 @@
     "rollback:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v9.ps1",
     "start": "next start -H 127.0.0.1",
     "start:agent-host": "npm run build:agent-host && node .ari-build/agent-host/main.js",
-    "lint": "eslint .",
+    "lint": "eslint . --cache --cache-location .cache/eslint --cache-strategy content",
+    "lint:full": "eslint . --no-cache",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --maxWorkers=4 --testTimeout=30000",
+    "test:changed": "node scripts/run-changed-tests.mjs",
+    "test:changed:force": "node scripts/run-changed-tests.mjs --force",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "test:e2e:prepare": "npm run build",
+    "test:e2e:fast": "node scripts/assert-next-build-fresh.mjs && playwright test --config playwright.fast.config.ts",
+    "test:e2e:smoke": "node scripts/assert-next-build-fresh.mjs && playwright test --config playwright.fast.config.ts --project desktop-chromium",
     "test:agent-host:restart": "node scripts/test-agent-host-gateway-restart.mjs",
     "test:runtime-broker:node": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-runtime-broker-node-addon.ps1 && npm run build:agent-host && node scripts/test-agent-host-windows-runtime-broker-probe.mjs",
     "test:runtime-broker:disabled-adapter": "npm run build:agent-host && node scripts/test-agent-host-windows-runtime-broker-disabled-adapter.mjs",
@@ -55,7 +61,9 @@
     "test:forge:push-host-crash": "npm run build:agent-host && node scripts/test-agent-host-forge-push-host-crash.mjs",
     "test:e2e:report": "playwright show-report",
     "check:secrets": "node scripts/check-secrets.mjs",
-    "check": "npm run check:secrets && npm run typecheck && npm run build:agent-host && npm run lint && npm test && npm run build && npm run test:agent-host:restart"
+    "check:fast": "node scripts/run-fast-check.mjs",
+    "check:ac07c": "npm run check:fast && npm run test:e2e:fast -- tests/e2e/remote-access-settings.spec.ts",
+    "check": "npm run check:secrets && npm run typecheck && npm run build:agent-host && npm run lint:full && npm test && npm run build && npm run test:agent-host:restart"
   },
   "engines": {
     "node": ">=20.9.0"

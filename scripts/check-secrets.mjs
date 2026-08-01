@@ -19,6 +19,7 @@ const rootFiles = [
   "next.config.ts",
   "package.json",
   "package-lock.json",
+  "playwright.fast.config.ts",
   "playwright.config.ts",
   "tsconfig.json",
   "vitest.config.ts",

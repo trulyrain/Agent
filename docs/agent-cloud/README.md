@@ -38,6 +38,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-06 Web Agent IDE Beta 완료 보고서](./ac06-web-agent-ide-beta-report.md): pane Workbench, Inbox/Review, provenance, Agent revision rollback, 반응형·접근성·Terminal canary evidence
 - [AC-07 Remote PWA·운영 보안 실행 규격](./ac07-remote-pwa-security-spec.md): device/passkey/session/revoke 최소 권한 계약과 remote bind 활성화 전 보안 게이트
 - [AC-07B loopback 관리 기반 보고서](./ac07b-loopback-remote-admin-report.md): schema v9 migration/rollback, redacted Host RPC, 관리 API/UI와 remote activation 보류 근거
+- [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계
 

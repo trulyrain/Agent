@@ -6,6 +6,8 @@
     "moduleResolution": "NodeNext",
     "rootDir": "src",
     "outDir": ".ari-build",
+    "incremental": true,
+    "tsBuildInfoFile": ".ari-build/agent-host.tsbuildinfo",
     "strict": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
