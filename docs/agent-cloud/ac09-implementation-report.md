@@ -38,6 +38,11 @@
   구독 기반 CLI의 USD 비용은 별도 측정할 수 없으며 응답의 estimated cost는 0이었다.
   Tool 결과에 넣은 동적 authorization canary는 redaction 뒤 모델에 전달됐고 임시
   SQLite/artifact 전체 byte scan에서 원문 누출 0건을 확인했다.
+- 같은 날 실제 Chat production composition도 `gpt-5.4-mini`로 3회 연속 완료했다.
+  Chat은 하위 Agent나 숨은 Work Run을 만들지 않고 선택된 Main Agent package의 R0
+  read-only Tool만 답변 ID 기반 ledger에 결합했다. 모델 요청은 6회였고 CLI가 보고한
+  사용량은 input 79,997 / output 548 / total 80,545 token이며 동적 authorization
+  canary의 임시 Web store/Host SQLite/artifact 원문 누출은 0건이다.
 
 ## 미충족 운영 gate
 
@@ -45,7 +50,7 @@
 |---|---|---|
 | MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
-| model Tool round-trip | 부분 충족 | package-bound Work production composition·실제 Codex 3회·요청별 사용량 정산 충족, Chat composition 필요 |
+| model Tool round-trip | 충족 | package-bound Work·Chat production composition, 실제 Codex 각 3회, 요청별 사용량과 UI ledger 충족 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
 이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
@@ -121,6 +126,11 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   구조화 Tool 요청 1회, Host의 exact allowlist 실행 1회, Tool 결과를 반영한 최종 모델
   합성 1회로 구성됐으며 총 6개 모델 요청을 요청별 telemetry로 수집했다.
 - 이 canary는 임시 Host DB/workspace와 서버 등록 R0 built-in fixture만 사용했다.
-  실제 MCP stdio process나 Browser credential 경계를 대신하지 않으며, Chat의 동기식
-  read-only Tool composition도 아직 연결하지 않았으므로 AC09-08 전체 완료 판정은
-  계속 보류한다.
+  실제 MCP stdio process나 Browser credential 경계를 대신하지 않는다.
+- Chat은 선택된 Main Agent package/model/policy hash와 답변 ID에서 파생된 전용 ledger
+  ID에 고정된다. R1/R2/R3, approval-bound, runtime drift, Provider/model drift는 첫 모델
+  호출 전에 차단하고 Tool 실행이 포함된 Chat은 자동 retry/fallback하지 않는다.
+- 실제 Codex Chat→R0 Tool→Chat 3회에서 정확히 3개 invocation과 6개 모델 usage를
+  기록했다. 답변의 `Tool n` 증거는 desktop/tablet/360px에서 같은 ledger를 우측
+  Tools & Browser 패널에 열었고 horizontal overflow는 0이었다. 이 결과로 AC09-08은
+  충족하되 MCP stdio와 Browser의 process/credential gate는 별도로 남는다.

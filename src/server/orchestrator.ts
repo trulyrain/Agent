@@ -52,6 +52,7 @@ import {
   DURABLE_SYNTHESIS_TASK_ID,
   DURABLE_VERIFICATION_TASK_ID,
 } from "./agent-host/durable-work-contract";
+import { managedToolPolicyHash } from "./agent-host/managed-tool-policy";
 import {
   answerCommitment,
   createPendingWorkClarification,
@@ -296,6 +297,14 @@ export interface ChatInput {
   signal?: AbortSignal;
   trustedSystemContext?: string;
   responseId?: string;
+  /** Exact Main Agent revision selected server-side for this direct Chat. */
+  mainAgentSelection?: WorkAgentModelSelection;
+}
+
+export interface ManagedToolExecutionSummary {
+  runId: string;
+  invocationIds: string[];
+  modelRequestCount: number;
 }
 
 export interface ChatResult {
@@ -303,6 +312,7 @@ export interface ChatResult {
   response: ModelResponse;
   route: RoutingDecision;
   executionSnapshot: ExecutionSnapshot;
+  managedTools?: ManagedToolExecutionSummary;
 }
 
 export interface PlanWorkInput {
@@ -437,6 +447,7 @@ interface InvokeResult {
   response: ModelResponse;
   route: RoutingDecision;
   snapshot: ExecutionSnapshot;
+  managedTools?: ManagedToolExecutionSummary;
 }
 
 const SPECIALIST_ROLES = new Set<Role>([
@@ -511,6 +522,27 @@ export class AriOrchestrator {
     const persistedHistory = input.history
       ? input.history
       : ((await this.persistence?.listMessages?.(input.threadId)) ?? []);
+    const selection = input.mainAgentSelection;
+    if (
+      selection &&
+      (selection.providerId !== input.preferredProvider ||
+        selection.model !== input.preferredModel)
+    ) {
+      throw new StoreConflictError(
+        "The Chat Agent revision does not match the exact selected Provider and model.",
+      );
+    }
+    if (
+      selection?.managedToolIds?.length &&
+      (!selection.packageBinding || !selection.capabilities?.includes("tools"))
+    ) {
+      throw new StoreConflictError(
+        "Synchronous Chat Tools require an evaluated package and a Tool-capable model.",
+      );
+    }
+    const packageInstructions = selection && this.loadAgentInstructions
+      ? await this.loadAgentInstructions(selection)
+      : undefined;
     const assistantMetadata: Message["metadata"] = {
       startedAt: new Date().toISOString(),
       requestedProvider: input.preferredProvider ?? "auto",
@@ -546,11 +578,25 @@ export class AriOrchestrator {
       ...(input.trustedSystemContext
         ? [{ role: "system" as const, content: input.trustedSystemContext }]
         : []),
+      ...(packageInstructions
+        ? [{
+            role: "system" as const,
+            content: `Approved custom Agent package instructions:\n${packageInstructions}`,
+          }]
+        : []),
       ...persistedHistory.map(toChatMessage),
       { role: "user", content: input.userMessage },
     ];
     try {
       throwIfAborted(input.signal);
+      const managedToolExecution = selection?.managedToolIds?.length
+        ? createChatManagedToolExecution(
+            selection,
+            input.projectId,
+            input.threadId,
+            pendingAssistant.id,
+          )
+        : undefined;
       const invoked = await this.invoke({
         request: {
           messages,
@@ -572,8 +618,12 @@ export class AriOrchestrator {
           maxOutputTokens: 4_000,
         },
         context: { threadId: input.threadId },
-        agentDefinitionId: input.agentDefinitionId,
-        agentDefinitionRevision: input.agentDefinitionRevision,
+        agentDefinitionId:
+          selection?.agentDefinitionId ?? input.agentDefinitionId,
+        agentDefinitionRevision:
+          selection?.agentDefinitionRevision ?? input.agentDefinitionRevision,
+        ...(selection ? { runtimeSelection: selection } : {}),
+        ...(managedToolExecution ? { managedToolExecution } : {}),
       });
       throwIfAborted(input.signal);
       const message: ChatMessage = {
@@ -592,6 +642,15 @@ export class AriOrchestrator {
           actualModel: invoked.response.model,
           reasoningEffort: input.reasoningEffort ?? "auto",
           executionSnapshot: invoked.snapshot as unknown as JsonValue,
+          ...(invoked.managedTools
+            ? {
+                managedToolRunId: invoked.managedTools.runId,
+                managedToolInvocationCount:
+                  invoked.managedTools.invocationIds.length,
+                managedToolModelRequestCount:
+                  invoked.managedTools.modelRequestCount,
+              }
+            : {}),
         },
       });
       return {
@@ -599,6 +658,7 @@ export class AriOrchestrator {
         response: invoked.response,
         route: invoked.route,
         executionSnapshot: invoked.snapshot,
+        ...(invoked.managedTools ? { managedTools: invoked.managedTools } : {}),
       };
     } catch (error) {
       const cancelled = input.signal?.aborted || isAbortError(error);
@@ -1852,13 +1912,25 @@ export class AriOrchestrator {
       task: WorkTask;
       selection: WorkAgentModelSelection;
     };
+    managedToolExecution?: {
+      selection: WorkAgentModelSelection;
+      reservation: DurableAttemptReservation;
+      context: {
+        projectId: string;
+        threadId: string;
+        runId: string;
+        taskId: string;
+      };
+    };
   }): Promise<InvokeResult> {
     const excluded = new Set(options.route.excludedProviders ?? []);
     let lastError: unknown;
-    const retryLimit = Math.min(
-      9,
-      Math.max(0, options.runtimeSelection?.retryLimit ?? 1),
-    );
+    const retryLimit = options.managedToolExecution
+      ? 0
+      : Math.min(
+          9,
+          Math.max(0, options.runtimeSelection?.retryLimit ?? 1),
+        );
     for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
       throwIfAborted(options.request.signal);
       let route: RoutingDecision;
@@ -1895,21 +1967,44 @@ export class AriOrchestrator {
         }
         const runtimeExecution = options.runtimeSelection?.runtimeExecution;
         const taskId = options.context.taskId;
-        const managedRoundTrip =
-          this.executeManagedToolRoundTrip &&
-          durableReservation?.managedToolProvenance &&
-          options.runtimeSelection?.managedToolIds?.length &&
-          options.projectId && options.context.runId && taskId &&
-          !runtimeExecution &&
-          route.providerId === options.runtimeSelection.providerId &&
-          route.model === options.runtimeSelection.model
+        const managedInput = options.managedToolExecution ??
+          (durableReservation?.managedToolProvenance &&
+            options.runtimeSelection?.managedToolIds?.length &&
+            options.projectId && options.context.runId && taskId &&
+            !runtimeExecution
+            ? {
+                selection: options.runtimeSelection,
+                reservation: durableReservation,
+                context: {
+                  projectId: options.projectId,
+                  threadId: options.context.threadId,
+                  runId: options.context.runId,
+                  taskId,
+                },
+              }
+            : undefined);
+        if (
+          managedInput &&
+          (route.providerId !== managedInput.selection.providerId ||
+            route.model !== managedInput.selection.model)
+        ) {
+          throw new StoreConflictError(
+            "Managed Tool execution cannot change Provider or model after authorization.",
+          );
+        }
+        if (managedInput && !this.executeManagedToolRoundTrip) {
+          throw new StoreConflictError(
+            "Managed Tool execution is not configured on this server.",
+          );
+        }
+        const managedRoundTrip = managedInput && this.executeManagedToolRoundTrip
             ? await this.executeManagedToolRoundTrip({
                 request: { ...options.request, model: route.model },
                 providerId: route.providerId,
                 model: route.model,
-                selection: options.runtimeSelection,
-                reservation: durableReservation,
-                context: { projectId: options.projectId, threadId: options.context.threadId, runId: options.context.runId, taskId },
+                selection: managedInput.selection,
+                reservation: managedInput.reservation,
+                context: managedInput.context,
               })
             : undefined;
         const response = managedRoundTrip?.response ?? (runtimeExecution &&
@@ -1996,7 +2091,10 @@ export class AriOrchestrator {
           resolvedReasoning: options.request.reasoningEffort ?? "auto",
           agentDefinitionId: options.agentDefinitionId,
           agentDefinitionRevision: options.agentDefinitionRevision,
-          toolGrant: options.request.toolAllowlist,
+          toolGrant: [...new Set([
+            ...(options.request.toolAllowlist ?? []),
+            ...(managedInput?.selection.managedToolIds ?? []),
+          ])].sort(),
           capturedAt: new Date().toISOString(),
         };
         const snapshot = this.persistence?.resolveExecutionSnapshot
@@ -2017,7 +2115,20 @@ export class AriOrchestrator {
           );
           durableSettled = true;
         }
-        return { response, route, snapshot };
+        return {
+          response,
+          route,
+          snapshot,
+          ...(managedRoundTrip
+            ? {
+                managedTools: {
+                  runId: managedInput!.context.runId,
+                  invocationIds: [...managedRoundTrip.toolInvocationIds],
+                  modelRequestCount: managedRoundTrip.modelRequestCount,
+                },
+              }
+            : {}),
+        };
       } catch (error) {
         if (
           durableReservation &&
@@ -2880,6 +2991,39 @@ function executionSignal(
   ) return parent;
   const timeout = AbortSignal.timeout(Math.min(timeoutMs, 86_400_000));
   return parent ? AbortSignal.any([parent, timeout]) : timeout;
+}
+
+function createChatManagedToolExecution(
+  selection: WorkAgentModelSelection,
+  projectId: string,
+  threadId: string,
+  responseMessageId: string,
+) {
+  if (!selection.packageBinding || !selection.managedToolIds?.length) {
+    throw new StoreConflictError(
+      "Synchronous Chat Tools require exact package provenance.",
+    );
+  }
+  const runId = `chat-tool:${responseMessageId}`;
+  const taskId = `chat-tool-task:${responseMessageId}`;
+  const attemptId = `chat-tool-attempt:${responseMessageId}`;
+  return {
+    selection,
+    reservation: {
+      attemptId,
+      dispatchId: `chat-tool-dispatch:${responseMessageId}`,
+      schedulerEpoch: 1,
+      managedToolProvenance: {
+        attemptGeneration: 1,
+        packageDigestSha256: selection.packageBinding.digestSha256,
+        policyHashSha256: managedToolPolicyHash({
+          ...selection,
+          packageBinding: selection.packageBinding,
+        }),
+      },
+    },
+    context: { projectId, threadId, runId, taskId },
+  };
 }
 
 function effectiveBudgetUsd(

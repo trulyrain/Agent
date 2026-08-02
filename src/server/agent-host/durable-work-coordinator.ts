@@ -19,6 +19,7 @@ import {
   DURABLE_SYNTHESIS_TASK_ID,
   DURABLE_VERIFICATION_TASK_ID,
 } from "./durable-work-contract";
+import { managedToolPolicyHash } from "./managed-tool-policy";
 
 interface SnapshotTask {
   run_id: string;
@@ -390,14 +391,9 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
       ? {
           attemptGeneration: attemptNumber,
           packageDigestSha256: input.selection.packageBinding.digestSha256,
-          policyHashSha256: payloadHash({
-            domain: "ari-managed-tool-policy-v1",
-            agentDefinitionId: input.selection.agentDefinitionId,
-            agentDefinitionRevision: input.selection.agentDefinitionRevision,
-            packageDigestSha256: input.selection.packageBinding.digestSha256,
-            permissionPolicyId: input.selection.permissionPolicyId ?? "",
-            managedToolIds: [...new Set(input.selection.managedToolIds)].sort(),
-            toolAllowlist: [...new Set(input.selection.toolAllowlist ?? [])].sort(),
+          policyHashSha256: managedToolPolicyHash({
+            ...input.selection,
+            packageBinding: input.selection.packageBinding,
           }),
         }
       : undefined;

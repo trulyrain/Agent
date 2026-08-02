@@ -43,6 +43,7 @@
     "test:agent-host:restart": "node scripts/test-agent-host-gateway-restart.mjs",
     "test:managed-browser:production": "npm run build:agent-host && node scripts/test-managed-browser-production.mjs",
     "test:work-tools:codex-canary": "node scripts/test-work-managed-tool-codex-canary.mjs",
+    "test:chat-tools:codex-canary": "node scripts/test-chat-managed-tool-codex-canary.mjs",
     "test:runtime-broker:node": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-runtime-broker-node-addon.ps1 && npm run build:agent-host && node scripts/test-agent-host-windows-runtime-broker-probe.mjs",
     "test:runtime-broker:disabled-adapter": "npm run build:agent-host && node scripts/test-agent-host-windows-runtime-broker-disabled-adapter.mjs",
     "test:runtime-broker:synthetic-controller": "npm run build:agent-host && node scripts/test-windows-runtime-broker-synthetic-controller.mjs",

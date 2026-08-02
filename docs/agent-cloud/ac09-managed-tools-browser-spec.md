@@ -125,12 +125,15 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했다.
   2026-08-02 실제 Codex CLI `gpt-5.4-mini` 모델→Host Tool→모델 왕복도 임시
   Host/workspace에서 3회 연속 통과했다(6 model requests, 79,523 total tokens,
-  authorization canary의 SQLite/artifact 원문 누출 0). Chat 동기식 read-only Tool
-  연결은 아직 없다.
+  authorization canary의 SQLite/artifact 원문 누출 0).
+- package-bound Main Agent의 Chat 동기식 Tool도 R0/read-only runtime에 한해 연결됐다.
+  실제 Codex CLI `gpt-5.4-mini` Chat→Tool→Chat 3회가 통과했고 6 model requests,
+  80,545 total tokens, Web store/Host SQLite/artifact authorization canary 원문 누출
+  0건을 확인했다. 답변 증거에서 exact Chat ledger를 여는 반응형 UI도 검증했다.
 - 실제 MCP/Browser secret canary의 process/log/argv/SQLite export 전 구간 0건과
   외부 process crash injection.
 
-따라서 AC09-03/05와 UI 자동화 기준선은 충족했지만 AC09-04/06/07/08/09의 운영
+따라서 AC09-03/05/08과 UI 자동화 기준선은 충족했지만 AC09-04/06/07/09의 운영
 판정은 부분 충족이다. AC-07 DNS/TLS 실제 원격 canary와 remote bind도 계속 분리해
 보류한다.
 

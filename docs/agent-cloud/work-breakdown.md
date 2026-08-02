@@ -405,11 +405,11 @@ stale-settlement 차단, content-addressed Browser artifact 계약, Agent Studio
 Tools & Browser Workbench를 구현했다. desktop/tablet/360px 접근성과 overflow
 검증도 통과했다.
 
-단, 실제 `mcp-stdio` Job Object orphan-0, production Browser adapter, 실제 모델의
-구조화 Tool round-trip과 end-to-end secret canary는 아직 운영 evidence가 없다.
-따라서 AC-09A~G 구현 작업은 한 번 순회했고 production Browser positive canary까지
-통과했지만, native MCP stdio orphan-0, Browser crash/credential canary와 실제 model
-Tool round-trip이 남아 AC-09 전체 완료 판정은 보류한다.
+단, 실제 `mcp-stdio` Job Object orphan-0와 Browser process crash/실제 credential
+end-to-end secret canary는 아직 운영 evidence가 없다. AC-09A~G 구현 작업은 한 번
+순회했고 production Browser positive canary와 실제 Codex 기반 Work/Chat Tool
+round-trip을 각각 3회 통과했다. native MCP stdio와 Browser의 남은 운영 gate 전에는
+AC-09 전체 완료 판정을 보류한다.
 세부 evidence는 [AC-09 Managed Tools & Browser Runtime 구현 보고서](./ac09-implementation-report.md)와
 [실행 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
 

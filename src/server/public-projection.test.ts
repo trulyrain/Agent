@@ -52,6 +52,9 @@ describe("public API projection", () => {
       metadata: {
         startedAt: TIMESTAMP,
         reasoningEffort: "medium",
+        managedToolRunId: "chat-tool:message-public",
+        managedToolInvocationCount: 2,
+        managedToolModelRequestCount: 3,
         workspaceDir: "C:\\server\\private-workspace",
         executionSnapshot: {
           policyHash: "private-policy-hash",
@@ -227,6 +230,9 @@ describe("public API projection", () => {
     expect(publicMessage.metadata).toEqual({
       startedAt: TIMESTAMP,
       reasoningEffort: "medium",
+      managedToolRunId: "chat-tool:message-public",
+      managedToolInvocationCount: 2,
+      managedToolModelRequestCount: 3,
     });
     expect(publicRun).not.toHaveProperty("executionSnapshot");
     expect(publicRun).not.toHaveProperty("metadata");

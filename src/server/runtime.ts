@@ -45,6 +45,7 @@ import { HostOwnedWorkRuntimeWorktreeProvisioner } from "./agent-host/work-runti
 import { AgentHostDurableWorkCoordinator } from "./agent-host/durable-work-coordinator";
 import { ManagedToolOrchestrator } from "./agent-host/managed-tool-orchestrator";
 import { ManagedToolRoundTrip } from "./agent-host/managed-tool-roundtrip";
+import { managedToolPolicyHash } from "./agent-host/managed-tool-policy";
 import { createReadOnlyWorkRuntimePolicy } from "./agent-host/runtime-policy";
 import {
   AriOrchestrator,
@@ -1877,6 +1878,14 @@ export function createManagedToolRoundTripExecutor(
     if (input.selection.packageBinding.digestSha256 !== provenance.packageDigestSha256) {
       throw new StoreConflictError("Managed Tool package provenance changed before dispatch.");
     }
+    if (
+      managedToolPolicyHash({
+        ...input.selection,
+        packageBinding: input.selection.packageBinding,
+      }) !== provenance.policyHashSha256
+    ) {
+      throw new StoreConflictError("Managed Tool policy provenance changed before dispatch.");
+    }
     const [runtimeResult, capabilityResult] = await Promise.all([
       host.getManagedToolRuntimes(),
       host.getAgentCapabilityRegistry(),
@@ -1896,14 +1905,16 @@ export function createManagedToolRoundTripExecutor(
       );
       if (
         !capability || !runtime ||
-        capability.risk === "R2" || capability.risk === "R3" ||
+        (input.request.mode === "chat"
+          ? capability.risk !== "R0"
+          : capability.risk === "R2" || capability.risk === "R3") ||
         runtime.capabilityRegistryRevision !== capabilityRegistry.revision ||
         runtime.state !== "ready" || !runtime.dispatchReady ||
         runtime.approvalPolicy !== "risk-gated" ||
         !runtime.operationAllowlist?.length
       ) {
         throw new StoreConflictError(
-          `Managed Tool '${toolId}' is not eligible for synchronous Work execution.`,
+          `Managed Tool '${toolId}' is not eligible for synchronous ${input.request.mode === "chat" ? "Chat" : "Work"} execution.`,
         );
       }
       allowed.set(toolId, new Set(runtime.operationAllowlist));

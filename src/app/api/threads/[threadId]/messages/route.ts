@@ -140,7 +140,7 @@ export async function POST(
       const mainAgent = await ariRuntime.resolveAgentForModelSelection(
         "main",
         modelSelection,
-        { mode: "work", sensitivity },
+        { mode: "work", sensitivity, projectId: project.id },
       );
       if (!mainAgent) {
         throw new StoreConflictError(
@@ -151,6 +151,18 @@ export async function POST(
       agentDefinitionRevision = mainAgent.agentDefinitionRevision;
       agentDisplayName = mainAgent.agentDisplayName;
       mainAgentSelection = mainAgent;
+    } else {
+      const chatAgent = await ariRuntime.resolveAgentForModelSelection(
+        "main",
+        modelSelection,
+        { mode: "chat", sensitivity, projectId: project.id },
+      );
+      if (chatAgent) {
+        agentDefinitionId = chatAgent.agentDefinitionId;
+        agentDefinitionRevision = chatAgent.agentDefinitionRevision;
+        agentDisplayName = chatAgent.agentDisplayName;
+        mainAgentSelection = chatAgent;
+      }
     }
 
     if (thread.mode === "chat") {
@@ -167,6 +179,7 @@ export async function POST(
           } : {}),
           agentDefinitionId,
           agentDefinitionRevision,
+          mainAgentSelection,
           trustedSystemContext,
         }, input.responseId);
         return NextResponse.json({
@@ -174,6 +187,7 @@ export async function POST(
           message: result.message,
           provider: result.response.provider,
           model: result.response.model,
+          ...(result.managedTools ? { managedTools: result.managedTools } : {}),
         });
       } catch (error) {
         if (!systemInfoFallback) throw error;

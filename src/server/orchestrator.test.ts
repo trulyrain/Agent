@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ModelResponse, ProviderReadiness, Role } from "@/core/types";
 import {
@@ -190,6 +190,24 @@ class BlockingProvider implements ModelProvider {
   }
 }
 
+function modelResponse(text: string, totalTokens: number): ModelResponse {
+  return {
+    id: crypto.randomUUID(),
+    provider: "lifecycle-test",
+    model: "test-model",
+    text,
+    finishReason: "stop",
+    usage: {
+      inputTokens: totalTokens - 2,
+      outputTokens: 2,
+      totalTokens,
+      estimatedCostUsd: 0,
+    },
+    usageSource: "provider_reported",
+    costSource: "provider_reported",
+  };
+}
+
 function fixture() {
   const provider = new LifecycleProvider();
   const gateway = new ProviderGateway([provider]);
@@ -209,6 +227,110 @@ describe("AriOrchestrator", () => {
     });
     expect(result.message).toEqual({ role: "assistant", content: "chat answer" });
     expect(result.route.providerId).toBe("lifecycle-test");
+  });
+
+  it("executes an exact package-bound Chat Tool once and persists safe evidence", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ari-chat-tool-"));
+    try {
+      const store = new AriJsonStore({ dataDir: directory });
+      await store.initialize();
+      const project = (await store.listProjects())[0]!;
+      const thread = await store.createThread({ projectId: project.id, mode: "chat" });
+      const provider = new LifecycleProvider();
+      const gateway = new ProviderGateway([provider]);
+      const first = modelResponse("tool-plan", 11);
+      const final = modelResponse("tool-backed chat answer", 13);
+      const executeManagedToolRoundTrip = vi.fn(async (input) => ({
+        response: {
+          ...final,
+          usage: {
+            inputTokens: 24,
+            outputTokens: 6,
+            totalTokens: 30,
+            estimatedCostUsd: 0,
+          },
+        },
+        toolInvocationIds: ["tool-invocation:chat:1"],
+        modelRequestCount: 2,
+        modelUsage: [
+          { response: first, latencyMs: 3 },
+          { response: final, latencyMs: 4 },
+        ],
+      }));
+      const orchestrator = new AriOrchestrator({
+        gateway,
+        router: new DeterministicModelRouter(gateway, "balanced"),
+        persistence: createStorePersistence(store),
+        executeManagedToolRoundTrip,
+        loadAgentInstructions: async () => "Use the approved read-only release Tool when needed.",
+      });
+      const selection = {
+        agentDefinitionId: "agent:main:chat-tools:v1",
+        agentDefinitionRevision: 1,
+        agentDisplayName: "Chat Tool Agent",
+        providerId: provider.descriptor.id,
+        model: provider.descriptor.model,
+        reasoningEffort: "auto" as const,
+        capabilities: ["chat", "tools"],
+        managedToolIds: ["builtin:release"],
+        toolAllowlist: [],
+        fallbackPolicy: "policy-routed" as const,
+        permissionPolicyId: "policy:default:ask",
+        retryLimit: 4,
+        packageBinding: {
+          packageId: "agent.chat-tools",
+          version: "1.0.0",
+          digestSha256: "a".repeat(64),
+          publisherId: "publisher:local",
+        },
+      };
+
+      const result = await orchestrator.chat({
+        projectId: project.id,
+        threadId: thread.id,
+        userMessage: "Look up the release.",
+        preferredProvider: provider.descriptor.id,
+        preferredModel: provider.descriptor.model,
+        mainAgentSelection: selection,
+      });
+
+      expect(result.message.content).toBe("tool-backed chat answer");
+      expect(result.managedTools).toMatchObject({
+        invocationIds: ["tool-invocation:chat:1"],
+        modelRequestCount: 2,
+      });
+      expect(result.managedTools?.runId).toMatch(/^chat-tool:/u);
+      expect(executeManagedToolRoundTrip).toHaveBeenCalledTimes(1);
+      expect(executeManagedToolRoundTrip.mock.calls[0]?.[0]).toMatchObject({
+        request: { mode: "chat", role: "main" },
+        providerId: provider.descriptor.id,
+        model: provider.descriptor.model,
+        selection,
+        reservation: {
+          schedulerEpoch: 1,
+          managedToolProvenance: {
+            attemptGeneration: 1,
+            packageDigestSha256: "a".repeat(64),
+            policyHashSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+          },
+        },
+      });
+      expect(provider.requests).toHaveLength(0);
+      const assistant = (await store.listMessages(thread.id)).find(
+        (message) => message.role === "assistant",
+      );
+      expect(assistant).toMatchObject({
+        status: "completed",
+        metadata: {
+          managedToolRunId: result.managedTools?.runId,
+          managedToolInvocationCount: 1,
+          managedToolModelRequestCount: 2,
+        },
+      });
+      expect((await store.snapshot()).usageEntries).toHaveLength(2);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("persists user cancellation without retrying a fallback provider or usage", async () => {

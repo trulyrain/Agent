@@ -272,10 +272,17 @@ const PUBLIC_MESSAGE_METADATA_FIELDS = new Set([
   "actualProvider",
   "actualModel",
   "reasoningEffort",
+  "managedToolRunId",
+  "managedToolInvocationCount",
+  "managedToolModelRequestCount",
 ]);
 const PUBLIC_MESSAGE_BOOLEAN_METADATA_FIELDS = new Set([
   "cancelled",
   "interrupted",
+]);
+const PUBLIC_MESSAGE_NUMBER_METADATA_FIELDS = new Set([
+  "managedToolInvocationCount",
+  "managedToolModelRequestCount",
 ]);
 const PUBLIC_RUNTIME_STATUS_STATES = new Set([
   "starting",
@@ -342,7 +349,9 @@ export function toPublicMessage(message: Message): PublicMessage {
               PUBLIC_MESSAGE_METADATA_FIELDS.has(key) &&
               (PUBLIC_MESSAGE_BOOLEAN_METADATA_FIELDS.has(key)
                 ? typeof value === "boolean"
-                : typeof value === "string"),
+                : PUBLIC_MESSAGE_NUMBER_METADATA_FIELDS.has(key)
+                  ? typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+                  : typeof value === "string"),
           )
           .map(([key, value]) => [key, structuredClone(value)]),
       )

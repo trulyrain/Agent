@@ -36,6 +36,7 @@ import {
   Square,
   SquareTerminal,
   Waypoints,
+  Wrench,
   Pin,
   Trash2,
   X,
@@ -834,6 +835,13 @@ function metadataBoolean(message: MessageView, key: string) {
   return message.metadata?.[key] === true;
 }
 
+function metadataNumber(message: MessageView, key: string) {
+  const value = message.metadata?.[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 function elapsedLabel(startedAt: string | undefined, now: number) {
   const started = startedAt ? new Date(startedAt).getTime() : Number.NaN;
   const seconds = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : 0;
@@ -1117,6 +1125,10 @@ export function AriApp() {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   const activeRunId = activeRun?.id;
   const activeRunStatus = activeRun?.status;
+  const activeChatToolRunId = [...messages]
+    .reverse()
+    .map((message) => metadataText(message, "managedToolRunId"))
+    .find(Boolean);
   const inboxItems = buildInboxItems(
     state.runs,
     state.threads,
@@ -2626,6 +2638,7 @@ export function AriApp() {
                       <time>{formatTime(message.createdAt)}</time>
                       {(message.provider || message.model) && <span title="실제 요청 처리 모델">{[message.provider, message.model].filter(Boolean).join(" / ")}</span>}
                       {metadataText(message, "reasoningEffort") && <span title="적용된 추론 강도">추론 {reasoningEffortLabels[metadataText(message, "reasoningEffort") as ReasoningEffort] ?? metadataText(message, "reasoningEffort")}</span>}
+                      {(metadataNumber(message, "managedToolInvocationCount") ?? 0) > 0 && <button type="button" className="message-tool-evidence" onClick={() => openWorkbenchSurface("browser")} title="Host가 기록한 Managed Tool 실행 이력 보기"><Wrench size={13} /> Tool {metadataNumber(message, "managedToolInvocationCount")}</button>}
                     </div>
                     {message.status === "pending" || message.status === "streaming" ? (
                       <div className="thinking"><span /><span /><span /> Ari가 생각하고 있습니다 <time>{elapsedLabel(metadataText(message, "startedAt") ?? message.createdAt, clock)}</time></div>
@@ -3045,7 +3058,7 @@ export function AriApp() {
             if (surface === "browser") {
               return (
                 <ManagedBrowserPanel
-                  runId={activeRun?.id}
+                  runId={activeRun?.id ?? activeChatToolRunId}
                   executionLabels={toolExecutionLabels}
                   onClose={() => setInspectorOpen(false)}
                 />

@@ -84,6 +84,79 @@ test("AC09 Tool and Browser workbench surface stays accessible without horizonta
   expect(result.violations.filter((item) => item.impact === "critical" || item.impact === "serious")).toEqual([]);
 });
 
+test("AC09 Chat Tool evidence opens the exact Host invocation ledger", async ({ page, request }) => {
+  const bootstrap = await (await request.get("/api/bootstrap")).json();
+  const now = new Date().toISOString();
+  const project = {
+    ...(bootstrap.projects[0] ?? {}),
+    id: "ac09-chat-tool-project",
+    name: "AC09 Chat Tool project",
+    status: "active",
+    sensitivity: "internal",
+    updatedAt: now,
+  };
+  const thread = {
+    id: "ac09-chat-tool-thread",
+    projectId: project.id,
+    title: "Chat Tool evidence",
+    mode: "chat",
+    status: "active",
+    temporary: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const runId = "chat-tool:message-tool-assistant";
+  const messages = [
+    { id: "message-tool-user", threadId: thread.id, role: "user", content: "릴리스를 확인해줘", status: "completed", createdAt: now, updatedAt: now },
+    { id: "message-tool-assistant", threadId: thread.id, role: "assistant", content: "검증된 릴리스입니다.", status: "completed", provider: "codex", model: "gpt-5.4-mini", metadata: { managedToolRunId: runId, managedToolInvocationCount: 1, managedToolModelRequestCount: 2 }, createdAt: now, updatedAt: now },
+  ];
+  let requestedRunId = "";
+  await page.route("**/api/bootstrap*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+      ...bootstrap,
+      projects: [project],
+      threads: [thread],
+      messages,
+      runs: [],
+      settings: { ...bootstrap.settings, ui: { ...bootstrap.settings?.ui, lastActiveProjectId: project.id } },
+    }) });
+  });
+  await page.route("**/api/managed-browser/sessions*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [] }) });
+  });
+  await page.route("**/api/managed-tools/invocations*", async (route) => {
+    requestedRunId = new URL(route.request().url()).searchParams.get("runId") ?? "";
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ invocations: [{
+      invocationId: "tool-invocation:chat:1",
+      version: 3,
+      toolId: "builtin:release",
+      configurationRevision: 1,
+      runtimeRevision: 2,
+      capabilityRegistryRevision: 3,
+      provenance: { taskId: "chat-tool-task:message-tool-assistant", attemptId: "chat-tool-attempt:message-tool-assistant", packageDigestSha256: "a".repeat(64) },
+      operation: "release.lookup",
+      risk: "R0",
+      approvalRequired: false,
+      approved: false,
+      state: "completed",
+      resultByteCount: 64,
+      resultMediaType: "application/json",
+      usageSource: "unavailable",
+      createdAt: now,
+      updatedAt: now,
+    }] }) });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Tool 1" }).click();
+  const panel = page.locator(".managed-browser-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("builtin:release", { exact: true })).toBeVisible();
+  await expect.poll(() => requestedRunId).toBe(runId);
+  const dimensions = await page.evaluate(() => ({ viewport: window.innerWidth, body: document.body.scrollWidth }));
+  expect(dimensions.body).toBeLessThanOrEqual(dimensions.viewport);
+});
+
 test("AC06 Inbox approves the exact Run and returns to its conversation without a mouse", async ({
   page,
   request,
