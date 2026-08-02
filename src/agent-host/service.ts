@@ -470,6 +470,7 @@ export class AgentHostService {
               );
             }
           }
+          await this.managedBrowser.shutdown();
           await this.terminal?.stop();
           await this.runtime.shutdown();
           shutdownComplete = true;

@@ -117,8 +117,10 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 
 - 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision, cancel/crash
   orphan 0 canary. 현재 기본 adapter는 MCP HTTPS만 실제 실행한다.
-- 격리 브라우저 바이너리를 소유하는 production Browser adapter와 실제 navigation,
-  screenshot/DOM-safe capture canary. adapter가 없으면 session 생성은 fail closed한다.
+- production Browser adapter의 실제 navigation과 screenshot/DOM-safe capture positive
+  canary는 통과했다. 강제 process crash orphan 0과 실제 로그인 credential/cookie
+  비노출 canary 전에는 운영 완료로 판정하지 않는다. adapter는 명시적 서버 플래그가
+  없으면 session 생성을 fail closed한다.
 - Chat 동기식 read-only Tool과 Work planner가 구조화 Tool call을 생성하는 실제 모델
   round-trip. 서버 오케스트레이션 bridge와 durable 호출 원장은 준비되어 있지만
   일반 모델 응답을 임의 Tool 요청으로 해석하지 않는다.

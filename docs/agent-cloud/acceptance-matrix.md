@@ -290,7 +290,7 @@ AC07-03의 강제 원격 제한과 AC07-04의 UI 기능은 자동화 기준선�
 | AC09-04 | MCP process/network probe가 bounded, partial-health, redirect/TLS/origin 정책을 따른다 | HTTPS 충족, stdio process 미충족 |
 | AC09-05 | invocation이 Run/Task/Attempt/package/runtime/policy/approval에 durable하게 결합된다 | 코드·격리 테스트 충족 |
 | AC09-06 | cancel/restart/crash에서 duplicate 0, stale settlement 0, orphan 0이다 | cancel/restart/stale 충족, stdio crash/orphan 미충족 |
-| AC09-07 | managed Browser가 origin/session/credential/artifact 경계를 지킨다 | 계약·artifact 테스트 충족, production adapter 미충족 |
+| AC09-07 | managed Browser가 origin/session/credential/artifact 경계를 지킨다 | production adapter·실제 navigation/capture·origin/redaction 충족, process crash/실제 credential canary 미충족 |
 | AC09-08 | Agent 진행 UI가 실제 Tool revision, 승인, 상태, 경과와 결과 artifact를 표시한다 | revision/승인/상태/provenance 충족, 실제 model tool round-trip 미충족 |
 | AC09-09 | desktop/tablet/360px 접근성·focus·overflow와 secret canary 전체 gate를 통과한다 | UI E2E 충족, 실제 process/browser secret canary 미충족 |
 

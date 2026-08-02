@@ -39,7 +39,7 @@
 | 항목 | 상태 | 완료에 필요한 evidence |
 |---|---|---|
 | MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
-| production Browser adapter | 미충족 | 격리 browser binary, origin policy, 실제 screenshot/DOM-safe capture |
+| production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
 | model Tool round-trip | 미충족 | Chat read-only와 Work 하위 Agent의 구조화 호출 3회 및 재시작 이력 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
@@ -69,3 +69,18 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   전달하고 process open 직전 runtime/capability/policy revision drift를 재검증한다.
   probe/invoke별 Broker launch plan과 workspace resolver 경계를 추가했지만 native
   transport 구현과 production composition은 여전히 fail-closed 상태다.
+
+## 후속 진행 기록: Production Browser
+
+- 기존 Playwright Chromium을 사용하는 Host-owned production adapter를 추가했다.
+  `ARI_MANAGED_BROWSER_LAUNCH=1`에서만 활성화되며 기본값은 계속 fail closed다.
+- session마다 격리 context를 생성하고 exact HTTPS origin 이외의 navigation과
+  subresource, redirect를 차단한다. download, popup, service worker와 TLS 오류 우회도
+  허용하지 않는다.
+- safe DOM은 bounded text/headings/link projection만 반환하고 중앙 redaction을 거친다.
+  screenshot과 projection은 기존 content-addressed artifact 경계로 저장된다.
+- 2026-08-02 실제 Chromium canary에서 HTTPS navigation, 10,438-byte PNG와 267-byte
+  safe DOM capture가 성공했다. 단위 검증에서는 cross-origin 차단, secret canary
+  redaction과 Host shutdown resource close를 확인했다.
+- 강제 browser process crash 후 orphan 0 및 실제 로그인 credential/cookie 전 구간
+  canary는 아직 수행하지 않았으므로 AC09-07/09 전체 완료 판정은 보류한다.
