@@ -2588,6 +2588,12 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .managed-tool-invocation dl > div { min-width: 0; padding: 7px 8px; border-radius: 8px; background: var(--surface-soft); }
 .managed-tool-invocation dt { color: var(--muted); font-size: 9px; }
 .managed-tool-invocation dd { margin: 2px 0 0; font-size: 10px; overflow-wrap: anywhere; }
+.managed-tool-result-toggle { justify-self: start; min-height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); color: var(--text); }
+.managed-tool-result-toggle svg { width: 13px; height: 13px; }
+.managed-tool-result { min-width: 0; display: grid; gap: 7px; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); }
+.managed-tool-result > header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.managed-tool-result pre { max-height: 240px; margin: 0; padding: 9px; overflow: auto; border-radius: 7px; background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.managed-tool-result > button { justify-self: end; min-height: 28px; padding: 4px 8px; border: 0; background: transparent; color: var(--muted); }
 .managed-browser-session > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .managed-browser-session > header > div { min-width: 0; display: grid; gap: 2px; }
 .managed-browser-session > header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }

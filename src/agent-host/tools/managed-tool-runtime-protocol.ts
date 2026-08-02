@@ -4,6 +4,8 @@ const idSchema = z.string().trim().min(2).max(160).regex(/^[a-z0-9][a-z0-9._:-]*
 const commandRefSchema = z.string().regex(/^server-command:[a-z0-9:-]+$/u);
 const credentialSlotIdSchema = z.string().regex(/^credential-slot:[a-z0-9][a-z0-9._:-]{1,143}$/u);
 const timestampSchema = z.string().datetime();
+export const managedToolOperationSchema = z.string().trim().min(1).max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/u);
 
 const managedToolRuntimeProfileObjectSchema = z
   .object({
@@ -13,6 +15,7 @@ const managedToolRuntimeProfileObjectSchema = z
     commandRef: commandRefSchema.optional(),
     endpointOrigin: z.string().url().max(2_048).optional(),
     credentialSlotIds: z.array(credentialSlotIdSchema).max(20),
+    operationAllowlist: z.array(managedToolOperationSchema).max(100).optional(),
     workspaceAccess: z.enum(["none", "read"]),
     approvalPolicy: z.enum(["always", "risk-gated"]),
     enabled: z.boolean(),
@@ -25,6 +28,9 @@ function validateManagedToolProfile(
 ) {
     if (new Set(value.credentialSlotIds).size !== value.credentialSlotIds.length) {
       context.addIssue({ code: "custom", message: "Credential slot IDs must be unique.", path: ["credentialSlotIds"] });
+    }
+    if (value.operationAllowlist && new Set(value.operationAllowlist).size !== value.operationAllowlist.length) {
+      context.addIssue({ code: "custom", message: "Tool operations must be unique.", path: ["operationAllowlist"] });
     }
     if (value.adapterKind === "built-in" && (value.commandRef || value.endpointOrigin)) {
       context.addIssue({ code: "custom", message: "A built-in tool cannot declare a process or network endpoint." });

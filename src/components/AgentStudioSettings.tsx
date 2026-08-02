@@ -41,6 +41,7 @@ type PublicManagedToolRegistry = {
     adapterKind: "built-in" | "mcp-stdio" | "mcp-http";
     credentialSlotCount: number;
     configuredCredentialSlotCount: number;
+    operationAllowlist: string[];
     workspaceAccess: "none" | "read";
     approvalPolicy: "always" | "risk-gated";
     enabled: boolean;
@@ -104,7 +105,7 @@ export function AgentStudioSettings({
   const [prepared, setPrepared] = useState<PreparedPackage>();
   const [publisherDraft, setPublisherDraft] = useState({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
   const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", transport: "stdio" as "stdio" | "http", commandRef: "server-command:mcp:", endpointOrigin: "" });
-  const [runtimeDraft, setRuntimeDraft] = useState({ toolId: "", adapterKind: "mcp-stdio" as "mcp-stdio" | "mcp-http", endpointOrigin: "", credentialSlots: "", workspaceAccess: "none" as "none" | "read", approvalPolicy: "risk-gated" as "always" | "risk-gated", credential: "" });
+  const [runtimeDraft, setRuntimeDraft] = useState({ toolId: "", adapterKind: "mcp-stdio" as "mcp-stdio" | "mcp-http", endpointOrigin: "", credentialSlots: "", operations: "", workspaceAccess: "none" as "none" | "read", approvalPolicy: "risk-gated" as "always" | "risk-gated", credential: "" });
   const [teamDraft, setTeamDraft] = useState({ templateId: "team:research", displayName: "Research team", assignments: "researcher=ari.custom.research" });
   const [projectDraft, setProjectDraft] = useState({ templateId: "project:research", displayName: "Research project", teamTemplateId: "team:research", description: "", instructions: "공식 1차 출처를 우선하고 결과와 근거를 프로젝트 workspace에 정리하세요.", sensitivity: "internal" as "public" | "internal" | "confidential", defaultMode: "work" as "chat" | "work", managedWorkspace: true });
   const [projectName, setProjectName] = useState("새 Research 프로젝트");
@@ -392,6 +393,7 @@ export function AgentStudioSettings({
           adapterKind: runtimeDraft.adapterKind,
           ...(runtimeDraft.adapterKind === "mcp-stdio" ? { commandRef: tool.commandRef } : { endpointOrigin: runtimeDraft.endpointOrigin.trim() }),
           credentialSlotIds: runtimeDraft.credentialSlots.split(",").map((item) => item.trim()).filter(Boolean),
+          operationAllowlist: runtimeDraft.operations.split(/[\n,]/u).map((item) => item.trim()).filter(Boolean),
           workspaceAccess: runtimeDraft.workspaceAccess,
           approvalPolicy: runtimeDraft.approvalPolicy,
           enabled: true,
@@ -611,7 +613,7 @@ export function AgentStudioSettings({
           <div className="agent-capability-list">
             {capabilities?.tools.map((tool) => {
               const runtime = toolRuntimes?.runtimes.find((item) => item.toolId === tool.toolId);
-              return <button type="button" className={runtimeDraft.toolId === tool.toolId ? "selected" : undefined} key={tool.toolId} onClick={() => setRuntimeDraft((value) => ({ ...value, toolId: tool.toolId, adapterKind: tool.commandRef ? "mcp-stdio" : "mcp-http", endpointOrigin: tool.networkOrigins[0] ?? "", workspaceAccess: runtime?.workspaceAccess ?? "none", approvalPolicy: runtime?.approvalPolicy ?? "risk-gated" }))}><strong>{tool.displayName}</strong><small>{runtime ? `${runtime.stateCode} · credential ${runtime.configuredCredentialSlotCount}/${runtime.credentialSlotCount}` : "runtime 미구성"}</small><em className={runtime?.dispatchReady ? "ready" : "blocked"}>{runtime?.dispatchReady ? "사용 가능" : "실행 차단"}</em></button>;
+              return <button type="button" className={runtimeDraft.toolId === tool.toolId ? "selected" : undefined} key={tool.toolId} onClick={() => setRuntimeDraft((value) => ({ ...value, toolId: tool.toolId, adapterKind: tool.commandRef ? "mcp-stdio" : "mcp-http", endpointOrigin: tool.networkOrigins[0] ?? "", operations: runtime?.operationAllowlist.join(", ") ?? "", workspaceAccess: runtime?.workspaceAccess ?? "none", approvalPolicy: runtime?.approvalPolicy ?? "risk-gated" }))}><strong>{tool.displayName}</strong><small>{runtime ? `${runtime.stateCode} · operation ${runtime.operationAllowlist.length} · credential ${runtime.configuredCredentialSlotCount}/${runtime.credentialSlotCount}` : "runtime 미구성"}</small><em className={runtime?.dispatchReady ? "ready" : "blocked"}>{runtime?.dispatchReady ? "사용 가능" : "실행 차단"}</em></button>;
             })}
           </div>
           <div className="agent-capability-form">
@@ -619,11 +621,12 @@ export function AgentStudioSettings({
             <select aria-label="Tool adapter" value={runtimeDraft.adapterKind} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, adapterKind: event.target.value as "mcp-stdio" | "mcp-http" })}><option value="mcp-stdio">MCP stdio</option><option value="mcp-http">MCP HTTPS</option></select>
             {runtimeDraft.adapterKind === "mcp-http" && <input aria-label="MCP HTTPS origin" placeholder="https://mcp.example" value={runtimeDraft.endpointOrigin} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, endpointOrigin: event.target.value })} />}
             <input aria-label="Credential slot IDs" placeholder="credential-slot:bearer" value={runtimeDraft.credentialSlots} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, credentialSlots: event.target.value })} />
+            <input aria-label="허용 Tool operations" placeholder="docs.search, docs.read" value={runtimeDraft.operations} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, operations: event.target.value })} />
             <div className="agent-tool-runtime-options"><select aria-label="Tool workspace access" value={runtimeDraft.workspaceAccess} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, workspaceAccess: event.target.value as "none" | "read" })}><option value="none">Workspace 없음</option><option value="read">읽기 전용</option></select><select aria-label="Tool approval policy" value={runtimeDraft.approvalPolicy} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, approvalPolicy: event.target.value as "always" | "risk-gated" })}><option value="risk-gated">위험 기반 승인</option><option value="always">항상 승인</option></select></div>
-            <button type="button" disabled={Boolean(busy) || !runtimeDraft.toolId} onClick={() => void configureToolRuntime()}><PlugZap size={14} /> Runtime 저장</button>
+            <button type="button" disabled={Boolean(busy) || !runtimeDraft.toolId || !runtimeDraft.operations.trim()} onClick={() => void configureToolRuntime()}><PlugZap size={14} /> Runtime 저장</button>
             <div className="agent-tool-credential-row"><input aria-label="Tool credential 교체" type="password" autoComplete="new-password" placeholder="저장 후 다시 표시되지 않음" value={runtimeDraft.credential} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, credential: event.target.value })} /><button type="button" disabled={Boolean(busy) || !runtimeDraft.credential} onClick={() => void saveToolCredential()}><KeyRound size={14} /> 저장</button></div>
             <div className="agent-tool-runtime-actions"><button type="button" disabled={Boolean(busy) || !toolRuntimes?.runtimes.some((item) => item.toolId === runtimeDraft.toolId)} onClick={() => void transitionToolRuntime("probe")}><RefreshCw size={14} /> Probe</button><button type="button" disabled={Boolean(busy) || toolRuntimes?.runtimes.find((item) => item.toolId === runtimeDraft.toolId)?.state !== "probed"} onClick={() => void transitionToolRuntime("activate")}><ShieldCheck size={14} /> 활성화</button></div>
-            <small>브라우저는 command path나 credential 원문을 읽지 못합니다. MCP stdio는 서버에 등록된 실행 adapter가 없으면 probe에서 차단됩니다.</small>
+            <small>operation은 서버가 허용한 정확한 이름만 실행됩니다. 브라우저는 command path나 credential 원문을 읽지 못하며, 등록된 실행 adapter가 없으면 probe에서 차단됩니다.</small>
           </div>
         </div>
       </section>

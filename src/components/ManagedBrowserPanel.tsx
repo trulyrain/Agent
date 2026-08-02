@@ -31,6 +31,8 @@ export function ManagedBrowserPanel({ runId, executionLabels = {}, onClose }: { 
   const [invocations, setInvocations] = useState<PublicToolInvocation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const [results, setResults] = useState<Record<string, { content: string; sha256: string; byteCount: number }>>({});
+  const [resultLoading, setResultLoading] = useState<string>();
   const load = useCallback(async () => {
     setLoading(true); setError(undefined);
     try {
@@ -49,6 +51,16 @@ export function ManagedBrowserPanel({ runId, executionLabels = {}, onClose }: { 
     finally { setLoading(false); }
   }, [runId]);
   useEffect(() => { const timer = window.setTimeout(() => void load(), 0); return () => window.clearTimeout(timer); }, [load]);
+  const loadResult = useCallback(async (invocationId: string) => {
+    setResultLoading(invocationId); setError(undefined);
+    try {
+      const response = await fetch(`/api/managed-tools/invocations/${encodeURIComponent(invocationId)}/result`, { cache: "no-store" });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
+      setResults((current) => ({ ...current, [invocationId]: body }));
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Tool 결과를 불러오지 못했습니다."); }
+    finally { setResultLoading(undefined); }
+  }, []);
   return <section className="managed-browser-panel" aria-label="Managed Tool과 Browser 실행 이력">
     <header className="inspector-header"><div><Globe2 aria-hidden="true" /><span><strong>Tools & Browser</strong><small>Host-owned execution · 안전한 metadata</small></span></div><div><button type="button" onClick={() => void load()} aria-label="Tool 및 Browser 이력 새로고침"><RefreshCw className={loading ? "spin" : undefined} /></button><button type="button" onClick={onClose} aria-label="Tool 및 Browser 화면 닫기"><X /></button></div></header>
     <div className="inspector-scroll">
@@ -62,6 +74,8 @@ export function ManagedBrowserPanel({ runId, executionLabels = {}, onClose }: { 
         {executionLabels[invocation.provenance.attemptId] && <p className="managed-tool-owner">{executionLabels[invocation.provenance.attemptId].agent} · {executionLabels[invocation.provenance.attemptId].provider} · {executionLabels[invocation.provenance.attemptId].model}</p>}
         <p>Attempt {invocation.provenance.attemptId} · package {shortHash(invocation.provenance.packageDigestSha256)}</p>
         <small>{invocation.usageSource ? `사용량 ${invocation.usageSource}` : "사용량 정산 대기"}{invocation.failureCode ? ` · ${invocation.failureCode}` : ""}</small>
+        {invocation.state === "completed" && !results[invocation.invocationId] && <button className="managed-tool-result-toggle" type="button" disabled={Boolean(resultLoading)} onClick={() => void loadResult(invocation.invocationId)}>{resultLoading === invocation.invocationId ? <LoaderCircle className="spin" /> : null} 결과 보기</button>}
+        {results[invocation.invocationId] && <div className="managed-tool-result"><header><strong>검증된 결과</strong><small>{results[invocation.invocationId].byteCount.toLocaleString()} bytes · {shortHash(results[invocation.invocationId].sha256)}</small></header><pre>{results[invocation.invocationId].content}</pre><button type="button" onClick={() => setResults((current) => { const next = { ...current }; delete next[invocation.invocationId]; return next; })}>닫기</button></div>}
       </article>)}
       {sessions.map((session) => <article className="managed-browser-session" key={session.sessionId}>
         <header><div><strong>{session.sessionId}</strong><small>{session.provenance.taskId} · {session.provenance.attemptId}</small></div><span className={`browser-state ${session.state}`}>{browserState(session.state)}</span></header>

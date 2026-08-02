@@ -23,6 +23,7 @@ export function publicManagedToolRuntimeRegistry(
           slot.configurationRevision === runtime.configurationRevision && slot.configured,
         ),
       ).length,
+      operationAllowlist: [...(runtime.operationAllowlist ?? [])],
       workspaceAccess: runtime.workspaceAccess,
       approvalPolicy: runtime.approvalPolicy,
       enabled: runtime.enabled,

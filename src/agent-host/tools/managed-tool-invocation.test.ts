@@ -102,6 +102,15 @@ describe("AC-09C durable managed Tool invocation", () => {
     expect(recovered).toMatchObject([{ state: "interrupted", failureCode: "host_restarted" }]);
   });
 
+  it("rejects an operation that is absent from the runtime allowlist", () => {
+    const fixture = readyFixture("R1", "risk-gated");
+    const engine = new ManagedToolEngine({ runtimes: fixture.runtimes, credentials: fixture.credentials, invocations: fixture.invocations, capabilities: fixture.capabilities });
+    const args = { query: "blocked" };
+    expect(() => engine.prepare({ ...prepareInput(fixture, args), operation: "docs.delete" }))
+      .toThrow(/not allowed/iu);
+    expect(fixture.invocations.list()).toEqual([]);
+  });
+
   it("cancels an active invocation without allowing a stale adapter completion", async () => {
     const fixture = readyFixture("R1", "risk-gated");
     let release!: () => void;
@@ -135,7 +144,7 @@ function readyFixture(risk: "R1" | "R2", approvalPolicy: "always" | "risk-gated"
   const capabilities = new AgentCapabilityRegistryJournal(database);
   capabilities.upsertTool({ idempotencyKey: `capability:tool:${risk.toLowerCase()}:0001`, expectedRevision: 0, tool: { toolId: "mcp:docs", displayName: "Docs MCP", kind: "mcp", commandRef: "server-command:mcp:docs", networkOrigins: [], risk, enabled: true, createdAt: NOW, updatedAt: NOW } });
   const runtimes = new ManagedToolRuntimeJournal(database);
-  runtimes.upsert({ idempotencyKey: `tool-runtime:${risk.toLowerCase()}:0001`, expectedRevision: 0, profile: { toolId: "mcp:docs", capabilityRegistryRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], workspaceAccess: "none", approvalPolicy, enabled: true }, updatedAt: NOW }, capabilities.get());
+  runtimes.upsert({ idempotencyKey: `tool-runtime:${risk.toLowerCase()}:0001`, expectedRevision: 0, profile: { toolId: "mcp:docs", capabilityRegistryRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], operationAllowlist: ["docs.search"], workspaceAccess: "none", approvalPolicy, enabled: true }, updatedAt: NOW }, capabilities.get());
   runtimes.recordProbe({ idempotencyKey: `tool-probe:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 1, expectedRuntimeRevision: 1, timestamp: NOW }, { ok: true, stateCode: "probe_succeeded" });
   runtimes.activate({ idempotencyKey: `tool-activate:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 2, expectedRuntimeRevision: 2, timestamp: NOW });
   return { directory, database, capabilities, runtimes, credentials: new ManagedToolCredentialJournal(database), invocations: new ManagedToolInvocationJournal(database) };

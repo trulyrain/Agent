@@ -92,8 +92,14 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   aggregate나 outbox에 넣지 않는다.
 - private Host RPC는 completed invocation의 exact result hash와 artifact bytes의
   hash/count를 다시 검증한 뒤 base64 transport로 반환하고 읽은 Buffer를 zeroize한다.
+- same-origin Web route는 invocation ID만 받아 Host가 보유한 expected hash로 다시 읽으며,
+  blob reference를 공개하지 않는다. Tools & Browser 패널에서 이 redacted 결과를 펼쳐
+  hash/count와 함께 확인하고 닫을 수 있다.
 - 서버 Managed Tool bridge는 반환 bytes를 다시 검증·strict UTF-8 decode한다. 구조화된
   `tool_calls/final` round-trip engine은 Agent의 exact Tool/operation allowlist를 검사하고
   최대 4개 독립 호출을 병렬 실행한 뒤 결과를 `tool` message로 모델에 재주입한다.
+- Agent Studio runtime 설정은 허용 operation 이름을 명시적으로 저장한다. Host는 durable
+  invocation을 만들기 직전에 이를 다시 검사하며, 기존 목록이 없는 runtime은 읽을 수는
+  있지만 재구성 전에는 Tool 호출을 준비할 수 없다.
 - 실제 Chat/Work composition과 Provider 모델을 사용한 3회 round-trip은 아직 연결·실행하지
   않았으므로 AC09-08 전체 완료 판정은 변경하지 않는다.

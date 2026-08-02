@@ -31,6 +31,7 @@ describe("AC-09A managed tool runtime registry", () => {
         adapterKind: "mcp-stdio" as const,
         commandRef: "server-command:mcp:docs",
         credentialSlotIds: ["credential-slot:docs-read"],
+        operationAllowlist: ["docs.search", "docs.read"],
         workspaceAccess: "read" as const,
         approvalPolicy: "risk-gated" as const,
         enabled: true,
@@ -45,6 +46,7 @@ describe("AC-09A managed tool runtime registry", () => {
       state: "unprobed",
       stateCode: "probe_required",
       dispatchReady: false,
+      operationAllowlist: ["docs.search", "docs.read"],
     });
     expect(journal.upsert(input, capabilities(now)).replayed).toBe(true);
     expect(JSON.stringify(first.registry)).not.toContain("credentialValue");
@@ -61,6 +63,7 @@ describe("AC-09A managed tool runtime registry", () => {
         adapterKind: "mcp-stdio" as const,
         commandRef: "server-command:mcp:docs",
         credentialSlotIds: [],
+        operationAllowlist: ["docs.search"],
         workspaceAccess: "none" as const,
         approvalPolicy: "risk-gated" as const,
         enabled: true,
@@ -94,6 +97,7 @@ describe("AC-09A managed tool runtime registry", () => {
         adapterKind: "mcp-http",
         endpointOrigin: "https://mcp.example",
         credentialSlotIds: [],
+        operationAllowlist: ["docs.search"],
         workspaceAccess: "none",
         approvalPolicy: "risk-gated",
         enabled: true,

@@ -89,6 +89,10 @@ export class ManagedToolEngine {
 
   prepare(input: ManagedToolInvocationPrepareParams) {
     if (!this.options.invocations || !this.options.capabilities) throw new Error("Managed Tool invocation is unavailable.");
+    const runtime = this.options.runtimes.get()?.runtimes.find((item) => item.toolId === input.toolId);
+    if (!runtime?.operationAllowlist?.includes(input.operation)) {
+      throw new Error("The requested Tool operation is not allowed by the managed runtime profile.");
+    }
     return this.options.invocations.prepare(input, this.options.runtimes.get(), this.options.capabilities.get());
   }
 
