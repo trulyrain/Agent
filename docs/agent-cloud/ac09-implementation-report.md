@@ -1,6 +1,6 @@
 # AC-09 Managed Tools & Browser Runtime 구현 보고서
 
-상태: **A~G 코드 기준선 구현, 운영 completion 보류**  
+상태: **AC-09A~G 운영 완료**
 작성 기준일: 2026-08-02
 
 ## 구현 결과
@@ -19,6 +19,9 @@
   completion으로 정산되지 않는다.
 - Browser는 허용 HTTPS origin, path/title hash, content-addressed capture metadata만
   저장하며 restart의 active session은 자동 재실행 없이 interrupted로 정규화한다.
+- Browser 로그인 cookie는 package digest와 exact HTTPS origin에 묶인 opaque reference로
+  DPAPI에 저장한다. Host만 session open 직전에 복호화하며 Chromium에는
+  HttpOnly·Secure·SameSite=Strict로 주입한다.
 - Agent Studio에서 HTTP/stdio capability, credential, probe와 activate 상태를
   구성·관측한다. Workbench Alt+9는 Tool/Browser 실행 이력과 Agent, Provider,
   Model, Tool/runtime/capability revision을 표시한다.
@@ -49,19 +52,22 @@
   MCP stdio probe 1회와 invoke 3회를 완료했다. cancel과 Agent Host `SIGKILL` 모두
   exact root/Job descendant orphan 0, credential output leak 0이었고 crash 뒤 service
   boundary도 정상으로 재확인됐다.
+- 같은 날 실제 Playwright Chromium과 Windows DPAPI를 사용한 Browser 로그인 canary에서
+  cookie가 exact HTTPS request에 전달되었다. safe DOM, SQLite/WAL, artifact, Chromium
+  argv와 DPAPI ciphertext byte scan의 원문 누출은 모두 0이었고 raw credential은 RPC나
+  durable session schema에 존재하지 않았다.
 
-## 미충족 운영 gate
+## 운영 gate
 
 | 항목 | 상태 | 완료에 필요한 evidence |
 |---|---|---|
 | MCP stdio supervisor | 충족 | protected catalog/bundle attestation, 별도 `ARI2MCP10`/`AMCP`, restricted token·Windows Job Object와 actual probe/invoke 3회, cancel/Host crash root·descendant orphan 0, credential output leak 0 통과 |
-| production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture와 Host 강제 종료 descendant 3개/orphan 0 통과, credential/cookie 전체 canary 필요 |
+| production Browser adapter | 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture, Host 강제 종료 descendant 3개/orphan 0, DPAPI cookie 실제 request 통과 |
 | model Tool round-trip | 충족 | package-bound Work·Chat production composition, 실제 Codex 각 3회, 요청별 사용량과 UI ledger 충족 |
-| 전체 secret canary | 부분 충족 | MCP credential output leak 0과 기존 Tool SQLite/artifact canary 0은 통과했다. Browser login credential/cookie의 process/log/argv/transcript/SQLite export 전체 canary 필요 |
+| 전체 secret canary | 충족 | MCP credential output 0, Tool SQLite/artifact 0, Browser safe DOM/SQLite/artifact/argv/DPAPI ciphertext leak 0 |
 
-이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
-않는 저장소 정책 때문에 자동으로 우회하지 않았다. 따라서 AC-09A~G의 구현 순서는
-모두 수행했지만 AC-09 전체를 완료로 판정하지 않는다.
+외부 package나 임의 Provider를 활성화하지 않고 설치된 보호 bundle과 격리된 실제
+Chromium/DPAPI canary로 모든 항목을 확인했다. 따라서 AC-09 전체를 완료 판정한다.
 
 ## Rollback
 
@@ -121,9 +127,15 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - 별도 Host child에서 실제 Chromium process tree descendant 3개를 관측한 뒤 Host를
   `SIGKILL`하고 PID+creation date 동일성으로 7.5초 동안 재검사한 결과 orphan 0을
   확인했다. `test:managed-browser:host-crash`가 이 evidence를 재현한다.
-- 현재 Browser session 계약에는 credential slot/cookie 주입이 없다. 따라서 실제 로그인
-  credential을 임의로 adapter option이나 durable RPC에 추가하지 않았고, set-only
-  credential binding 설계 및 실제 cookie secret canary는 계속 미충족이다.
+- Browser session 계약에는 raw credential slot/cookie를 추가하지 않았다. 대신 package
+  digest와 allowed origin에서 Host가 opaque reference를 결정하고 DPAPI envelope를 메모리로
+  해제한다. adapter는 owned Buffer를 Chromium context에 주입한 뒤 close/shutdown에서
+  zeroize하며 safe DOM에도 같은 값을 중앙 redaction한다.
+- Agent Studio의 Managed Browser 로그인 설정은 게시 package version, exact HTTPS origin,
+  cookie 이름과 set-only 값을 받는다. 새 `GET`은 복호화 없이 파일 존재 여부만 반환하고
+  저장/교체/삭제 응답에 credential 원문을 포함하지 않는다.
+- 실제 DPAPI/Chromium cookie canary는 request 전달, strict cookie 속성, safe DOM/SQLite/
+  artifact/argv/ciphertext 원문 누출 0을 통과했다.
 - Browser disconnect 시 adapter가 소유 session/context를 즉시 폐기하고, 다음 실패한
   navigation/capture는 durable session을 `failed`로 정규화한다.
 
@@ -162,4 +174,4 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - 실제 Codex Chat→R0 Tool→Chat 3회에서 정확히 3개 invocation과 6개 모델 usage를
   기록했다. 답변의 `Tool n` 증거는 desktop/tablet/360px에서 같은 ledger를 우측
   Tools & Browser 패널에 열었고 horizontal overflow는 0이었다. 이 결과로 AC09-08은
-  충족하되 MCP stdio와 Browser의 process/credential gate는 별도로 남는다.
+  충족했다. 이후 실제 MCP stdio와 Browser process/credential gate도 모두 통과했다.

@@ -98,6 +98,7 @@ describe("registry provider activation", () => {
         if (reference === badReference) throw new Error("isolated credential failure");
         return reference === goodReference ? "healthy-fixture-credential" : undefined;
       },
+      has: async () => false,
       delete: async () => undefined,
     };
 

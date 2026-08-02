@@ -103,7 +103,7 @@ import {
 } from "./tools/managed-tool-invocation-protocol";
 import { ManagedToolInvocationJournal } from "./tools/managed-tool-invocation-journal";
 import { ManagedToolArtifactStore } from "./tools/managed-tool-artifact-store";
-import type { ManagedBrowserAdapter } from "./browser/managed-browser-adapter";
+import type { ManagedBrowserAdapter, ManagedBrowserCredentialResolver } from "./browser/managed-browser-adapter";
 import { ManagedBrowserArtifactStore } from "./browser/managed-browser-artifact-store";
 import { ManagedBrowserEngine } from "./browser/managed-browser-engine";
 import { ManagedBrowserJournal } from "./browser/managed-browser-journal";
@@ -216,6 +216,7 @@ export interface AgentHostServiceOptions {
   managedToolAdapters?: ManagedToolAdapterRegistry;
   managedToolArtifactDirectory?: string;
   managedBrowserAdapter?: ManagedBrowserAdapter;
+  managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
   now?: () => number;
 }
@@ -368,6 +369,7 @@ export class AgentHostService {
     this.managedBrowser = new ManagedBrowserEngine({
       journal: this.managedBrowserJournal,
       adapter: options.managedBrowserAdapter,
+      credentialResolver: options.managedBrowserCredentialResolver,
       artifacts: options.managedBrowserArtifactDirectory ? new ManagedBrowserArtifactStore(options.managedBrowserArtifactDirectory) : undefined,
     });
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);

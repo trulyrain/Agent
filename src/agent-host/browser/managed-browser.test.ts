@@ -65,6 +65,29 @@ describe("AC-09D managed Browser boundary", () => {
     expect(fixture.journal.get("browser:fixture")).toMatchObject({ state: "failed", failureCode: "navigation_failed" });
     expect(adapter.close).toHaveBeenCalledWith({ sessionId: "browser:fixture" });
   });
+
+  it("resolves credentials only in Host memory and zeroes the resolver-owned bytes", async () => {
+    const fixture = setup();
+    const secret = Buffer.from("browser-resolver-canary", "utf8");
+    const adapter: ManagedBrowserAdapter = {
+      open: vi.fn(), navigate: vi.fn(), capture: vi.fn(), close: vi.fn(),
+    };
+    const engine = new ManagedBrowserEngine({
+      journal: fixture.journal,
+      adapter,
+      credentialResolver: {
+        resolve: vi.fn(async () => [{ kind: "cookie" as const, origin: "https://docs.example", name: "ari_session", value: secret }]),
+      },
+    });
+    await engine.create(createInput());
+    expect(adapter.open).toHaveBeenCalledWith(expect.objectContaining({
+      credentials: [expect.objectContaining({ name: "ari_session" })],
+    }));
+    expect(secret.every((value) => value === 0)).toBe(true);
+    const durable = JSON.stringify(fixture.database.aggregateState("managed-browser-session", "browser:fixture"));
+    expect(durable).not.toContain("browser-resolver-canary");
+    expect(durable).not.toContain("ari_session");
+  });
 });
 
 function setup() {

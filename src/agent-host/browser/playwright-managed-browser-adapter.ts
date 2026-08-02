@@ -1,7 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from "playwright";
 
 import { redactText } from "../../server/security";
-import type { ManagedBrowserAdapter } from "./managed-browser-adapter";
+import type { ManagedBrowserAdapter, ManagedBrowserCookieCredential } from "./managed-browser-adapter";
 
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 const SAFE_DOM_EXPRESSION = `(() => {
@@ -16,6 +16,7 @@ type Session = {
   context: BrowserContext;
   allowedOrigins: ReadonlySet<string>;
   pages: Map<string, Page>;
+  sensitiveValues: Buffer[];
 };
 
 export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
@@ -26,9 +27,10 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
   constructor(private readonly options: {
     launch?: () => Promise<Browser>;
     sensitiveValues?: () => readonly (string | undefined)[];
+    routeResponder?: (route: Route) => Promise<boolean>;
   } = {}) {}
 
-  async open(input: { sessionId: string; allowedOrigins: readonly string[]; signal: AbortSignal }): Promise<void> {
+  async open(input: { sessionId: string; allowedOrigins: readonly string[]; credentials?: readonly ManagedBrowserCookieCredential[]; signal: AbortSignal }): Promise<void> {
     if (this.#sessions.has(input.sessionId)) throw new Error("Managed Browser session already exists.");
     const allowedOrigins = new Set(input.allowedOrigins.map(exactHttpsOrigin));
     if (allowedOrigins.size !== input.allowedOrigins.length) throw new Error("Managed Browser origins must be unique.");
@@ -41,10 +43,24 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
       javaScriptEnabled: true,
       permissions: [],
     }));
+    const sensitiveValues: Buffer[] = [];
     try {
       await context.route("**/*", (route) => this.route(route, allowedOrigins));
-      this.#sessions.set(input.sessionId, { context, allowedOrigins, pages: new Map() });
+      const cookies = (input.credentials ?? []).map((credential) => {
+        const origin = exactHttpsOrigin(credential.origin);
+        if (!allowedOrigins.has(origin) || !/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/u.test(credential.name) || credential.value.byteLength < 1 || credential.value.byteLength > 4_096) {
+          throw new Error("Managed Browser credential binding is invalid.");
+        }
+        const owned = Buffer.from(credential.value);
+        sensitiveValues.push(owned);
+        const value = new TextDecoder("utf-8", { fatal: true }).decode(owned);
+        if (/[^\x21-\x3A\x3C-\x7E]/u.test(value)) throw new Error("Managed Browser cookie credential is invalid.");
+        return { name: credential.name, value, url: `${origin}/`, httpOnly: true, secure: true, sameSite: "Strict" as const };
+      });
+      if (cookies.length > 0) await abortable(input.signal, () => context.addCookies(cookies));
+      this.#sessions.set(input.sessionId, { context, allowedOrigins, pages: new Map(), sensitiveValues });
     } catch (error) {
+      sensitiveValues.forEach((value) => value.fill(0));
       await context.close().catch(() => undefined);
       throw error;
     }
@@ -64,7 +80,7 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
       session.pages.delete(input.tabId);
       throw new Error("Managed Browser navigation redirected outside the allowed origins.");
     }
-    return { title: redactText((await page.title()).slice(0, 500), this.options.sensitiveValues?.()) };
+    return { title: redactText((await page.title()).slice(0, 500), this.sensitiveValues(session)) };
   }
 
   async capture(input: { sessionId: string; tabId: string; kind: "screenshot" | "safe-dom"; signal: AbortSignal }) {
@@ -78,7 +94,7 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
       return { mediaType: "image/png" as const, bytes };
     }
     const projection = await abortable(input.signal, () => page.evaluate<string>(SAFE_DOM_EXPRESSION));
-    const safe = redactText(projection, this.options.sensitiveValues?.());
+    const safe = redactText(projection, this.sensitiveValues(session));
     const bytes = Buffer.from(safe, "utf8");
     if (bytes.byteLength > MAX_CAPTURE_BYTES) { bytes.fill(0); throw new Error("Managed Browser DOM projection is oversized."); }
     return { mediaType: "text/plain" as const, bytes };
@@ -89,13 +105,17 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
     if (!session) return;
     this.#sessions.delete(input.sessionId);
     session.pages.clear();
-    await session.context.close();
+    try { await session.context.close(); }
+    finally { session.sensitiveValues.forEach((value) => value.fill(0)); }
   }
 
   async shutdown(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
-    await Promise.allSettled(sessions.map((session) => session.context.close()));
+    await Promise.allSettled(sessions.map(async (session) => {
+      try { await session.context.close(); }
+      finally { session.sensitiveValues.forEach((value) => value.fill(0)); }
+    }));
     const browser = this.#browser;
     this.#browser = undefined;
     this.#launchAttempt = undefined;
@@ -112,7 +132,10 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
         if (this.#browser === browser) this.#browser = undefined;
         const sessions = [...this.#sessions.values()];
         this.#sessions.clear();
-        for (const session of sessions) void session.context.close().catch(() => undefined);
+        for (const session of sessions) {
+          session.sensitiveValues.forEach((value) => value.fill(0));
+          void session.context.close().catch(() => undefined);
+        }
       });
       this.#browser = browser;
       return browser;
@@ -141,11 +164,22 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
   private async route(route: Route, allowedOrigins: ReadonlySet<string>): Promise<void> {
     try {
       const url = new URL(route.request().url());
-      if (url.protocol === "https:" && allowedOrigins.has(url.origin)) await route.continue();
-      else await route.abort("blockedbyclient");
+      if (url.protocol !== "https:" || !allowedOrigins.has(url.origin)) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (await this.options.routeResponder?.(route)) return;
+      await route.continue();
     } catch {
       await route.abort("blockedbyclient");
     }
+  }
+
+  private sensitiveValues(session: Session): readonly string[] {
+    return [
+      ...(this.options.sensitiveValues?.() ?? []).filter((value): value is string => Boolean(value)),
+      ...session.sensitiveValues.map((value) => value.toString("utf8")),
+    ];
   }
 }
 

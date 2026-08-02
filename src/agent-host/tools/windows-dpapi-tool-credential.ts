@@ -19,7 +19,7 @@ export class WindowsDpapiToolCredentialResolver implements ManagedToolCredential
   }
 
   async get(reference: string): Promise<string | undefined> {
-    if (!/^ari:tool:[a-f0-9]{64}$/u.test(reference) || process.platform !== "win32") return undefined;
+    if (!/^ari:(?:tool|browser):[a-f0-9]{64}$/u.test(reference) || process.platform !== "win32") return undefined;
     const file = path.join(this.directory, `${createHash("sha256").update(reference).digest("hex")}.dpapi`);
     let encrypted: string;
     try {

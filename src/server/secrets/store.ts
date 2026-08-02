@@ -8,6 +8,7 @@ export interface SecretStore {
   available(): boolean;
   set(reference: string, value: string): Promise<void>;
   get(reference: string): Promise<string | undefined>;
+  has(reference: string): Promise<boolean>;
   delete(reference: string): Promise<void>;
   cleanupPending?(maxAgeMs: number): Promise<void>;
 }
@@ -63,6 +64,18 @@ export class WindowsDpapiSecretStore implements SecretStore {
     return Buffer.from(clear, "base64").toString("utf8");
   }
 
+  async has(reference: string) {
+    assertReference(reference);
+    if (!this.available()) return false;
+    try {
+      await stat(this.file(reference));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   async delete(reference: string) {
     assertReference(reference);
     await rm(this.file(reference), { force: true });
@@ -106,6 +119,7 @@ export class MemorySecretStore implements SecretStore {
   available() { return true; }
   async set(reference: string, value: string) { assertReference(reference); this.values.set(reference, { value, createdAt: Date.now() }); }
   async get(reference: string) { assertReference(reference); return this.values.get(reference)?.value; }
+  async has(reference: string) { assertReference(reference); return this.values.has(reference); }
   async delete(reference: string) { assertReference(reference); this.values.delete(reference); }
   async cleanupPending(maxAgeMs: number) {
     const now = Date.now();
@@ -116,7 +130,7 @@ export class MemorySecretStore implements SecretStore {
 }
 
 function assertReference(reference: string) {
-  if (!/^ari:(?:provider|forge|tool):[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
+  if (!/^ari:(?:provider|forge|tool|browser):[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
     throw new Error("Invalid credential reference.");
   }
 }

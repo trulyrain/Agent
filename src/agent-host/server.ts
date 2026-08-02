@@ -57,7 +57,7 @@ import {
 } from "./workspace/git-edit-stage";
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import type { ManagedToolAdapterRegistry, ManagedToolCredentialResolver } from "./tools/managed-tool-adapter";
-import type { ManagedBrowserAdapter } from "./browser/managed-browser-adapter";
+import type { ManagedBrowserAdapter, ManagedBrowserCredentialResolver } from "./browser/managed-browser-adapter";
 import {
   GIT_PUSH_STAGE_CONTENT_TYPE,
   GIT_PUSH_STAGE_ENDPOINT,
@@ -101,6 +101,7 @@ export interface AgentHostServerOptions {
   managedToolAdapters?: ManagedToolAdapterRegistry;
   managedToolArtifactDirectory?: string;
   managedBrowserAdapter?: ManagedBrowserAdapter;
+  managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
   requestLauncherShutdown?: () => Promise<void>;
 }
@@ -179,6 +180,7 @@ export class AgentHostServer {
       managedToolAdapters: options.managedToolAdapters,
       managedToolArtifactDirectory: options.managedToolArtifactDirectory,
       managedBrowserAdapter: options.managedBrowserAdapter,
+      managedBrowserCredentialResolver: options.managedBrowserCredentialResolver,
       managedBrowserArtifactDirectory: options.managedBrowserArtifactDirectory,
     });
     this.terminalWorkspaceClaims =

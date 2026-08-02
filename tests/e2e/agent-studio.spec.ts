@@ -56,6 +56,9 @@ test("Agent Studio stays responsive and has no serious accessibility violations"
   await expect(studio.getByRole("heading", { name: "Agent 팀 템플릿" })).toBeVisible();
   await expect(studio.getByRole("heading", { name: "Project 템플릿" })).toBeVisible();
   await expect(studio.getByRole("heading", { name: "Managed Tool Runtime" })).toBeVisible();
+  await expect(studio.getByRole("heading", { name: "Managed Browser 로그인" })).toBeVisible();
+  await expect(studio.getByLabel("Browser 로그인 Agent package")).toBeEnabled();
+  await expect(studio.getByLabel("Browser 로그인 cookie 값")).toHaveAttribute("type", "password");
 
   const layout = await page.evaluate(() => {
     const studio = document.querySelector<HTMLElement>(".agent-studio");

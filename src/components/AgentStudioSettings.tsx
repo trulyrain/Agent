@@ -107,6 +107,8 @@ export function AgentStudioSettings({
   const [publisherDraft, setPublisherDraft] = useState({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
   const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", transport: "stdio" as "stdio" | "http", commandRef: "server-command:mcp:", endpointOrigin: "" });
   const [runtimeDraft, setRuntimeDraft] = useState({ toolId: "", adapterKind: "mcp-stdio" as "mcp-stdio" | "mcp-http", endpointOrigin: "", credentialSlots: "", operations: "", workspaceAccess: "none" as "none" | "read", approvalPolicy: "risk-gated" as "always" | "risk-gated", credential: "" });
+  const [browserCredentialDraft, setBrowserCredentialDraft] = useState({ packageDigestSha256: "", origin: "", cookieName: "ari_session", credential: "" });
+  const [browserCredentialConfigured, setBrowserCredentialConfigured] = useState<boolean>();
   const [teamDraft, setTeamDraft] = useState({ templateId: "team:research", displayName: "Research team", assignments: "researcher=ari.custom.research" });
   const [projectDraft, setProjectDraft] = useState({ templateId: "project:research", displayName: "Research project", teamTemplateId: "team:research", description: "", instructions: "공식 1차 출처를 우선하고 결과와 근거를 프로젝트 workspace에 정리하세요.", sensitivity: "internal" as "public" | "internal" | "confidential", defaultMode: "work" as "chat" | "work", managedWorkspace: true });
   const [projectName, setProjectName] = useState("새 Research 프로젝트");
@@ -187,6 +189,28 @@ export function AgentStudioSettings({
     ])),
     [selectedModel],
   );
+  const browserPackageVersions = useMemo(
+    () => catalogs.flatMap((catalog) => catalog.versions.map((version) => ({
+      ...version,
+      label: `${catalog.packageId} · v${version.version} · ${shortDigest(version.digestSha256)}`,
+    }))),
+    [catalogs],
+  );
+  const browserCredentialPackageDigest = browserCredentialDraft.packageDigestSha256;
+  const browserCredentialOrigin = browserCredentialDraft.origin;
+
+  useEffect(() => {
+    if (!/^[a-f0-9]{64}$/u.test(browserCredentialPackageDigest) || !isExactHttpsOrigin(browserCredentialOrigin)) return;
+    let current = true;
+    const timer = window.setTimeout(() => {
+      const query = new URLSearchParams({ packageDigestSha256: browserCredentialPackageDigest, origin: browserCredentialOrigin });
+      void requestJson<{ configured: boolean }>(`/api/managed-browser/credentials?${query}`).then(
+        (result) => { if (current) setBrowserCredentialConfigured(result.configured); },
+        () => { if (current) setBrowserCredentialConfigured(undefined); },
+      );
+    }, 200);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [browserCredentialOrigin, browserCredentialPackageDigest]);
 
   async function prepare() {
     setBusy("prepare");
@@ -433,6 +457,36 @@ export function AgentStudioSettings({
     } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
   }
 
+  async function saveBrowserCredential() {
+    if (!browserCredentialDraft.credential || !isExactHttpsOrigin(browserCredentialDraft.origin)) return;
+    setBusy("browser-credential"); setError(undefined);
+    try {
+      await requestJson("/api/managed-browser/credentials", {
+        method: "PUT",
+        body: JSON.stringify(browserCredentialDraft),
+      });
+      setBrowserCredentialDraft((value) => ({ ...value, credential: "" }));
+      setBrowserCredentialConfigured(true);
+      setNotice("Agent package와 HTTPS origin에 묶인 로그인 cookie를 OS 암호화 저장소에 저장했습니다. 원문은 다시 표시되지 않습니다.");
+    } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
+  }
+
+  async function deleteBrowserCredential() {
+    setBusy("browser-credential-delete"); setError(undefined);
+    try {
+      await requestJson("/api/managed-browser/credentials", {
+        method: "DELETE",
+        body: JSON.stringify({
+          packageDigestSha256: browserCredentialDraft.packageDigestSha256,
+          origin: browserCredentialDraft.origin,
+        }),
+      });
+      setBrowserCredentialDraft((value) => ({ ...value, credential: "" }));
+      setBrowserCredentialConfigured(false);
+      setNotice("이 Agent package의 Browser 로그인 연결을 제거했습니다.");
+    } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
+  }
+
   async function saveTeamTemplate() {
     const now = new Date().toISOString();
     setBusy("team-template");
@@ -636,6 +690,18 @@ export function AgentStudioSettings({
         </div>
       </section>
 
+      <section className="agent-browser-credential-panel" aria-labelledby="managed-browser-credential-title">
+        <div className="agent-studio-heading"><KeyRound aria-hidden="true" /><div><h4 id="managed-browser-credential-title">Managed Browser 로그인</h4><p>게시 package와 정확한 HTTPS origin에만 cookie 전달</p></div><span className={browserCredentialConfigured ? "configured" : "unconfigured"}>{browserCredentialConfigured === true ? "등록됨" : browserCredentialConfigured === false ? "미등록" : "대상 선택"}</span></div>
+        <div className="agent-browser-credential-form">
+          <label><span>Agent package version</span><select aria-label="Browser 로그인 Agent package" value={browserCredentialDraft.packageDigestSha256} onChange={(event) => { setBrowserCredentialConfigured(undefined); setBrowserCredentialDraft((value) => ({ ...value, packageDigestSha256: event.target.value, credential: "" })); }}><option value="">게시된 package 선택</option>{browserPackageVersions.map((item) => <option key={item.digestSha256} value={item.digestSha256}>{item.label}</option>)}</select></label>
+          <label><span>허용 origin</span><input aria-label="Browser 로그인 HTTPS origin" type="url" placeholder="https://service.example" value={browserCredentialDraft.origin} onChange={(event) => { setBrowserCredentialConfigured(undefined); setBrowserCredentialDraft((value) => ({ ...value, origin: event.target.value, credential: "" })); }} /></label>
+          <label><span>Cookie 이름</span><input aria-label="Browser 로그인 cookie 이름" autoComplete="off" placeholder="ari_session" value={browserCredentialDraft.cookieName} onChange={(event) => setBrowserCredentialDraft((value) => ({ ...value, cookieName: event.target.value }))} /></label>
+          <label><span>Cookie 값</span><input aria-label="Browser 로그인 cookie 값" type="password" autoComplete="new-password" placeholder="저장 후 다시 표시되지 않음" value={browserCredentialDraft.credential} onChange={(event) => setBrowserCredentialDraft((value) => ({ ...value, credential: event.target.value }))} /></label>
+          <div className="agent-browser-credential-actions"><button type="button" disabled={Boolean(busy) || !browserCredentialDraft.packageDigestSha256 || !isExactHttpsOrigin(browserCredentialDraft.origin) || !browserCredentialDraft.cookieName.trim() || !browserCredentialDraft.credential} onClick={() => void saveBrowserCredential()}><KeyRound size={14} /> 저장 또는 교체</button><button type="button" className="danger" disabled={Boolean(busy) || !browserCredentialConfigured} onClick={() => void deleteBrowserCredential()}>연결 제거</button></div>
+        </div>
+        <small>cookie는 Agent Host가 세션을 만들 때만 DPAPI로 복호화하며 HttpOnly·Secure·SameSite=Strict로 주입합니다. Browser RPC, 대화, artifact, 로그에는 원문을 싣지 않습니다.</small>
+      </section>
+
       <div className="agent-template-grid">
         <section>
           <div className="agent-studio-heading"><Bot /><div><h4>Agent 팀 템플릿</h4><p>역할별로 평가·승격된 package를 연결</p></div></div>
@@ -680,6 +746,15 @@ function errorMessage(error: unknown): string {
 
 function shortDigest(value: string): string {
   return `${value.slice(0, 8)}…${value.slice(-6)}`;
+}
+
+function isExactHttpsOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === value && url.username === "" && url.password === "" && url.pathname === "/";
+  } catch {
+    return false;
+  }
 }
 
 function evaluationLabel(value: "pending" | "passed" | "failed"): string {

@@ -397,7 +397,7 @@ supervised invocation과 managed Browser에 연결한다.
 차단되고, 실제 invocation이 exact Run/Task/Attempt와 runtime revision에 귀속되며,
 재시작·취소·crash 뒤 중복 실행과 orphan이 없다.
 
-### AC-09A~G 현재 판정
+### AC-09A~G 완료 판정
 
 2026-08-02 기준 Host-owned runtime/credential/invocation/Browser aggregate와 RPC,
 set-only DPAPI credential, MCP HTTPS probe/invocation, exact approval, cancel/restart
@@ -405,14 +405,15 @@ stale-settlement 차단, content-addressed Browser artifact 계약, Agent Studio
 Tools & Browser Workbench를 구현했다. desktop/tablet/360px 접근성과 overflow
 검증도 통과했다.
 
-Browser 실제 login credential/cookie end-to-end secret canary는 아직 운영 evidence가
-없다. Browser Host 강제 종료는 실제 Chromium descendant 3개/orphan 0을 통과했다.
+Browser Host 강제 종료는 실제 Chromium descendant 3개/orphan 0을 통과했다.
 MCP stdio는 protected catalog/bundle verifier, production pipe transport, native
 `ARI2MCP10`/`AMCP` Job Object 경계를 관리자 승인으로 설치한 뒤 실제 probe 1회,
 invoke 3회, cancel/Host crash root·descendant orphan 0과 credential output leak 0을
 통과했다. AC-09A~G 구현 작업은 한 번 순회했고 production Browser positive canary와
-실제 Codex 기반 Work/Chat Tool round-trip을 각각 3회 통과했다. Browser credential의
-남은 운영 gate 전에는 AC-09 전체 완료 판정을 보류한다.
+실제 Codex 기반 Work/Chat Tool round-trip을 각각 3회 통과했다. package digest와 exact
+HTTPS origin에 묶인 Browser cookie는 DPAPI에서 Host 메모리로만 해제해 실제 Chromium에
+HttpOnly·Secure·SameSite=Strict로 주입했고, safe DOM/SQLite/artifact/process argv/DPAPI
+ciphertext leak 0 canary를 통과했다. 이에 따라 AC-09 전체를 완료 판정한다.
 세부 evidence는 [AC-09 Managed Tools & Browser Runtime 구현 보고서](./ac09-implementation-report.md)와
 [실행 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
 

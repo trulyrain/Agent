@@ -111,18 +111,20 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 - Agent Studio는 capability transport, credential, probe, activate 상태를 표시하며
   Workbench는 Tool/Browser 상태와 Agent·Provider·Model·revision을 표시한다.
 
-## 9. 운영 완료 전 남은 gate
+## 9. 운영 완료 gate 결과
 
-다음 항목은 코드 interface나 synthetic test만으로 완료라고 주장하지 않는다.
+다음 항목은 코드 interface나 synthetic test만으로 완료라고 주장하지 않았으며,
+2026-08-02 실제 격리 canary까지 확인했다.
 
 - 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision은 관리자 승인
   설치 뒤 probe 1회, invoke 3회, cancel/Host crash exact root·descendant orphan 0,
   credential output leak 0을 통과했다.
 - production Browser adapter의 실제 navigation과 screenshot/DOM-safe capture positive
   canary는 통과했다. Host 강제 종료 시 실제 Chromium descendant 3개/orphan 0도
-  통과했다. 실제 로그인 credential/cookie 비노출 canary 전에는 운영 완료로
-  판정하지 않는다. adapter는 명시적 서버 플래그가
-  없으면 session 생성을 fail closed한다.
+  통과했다. package digest와 exact HTTPS origin에 묶인 DPAPI cookie가 실제 Chromium
+  request에 전달되며 HttpOnly·Secure·SameSite=Strict 속성을 유지했다. safe DOM,
+  SQLite, artifact, process argv와 DPAPI ciphertext에서 원문 누출 0을 확인했다.
+  adapter는 명시적 서버 플래그가 없으면 session 생성을 fail closed한다.
 - package-bound Work Agent의 구조화 Tool call production composition은 연결됐다.
   result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했다.
   2026-08-02 실제 Codex CLI `gpt-5.4-mini` 모델→Host Tool→모델 왕복도 임시
@@ -133,12 +135,11 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   80,545 total tokens, Web store/Host SQLite/artifact authorization canary 원문 누출
   0건을 확인했다. 답변 증거에서 exact Chat ledger를 여는 반응형 UI도 검증했다.
 - MCP stdio credential output leak 0과 Browser 외부 Host crash descendant 3개/orphan
-  0은 충족했다. Browser login credential/cookie의 process/log/argv/SQLite export
-  전 구간 secret canary는 남았다.
+  0을 충족했다. Browser login cookie는 RPC/durable schema에 넣지 않고 Host resolver가
+  session open 직전에만 해제하며, 실제 request와 비노출 canary를 통과했다.
 
-따라서 AC09-03/04/05/06/08과 UI 자동화 기준선은 충족했지만 AC09-07/09의 운영
-판정은 Browser credential gate 때문에 부분 충족이다. AC-07 DNS/TLS 실제 원격
-canary와 remote bind도 계속 분리해 보류한다.
+따라서 AC09-01~09를 모두 충족해 AC-09 운영 완료로 판정한다. AC-07 DNS/TLS 실제
+원격 canary와 remote bind는 별도 외부 선행조건이므로 계속 분리해 보류한다.
 
 ## 10. MCP stdio 감독 경계 후속 기준선
 

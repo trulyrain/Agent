@@ -38,6 +38,33 @@ describe("AC-09 production Playwright Browser adapter", () => {
     await expect(adapter.navigate({ sessionId: "browser:crash", tabId: "tab:crash", url: "https://docs.example/", signal: new AbortController().signal })).rejects.toThrow(/unavailable/iu);
     expect(fixture.context.close).toHaveBeenCalledTimes(1);
   });
+
+  it("injects an HttpOnly exact-origin cookie and redacts its value from projections", async () => {
+    const fixture = browserFixture();
+    fixture.page.evaluate.mockResolvedValueOnce('{"text":"browser-cookie-canary"}');
+    const adapter = new PlaywrightManagedBrowserAdapter({ launch: async () => fixture.browser as never });
+    const credential = Buffer.from("browser-cookie-canary", "utf8");
+    await adapter.open({
+      sessionId: "browser:credential",
+      allowedOrigins: ["https://docs.example"],
+      credentials: [{ kind: "cookie", origin: "https://docs.example", name: "ari_session", value: credential }],
+      signal: new AbortController().signal,
+    });
+    credential.fill(0);
+    expect(fixture.context.addCookies).toHaveBeenCalledWith([expect.objectContaining({
+      name: "ari_session",
+      value: "browser-cookie-canary",
+      url: "https://docs.example/",
+      httpOnly: true,
+      secure: true,
+      sameSite: "Strict",
+    })]);
+    await adapter.navigate({ sessionId: "browser:credential", tabId: "tab:credential", url: "https://docs.example/", signal: new AbortController().signal });
+    const capture = await adapter.capture({ sessionId: "browser:credential", tabId: "tab:credential", kind: "safe-dom", signal: new AbortController().signal });
+    expect(Buffer.from(capture.bytes).toString("utf8")).not.toContain("browser-cookie-canary");
+    expect(Buffer.from(capture.bytes).toString("utf8")).toContain("[redacted]");
+    await adapter.close({ sessionId: "browser:credential" });
+  });
 });
 
 function browserFixture() {
@@ -55,6 +82,7 @@ function browserFixture() {
   };
   const context = {
     route: vi.fn(async (_pattern, handler) => { routeHandler = handler; }),
+    addCookies: vi.fn(async () => undefined),
     newPage: vi.fn(async () => page),
     close: vi.fn(async () => undefined),
   };

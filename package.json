@@ -42,6 +42,7 @@
     "test:e2e:smoke": "node scripts/assert-next-build-fresh.mjs && playwright test --config playwright.fast.config.ts --project desktop-chromium",
     "test:agent-host:restart": "node scripts/test-agent-host-gateway-restart.mjs",
     "test:managed-browser:production": "npm run build:agent-host && node scripts/test-managed-browser-production.mjs",
+    "test:managed-browser:credential-canary": "npm run build:agent-host && node scripts/test-managed-browser-credential-canary.mjs",
     "test:managed-browser:host-crash": "npm run build:agent-host && node scripts/test-managed-browser-host-crash.mjs",
     "build:mcp-stdio:canary": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-mcp-stdio-canary.ps1 && node scripts/prepare-windows-mcp-stdio-canary.mjs",
     "install:mcp-stdio:canary": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-windows-mcp-stdio-canary.ps1",

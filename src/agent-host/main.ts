@@ -16,6 +16,7 @@ import { WindowsDpapiToolCredentialResolver } from "./tools/windows-dpapi-tool-c
 import { DefaultManagedToolAdapterRegistry } from "./tools/managed-mcp-http-adapter";
 import { createConfiguredManagedMcpStdioAdapter } from "./tools/configured-managed-mcp-stdio";
 import { PlaywrightManagedBrowserAdapter } from "./browser/playwright-managed-browser-adapter";
+import { WindowsDpapiManagedBrowserCredentialResolver } from "./browser/managed-browser-credential";
 
 interface AgentHostShutdownResources {
   server: Pick<AgentHostServer, "close">;
@@ -68,6 +69,7 @@ async function main(): Promise<void> {
   });
   const database = new AgentHostDatabase(databasePath);
   const credentialDirectory = path.join(path.dirname(databasePath), "secrets");
+  const credentialResolver = new WindowsDpapiToolCredentialResolver(credentialDirectory);
   let runtimeSupervisor;
   let terminalRuntimeFactory;
   let gitWorkspaceRuntimeFactory;
@@ -121,10 +123,11 @@ async function main(): Promise<void> {
       ? { gitWorkspaceRuntimeFactory }
       : {}),
     ...(forgeRuntime ? { forgeRuntime } : {}),
-    managedToolCredentialResolver: new WindowsDpapiToolCredentialResolver(credentialDirectory),
+    managedToolCredentialResolver: credentialResolver,
     managedToolAdapters: new DefaultManagedToolAdapterRegistry(undefined, managedMcpStdioAdapter),
     managedToolArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "tools"),
     ...(managedBrowserAdapter ? { managedBrowserAdapter } : {}),
+    ...(managedBrowserAdapter ? { managedBrowserCredentialResolver: new WindowsDpapiManagedBrowserCredentialResolver(credentialResolver) } : {}),
     managedBrowserArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "browser"),
     requestLauncherShutdown: async () => {
       const shutdown = launcherShutdown;
