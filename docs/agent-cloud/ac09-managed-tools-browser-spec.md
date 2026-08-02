@@ -128,3 +128,20 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 따라서 AC09-03/05와 UI 자동화 기준선은 충족했지만 AC09-04/06/07/08/09의 운영
 판정은 부분 충족이다. AC-07 DNS/TLS 실제 원격 canary와 remote bind도 계속 분리해
 보류한다.
+
+## 10. MCP stdio 감독 경계 후속 기준선
+
+- MCP stdio는 서버 관리자가 설치한 command catalog의 정확한 경로·SHA-256·revision과
+  bundle manifest hash를 검증한 뒤에만 해석한다. Web 요청, Tool package와 Agent 입력은
+  executable, argv, environment 또는 raw credential을 지정할 수 없다.
+- MCP `2025-06-18` stdio transport의 UTF-8 newline-delimited JSON-RPC와
+  `initialize response -> notifications/initialized -> tools/call` 순서를 하나의 bounded
+  session에서 검증한다. malformed/oversized/truncated frame은 process 결과로 수용하지
+  않는다.
+- 기존 Codex 전용 `ARI2` 실행 계약은 MCP에 재사용하지 않는다. 별도 `AMCP` binding은
+  invocation/attempt, command catalog, bundle, Tool/runtime/capability/policy revision,
+  input·credential-slot-set·workspace·nonce hash/count만 봉인한다.
+- `AMCP` data frame은 방향·순서·크기·binding hash를 검증하고 소유 Buffer를 성공/실패
+  모두에서 zeroize한다. 실제 native Broker가 같은 protocol과 Job Object lifecycle을
+  구현하기 전에는 production registry에 stdio adapter를 주입하지 않고
+  `adapter_unavailable`로 fail closed한다.

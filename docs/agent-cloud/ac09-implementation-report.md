@@ -53,3 +53,15 @@
 기존 Chat/Work/RuntimeSession 경로를 바꾸지 않는다. runtime을 disabled로 구성하거나
 해당 credential을 삭제하면 dispatch가 fail closed한다. 코드 rollback 시 기존 AC-08
 package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
+
+## 후속 진행 기록: MCP stdio 사전 경계
+
+- 보호된 설치 root 아래 command catalog의 realpath, junction/symlink, 크기, exact
+  SHA-256과 strict schema를 검증하는 loader를 추가했다.
+- 공식 MCP stdio lifecycle과 newline-delimited JSON-RPC를 bounded session adapter로
+  구현하고 fragmented/malformed/oversized/truncated 입력을 검증했다.
+- Codex용 Broker 프로토콜과 구분되는 `AMCP` v1 launch binding/data frame을 추가했다.
+  binding에는 executable, argv, environment, raw credential/input/path가 들어갈 수 없다.
+- 현재 application composition에는 supervisor를 주입하지 않았다. 따라서 이 변경은
+  안전한 native 구현 계약과 synthetic evidence이며, Windows service Job Object의 실제
+  MCP process cancel/Host crash/orphan-0 canary 전에는 MCP stdio 운영 완료가 아니다.

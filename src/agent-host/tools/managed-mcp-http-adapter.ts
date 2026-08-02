@@ -71,8 +71,8 @@ export class ManagedMcpHttpAdapter implements ManagedToolAdapter {
 
 export class DefaultManagedToolAdapterRegistry implements ManagedToolAdapterRegistry {
   private readonly http: ManagedMcpHttpAdapter;
-  constructor(fetchImpl?: typeof fetch) { this.http = new ManagedMcpHttpAdapter(fetchImpl); }
-  resolve(runtime: ManagedToolRuntime) { return runtime.adapterKind === "mcp-http" ? this.http : undefined; }
+  constructor(fetchImpl?: typeof fetch, private readonly stdio?: ManagedToolAdapter) { this.http = new ManagedMcpHttpAdapter(fetchImpl); }
+  resolve(runtime: ManagedToolRuntime) { return runtime.adapterKind === "mcp-http" ? this.http : runtime.adapterKind === "mcp-stdio" ? this.stdio : undefined; }
 }
 
 function credentialHeaders(credentials: ReadonlyMap<string, Uint8Array>): Record<string, string> {

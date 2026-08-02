@@ -1,0 +1,81 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { ManagedMcpStdioAdapter, type ManagedMcpStdioSession } from "./managed-mcp-stdio-adapter";
+import { encodeManagedMcpStdioMessage, ManagedMcpStdioDecoder, ManagedMcpStdioProtocolError } from "./managed-mcp-stdio-framing";
+import { ManagedToolCommandCatalog } from "./managed-tool-command-catalog";
+import type { ManagedToolRuntime } from "./managed-tool-runtime-protocol";
+
+describe("AC-09 MCP stdio server-owned boundary", () => {
+  it("decodes fragmented bounded newline-delimited MCP frames", () => {
+    const frame = encodeManagedMcpStdioMessage({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    const decoder = new ManagedMcpStdioDecoder();
+    expect(decoder.push(frame.subarray(0, 7))).toEqual([]);
+    expect(decoder.push(frame.subarray(7, 29))).toEqual([]);
+    expect(decoder.push(frame.subarray(29))).toEqual([{ jsonrpc: "2.0", id: 1, result: { ok: true } }]);
+    decoder.finish();
+    frame.fill(0);
+  });
+
+  it("rejects blank, malformed, oversized and unterminated lines", () => {
+    expect(() => new ManagedMcpStdioDecoder().push(Buffer.from("\n"))).toThrow(ManagedMcpStdioProtocolError);
+    expect(() => new ManagedMcpStdioDecoder().push(Buffer.from("not-json\n"))).toThrow(ManagedMcpStdioProtocolError);
+    expect(() => new ManagedMcpStdioDecoder().push(Buffer.alloc(2 * 1024 * 1024 + 1, 0x61))).toThrow(/bounded newline framing/iu);
+    const truncated = new ManagedMcpStdioDecoder();
+    truncated.push(Buffer.from("{}"));
+    expect(() => truncated.finish()).toThrow(/bounded newline framing/iu);
+  });
+
+  it("performs initialize, initialized notification, then tools/call in one owned session", async () => {
+    const session = scriptedSession();
+    const supervisor = { open: vi.fn(async () => session) };
+    const adapter = new ManagedMcpStdioAdapter(catalog(), supervisor);
+    const result = await adapter.invoke({ runtime: runtime(), operation: "docs.search", arguments: { query: "Cesium" }, credentials: new Map(), signal: new AbortController().signal });
+    expect(JSON.parse(Buffer.from(result.output).toString("utf8"))).toMatchObject({ content: [{ text: "safe" }] });
+    expect(session.methods).toEqual(["initialize", "notifications/initialized", "tools/call"]);
+    expect(session.close).toHaveBeenCalledTimes(1);
+    expect(supervisor.open).toHaveBeenCalledWith(expect.objectContaining({ command: expect.objectContaining({ bundleId: "mcp-docs-1.0.0-win32-x64" }) }));
+  });
+
+  it("accepts bounded server notifications but rejects unsupported server requests", async () => {
+    const session = scriptedSession({ notificationBeforeToolResult: true });
+    const adapter = new ManagedMcpStdioAdapter(catalog(), { open: async () => session });
+    await expect(adapter.invoke({ runtime: runtime(), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).resolves.toMatchObject({ mediaType: "application/json" });
+
+    const requesting = scriptedSession({ requestBeforeToolResult: true });
+    const rejecting = new ManagedMcpStdioAdapter(catalog(), { open: async () => requesting });
+    await expect(rejecting.invoke({ runtime: runtime(), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/sequence/iu);
+    expect(requesting.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed for an unregistered command reference before process open", async () => {
+    const supervisor = { open: vi.fn() };
+    const adapter = new ManagedMcpStdioAdapter(catalog(), supervisor);
+    await expect(adapter.invoke({ runtime: { ...runtime(), commandRef: "server-command:mcp:other" }, operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/not registered/iu);
+    expect(supervisor.open).not.toHaveBeenCalled();
+  });
+});
+
+function scriptedSession(options: { notificationBeforeToolResult?: boolean; requestBeforeToolResult?: boolean } = {}): ManagedMcpStdioSession & { methods: string[]; close: ReturnType<typeof vi.fn> } {
+  const output: Buffer[] = [];
+  const methods: string[] = [];
+  return {
+    methods,
+    write: async (bytes) => {
+      const decoder = new ManagedMcpStdioDecoder();
+      const [message] = decoder.push(bytes) as Array<{ id?: number; method: string }>;
+      decoder.finish();
+      methods.push(message!.method);
+      if (message!.id === 1) output.push(encodeManagedMcpStdioMessage({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: {} } }));
+      if (message!.id === 2) {
+        if (options.notificationBeforeToolResult) output.push(encodeManagedMcpStdioMessage({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info" } }));
+        if (options.requestBeforeToolResult) output.push(encodeManagedMcpStdioMessage({ jsonrpc: "2.0", id: 99, method: "sampling/createMessage", params: {} }));
+        output.push(encodeManagedMcpStdioMessage({ jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: "safe" }] } }));
+      }
+    },
+    read: async () => output.shift(),
+    close: vi.fn(async () => undefined),
+  };
+}
+
+function catalog() { return new ManagedToolCommandCatalog({ schemaVersion: 1, catalogId: "catalog:mcp", revision: 1, commands: [{ commandRef: "server-command:mcp:docs", bundleId: "mcp-docs-1.0.0-win32-x64", bundleManifestHash: "a".repeat(64), protocolVersion: "2025-06-18", enabled: true }], updatedAt: "2026-08-02T10:00:00.000Z" }); }
+function runtime(): ManagedToolRuntime { return { toolId: "mcp:docs", capabilityRegistryRevision: 1, configurationRevision: 1, runtimeRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], workspaceAccess: "none", approvalPolicy: "risk-gated", enabled: true, state: "ready", stateCode: "ready", dispatchReady: true, createdAt: "2026-08-02T10:00:00.000Z", updatedAt: "2026-08-02T10:00:00.000Z" }; }
