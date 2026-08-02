@@ -6,6 +6,7 @@ import {
   FileText,
   FolderOpen,
   Gauge,
+  Globe2,
   GitBranch,
   GitPullRequest,
   Inbox,
@@ -36,7 +37,8 @@ export type WorkbenchSurfaceKind =
   | "inbox"
   | "review"
   | "repositories"
-  | "usage";
+  | "usage"
+  | "browser";
 
 type WorkbenchTab = {
   id: string;
@@ -84,6 +86,7 @@ const surfaceMeta: Record<
     shortcut: "Alt+7",
   },
   usage: { title: "Usage", ariaLabel: "IDE 사용량 화면", icon: Gauge, shortcut: "Alt+8" },
+  browser: { title: "Browser", ariaLabel: "IDE Managed Browser 화면", icon: Globe2, shortcut: "Alt+9" },
 };
 
 export function AgentWorkbench({
@@ -204,6 +207,7 @@ export function AgentWorkbench({
             "review",
             "repositories",
             "usage",
+            "browser",
           ] as const
         )[index];
         if (kind) {
@@ -936,6 +940,7 @@ function validNode(value: unknown, depth = 0): value is WorkbenchNode {
           "review",
           "repositories",
           "usage",
+          "browser",
         ].includes(
           String(candidate.kind),
         )

@@ -47,10 +47,12 @@ export const managedToolRuntimeProfileSchema = managedToolRuntimeProfileObjectSc
   .superRefine(validateManagedToolProfile);
 
 export const managedToolRuntimeSchema = managedToolRuntimeProfileObjectSchema.extend({
+  configurationRevision: z.number().int().positive().safe().default(1),
   runtimeRevision: z.number().int().positive().safe(),
-  state: z.enum(["unprobed", "ready", "unhealthy", "disabled"]),
+  state: z.enum(["unprobed", "probed", "ready", "unhealthy", "disabled"]),
   stateCode: z.enum([
     "probe_required",
+    "probe_succeeded",
     "ready",
     "disabled_by_user",
     "adapter_unavailable",
@@ -78,6 +80,9 @@ export const managedToolRuntimeSchema = managedToolRuntimeProfileObjectSchema.ex
   }
   if (value.state === "unprobed" && value.stateCode !== "probe_required") {
     context.addIssue({ code: "custom", message: "An unprobed tool runtime requires the probe-required state code." });
+  }
+  if (value.state === "probed" && (value.stateCode !== "probe_succeeded" || value.dispatchReady || !value.lastProbedAt)) {
+    context.addIssue({ code: "custom", message: "A probed tool runtime is not dispatchable until invocation activation." });
   }
   if (value.state === "unhealthy" && ![
     "adapter_unavailable",
@@ -120,3 +125,14 @@ export const managedToolRuntimeMutationResultSchema = z
 export type ManagedToolRuntime = z.infer<typeof managedToolRuntimeSchema>;
 export type ManagedToolRuntimeRegistry = z.infer<typeof managedToolRuntimeRegistrySchema>;
 export type ManagedToolRuntimeUpsertParams = z.infer<typeof managedToolRuntimeUpsertParamsSchema>;
+
+export const managedToolRuntimeProbeParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  toolId: idSchema,
+  expectedRegistryRevision: z.number().int().positive().safe(),
+  expectedRuntimeRevision: z.number().int().positive().safe(),
+  timestamp: timestampSchema,
+}).strict();
+export type ManagedToolRuntimeProbeParams = z.infer<typeof managedToolRuntimeProbeParamsSchema>;
+export const managedToolRuntimeActivateParamsSchema = managedToolRuntimeProbeParamsSchema;
+export type ManagedToolRuntimeActivateParams = ManagedToolRuntimeProbeParams;

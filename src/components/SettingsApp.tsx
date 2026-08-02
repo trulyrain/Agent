@@ -89,7 +89,6 @@ const sections: ReadonlyArray<{
 ];
 
 const futureCapabilities = [
-  ["Tools & Connectors", "외부 도구 연결은 Phase 3에서 제공합니다.", "Phase 3"],
   ["Apps & Plugins", "서명된 Plugin 설치와 승인 흐름은 Phase 3에서 제공합니다.", "Phase 3"],
   ["Notifications", "알림 정책은 Phase 4에서 제공합니다.", "Phase 4"],
   ["Personalization & Memory", "기억 보존·삭제 정책은 Phase 5에서 제공합니다.", "Phase 5"],

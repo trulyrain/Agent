@@ -8,6 +8,8 @@ import {
   PackageCheck,
   RefreshCw,
   ShieldCheck,
+  KeyRound,
+  PlugZap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -24,6 +26,30 @@ type PreparedPackage = {
   manifest: AgentPackageManifest;
   review: AgentPackageReview;
   receipt: { digestSha256: string; fileCount: number; totalBytes: number };
+};
+
+type PublicManagedToolRegistry = {
+  schemaVersion: 1;
+  revision: number;
+  credentialRegistryRevision: number;
+  updatedAt: string;
+  runtimes: Array<{
+    toolId: string;
+    capabilityRegistryRevision: number;
+    configurationRevision: number;
+    runtimeRevision: number;
+    adapterKind: "built-in" | "mcp-stdio" | "mcp-http";
+    credentialSlotCount: number;
+    configuredCredentialSlotCount: number;
+    workspaceAccess: "none" | "read";
+    approvalPolicy: "always" | "risk-gated";
+    enabled: boolean;
+    state: "unprobed" | "probed" | "ready" | "unhealthy" | "disabled";
+    stateCode: string;
+    dispatchReady: boolean;
+    lastProbedAt?: string;
+    updatedAt: string;
+  }>;
 };
 
 type AgentStudioDraft = {
@@ -70,13 +96,15 @@ export function AgentStudioSettings({
   const [catalogs, setCatalogs] = useState<AgentPackageCatalog[]>([]);
   const [capabilities, setCapabilities] = useState<AgentCapabilityRegistry>();
   const [templates, setTemplates] = useState<CustomAgentTemplateRegistry>();
+  const [toolRuntimes, setToolRuntimes] = useState<PublicManagedToolRegistry>();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [prepared, setPrepared] = useState<PreparedPackage>();
   const [publisherDraft, setPublisherDraft] = useState({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
-  const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", commandRef: "server-command:mcp:" });
+  const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", transport: "stdio" as "stdio" | "http", commandRef: "server-command:mcp:", endpointOrigin: "" });
+  const [runtimeDraft, setRuntimeDraft] = useState({ toolId: "", adapterKind: "mcp-stdio" as "mcp-stdio" | "mcp-http", endpointOrigin: "", credentialSlots: "", workspaceAccess: "none" as "none" | "read", approvalPolicy: "risk-gated" as "always" | "risk-gated", credential: "" });
   const [teamDraft, setTeamDraft] = useState({ templateId: "team:research", displayName: "Research team", assignments: "researcher=ari.custom.research" });
   const [projectDraft, setProjectDraft] = useState({ templateId: "project:research", displayName: "Research project", teamTemplateId: "team:research", description: "", instructions: "공식 1차 출처를 우선하고 결과와 근거를 프로젝트 workspace에 정리하세요.", sensitivity: "internal" as "public" | "internal" | "confidential", defaultMode: "work" as "chat" | "work", managedWorkspace: true });
   const [projectName, setProjectName] = useState("새 Research 프로젝트");
@@ -105,14 +133,16 @@ export function AgentStudioSettings({
     setLoading(true);
     setError(undefined);
     try {
-      const [packages, registry, templateRegistry] = await Promise.all([
+      const [packages, registry, templateRegistry, managedTools] = await Promise.all([
         requestJson<{ catalogs: AgentPackageCatalog[] }>("/api/agent-studio/packages/catalog"),
         requestJson<{ registry?: AgentCapabilityRegistry }>("/api/agent-studio/capabilities"),
         requestJson<{ registry?: CustomAgentTemplateRegistry }>("/api/agent-studio/templates"),
+        requestJson<{ registry?: PublicManagedToolRegistry }>("/api/agent-studio/tool-runtimes"),
       ]);
       setCatalogs(packages.catalogs);
       setCapabilities(registry.registry);
       setTemplates(templateRegistry.registry);
+      setToolRuntimes(managedTools.registry);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -329,8 +359,8 @@ export function AgentStudioSettings({
             toolId: toolDraft.toolId,
             displayName: toolDraft.displayName,
             kind: "mcp",
-            commandRef: toolDraft.commandRef,
-            networkOrigins: [],
+            ...(toolDraft.transport === "stdio" ? { commandRef: toolDraft.commandRef } : {}),
+            networkOrigins: toolDraft.transport === "http" ? [toolDraft.endpointOrigin.trim()] : [],
             risk: "R1",
             enabled: true,
             createdAt: capabilities?.tools.find((item) => item.toolId === toolDraft.toolId)?.createdAt ?? now,
@@ -338,14 +368,63 @@ export function AgentStudioSettings({
           },
         }),
       });
-      setToolDraft({ toolId: "mcp:", displayName: "", commandRef: "server-command:mcp:" });
-      setNotice("MCP Tool ID와 서버 command reference를 등록했습니다. 실행 권한은 package review에서 별도로 제한됩니다.");
+      setToolDraft({ toolId: "mcp:", displayName: "", transport: "stdio", commandRef: "server-command:mcp:", endpointOrigin: "" });
+      setNotice("MCP Tool capability와 고정 transport를 등록했습니다. 실행 권한은 package review에서 별도로 제한됩니다.");
       await load();
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
       setBusy(undefined);
     }
+  }
+
+  async function configureToolRuntime() {
+    const tool = capabilities?.tools.find((item) => item.toolId === runtimeDraft.toolId);
+    if (!tool) return;
+    setBusy("tool-runtime"); setError(undefined);
+    try {
+      await requestJson("/api/agent-studio/tool-runtimes", { method: "POST", body: JSON.stringify({
+        idempotencyKey: `tool-runtime:${crypto.randomUUID()}`,
+        expectedRevision: toolRuntimes?.revision ?? 0,
+        profile: {
+          toolId: tool.toolId,
+          capabilityRegistryRevision: capabilities?.revision,
+          adapterKind: runtimeDraft.adapterKind,
+          ...(runtimeDraft.adapterKind === "mcp-stdio" ? { commandRef: tool.commandRef } : { endpointOrigin: runtimeDraft.endpointOrigin.trim() }),
+          credentialSlotIds: runtimeDraft.credentialSlots.split(",").map((item) => item.trim()).filter(Boolean),
+          workspaceAccess: runtimeDraft.workspaceAccess,
+          approvalPolicy: runtimeDraft.approvalPolicy,
+          enabled: true,
+        },
+        updatedAt: new Date().toISOString(),
+      }) });
+      setNotice("Managed Tool runtime을 구성했습니다. credential과 probe를 확인하기 전에는 실행되지 않습니다.");
+      await load();
+    } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
+  }
+
+  async function saveToolCredential() {
+    const current = toolRuntimes?.runtimes.find((item) => item.toolId === runtimeDraft.toolId);
+    const slotId = runtimeDraft.credentialSlots.split(",").map((item) => item.trim()).filter(Boolean)[0];
+    if (!current || !slotId || !runtimeDraft.credential) return;
+    setBusy("tool-credential"); setError(undefined);
+    try {
+      await requestJson(`/api/agent-studio/tool-runtimes/credentials/${encodeURIComponent(current.toolId)}/${encodeURIComponent(slotId)}`, { method: "PUT", body: JSON.stringify({ credential: runtimeDraft.credential, expectedRegistryRevision: toolRuntimes?.credentialRegistryRevision ?? 0, configurationRevision: current.configurationRevision, requestedAt: new Date().toISOString(), operationId: crypto.randomUUID() }) });
+      setRuntimeDraft((value) => ({ ...value, credential: "" }));
+      setNotice("자격 증명을 OS 암호화 저장소에 교체했습니다. 원문은 다시 표시되지 않습니다.");
+      await load();
+    } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
+  }
+
+  async function transitionToolRuntime(action: "probe" | "activate") {
+    const current = toolRuntimes?.runtimes.find((item) => item.toolId === runtimeDraft.toolId);
+    if (!current) return;
+    setBusy(`tool-${action}`); setError(undefined);
+    try {
+      await requestJson(`/api/agent-studio/tool-runtimes/${action}`, { method: "POST", body: JSON.stringify({ idempotencyKey: `tool-${action}:${crypto.randomUUID()}`, toolId: current.toolId, expectedRegistryRevision: toolRuntimes?.revision, expectedRuntimeRevision: current.runtimeRevision, timestamp: new Date().toISOString() }) });
+      setNotice(action === "probe" ? "서버에서 연결을 점검했습니다. 성공한 runtime만 활성화할 수 있습니다." : "검증된 runtime을 Agent 호출 대상으로 활성화했습니다.");
+      await load();
+    } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(undefined); }
   }
 
   async function saveTeamTemplate() {
@@ -522,9 +601,32 @@ export function AgentStudioSettings({
         <section>
           <div className="agent-studio-heading"><PackageCheck /><div><h4>Tool / MCP Registry</h4><p>허용 ID와 서버 command reference만 등록</p></div></div>
           <div className="agent-capability-list">{capabilities?.tools.map((item) => <span key={item.toolId}><strong>{item.displayName}</strong><small>{item.toolId} · {item.risk}</small></span>) ?? null}</div>
-          <div className="agent-capability-form"><input aria-label="Tool ID" placeholder="mcp:docs" value={toolDraft.toolId} onChange={(event) => setToolDraft({ ...toolDraft, toolId: event.target.value })} /><input aria-label="Tool 이름" placeholder="표시 이름" value={toolDraft.displayName} onChange={(event) => setToolDraft({ ...toolDraft, displayName: event.target.value })} /><input aria-label="서버 command reference" placeholder="server-command:mcp:docs" value={toolDraft.commandRef} onChange={(event) => setToolDraft({ ...toolDraft, commandRef: event.target.value })} /><button type="button" disabled={Boolean(busy)} onClick={() => void registerTool()}>MCP 등록</button></div>
+          <div className="agent-capability-form"><input aria-label="Tool ID" placeholder="mcp:docs" value={toolDraft.toolId} onChange={(event) => setToolDraft({ ...toolDraft, toolId: event.target.value })} /><input aria-label="Tool 이름" placeholder="표시 이름" value={toolDraft.displayName} onChange={(event) => setToolDraft({ ...toolDraft, displayName: event.target.value })} /><select aria-label="MCP transport" value={toolDraft.transport} onChange={(event) => setToolDraft({ ...toolDraft, transport: event.target.value as "stdio" | "http" })}><option value="stdio">서버 stdio</option><option value="http">고정 HTTPS origin</option></select>{toolDraft.transport === "stdio" ? <input aria-label="서버 command reference" placeholder="server-command:mcp:docs" value={toolDraft.commandRef} onChange={(event) => setToolDraft({ ...toolDraft, commandRef: event.target.value })} /> : <input aria-label="MCP HTTPS origin" type="url" placeholder="https://mcp.example" value={toolDraft.endpointOrigin} onChange={(event) => setToolDraft({ ...toolDraft, endpointOrigin: event.target.value })} />}<button type="button" disabled={Boolean(busy) || (toolDraft.transport === "http" ? !toolDraft.endpointOrigin.trim() : !toolDraft.commandRef.trim())} onClick={() => void registerTool()}>MCP 등록</button></div>
         </section>
       </div>
+
+      <section className="agent-tool-runtime-panel" aria-labelledby="managed-tool-runtime-title">
+        <div className="agent-studio-heading"><PlugZap aria-hidden="true" /><div><h4 id="managed-tool-runtime-title">Managed Tool Runtime</h4><p>등록 capability → OS credential → probe → 명시적 활성화</p></div></div>
+        <div className="agent-tool-runtime-layout">
+          <div className="agent-capability-list">
+            {capabilities?.tools.map((tool) => {
+              const runtime = toolRuntimes?.runtimes.find((item) => item.toolId === tool.toolId);
+              return <button type="button" className={runtimeDraft.toolId === tool.toolId ? "selected" : undefined} key={tool.toolId} onClick={() => setRuntimeDraft((value) => ({ ...value, toolId: tool.toolId, adapterKind: tool.commandRef ? "mcp-stdio" : "mcp-http", endpointOrigin: tool.networkOrigins[0] ?? "", workspaceAccess: runtime?.workspaceAccess ?? "none", approvalPolicy: runtime?.approvalPolicy ?? "risk-gated" }))}><strong>{tool.displayName}</strong><small>{runtime ? `${runtime.stateCode} · credential ${runtime.configuredCredentialSlotCount}/${runtime.credentialSlotCount}` : "runtime 미구성"}</small><em className={runtime?.dispatchReady ? "ready" : "blocked"}>{runtime?.dispatchReady ? "사용 가능" : "실행 차단"}</em></button>;
+            })}
+          </div>
+          <div className="agent-capability-form">
+            <select aria-label="Managed Tool" value={runtimeDraft.toolId} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, toolId: event.target.value })}><option value="">Tool 선택</option>{capabilities?.tools.map((item) => <option key={item.toolId} value={item.toolId}>{item.displayName}</option>)}</select>
+            <select aria-label="Tool adapter" value={runtimeDraft.adapterKind} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, adapterKind: event.target.value as "mcp-stdio" | "mcp-http" })}><option value="mcp-stdio">MCP stdio</option><option value="mcp-http">MCP HTTPS</option></select>
+            {runtimeDraft.adapterKind === "mcp-http" && <input aria-label="MCP HTTPS origin" placeholder="https://mcp.example" value={runtimeDraft.endpointOrigin} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, endpointOrigin: event.target.value })} />}
+            <input aria-label="Credential slot IDs" placeholder="credential-slot:bearer" value={runtimeDraft.credentialSlots} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, credentialSlots: event.target.value })} />
+            <div className="agent-tool-runtime-options"><select aria-label="Tool workspace access" value={runtimeDraft.workspaceAccess} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, workspaceAccess: event.target.value as "none" | "read" })}><option value="none">Workspace 없음</option><option value="read">읽기 전용</option></select><select aria-label="Tool approval policy" value={runtimeDraft.approvalPolicy} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, approvalPolicy: event.target.value as "always" | "risk-gated" })}><option value="risk-gated">위험 기반 승인</option><option value="always">항상 승인</option></select></div>
+            <button type="button" disabled={Boolean(busy) || !runtimeDraft.toolId} onClick={() => void configureToolRuntime()}><PlugZap size={14} /> Runtime 저장</button>
+            <div className="agent-tool-credential-row"><input aria-label="Tool credential 교체" type="password" autoComplete="new-password" placeholder="저장 후 다시 표시되지 않음" value={runtimeDraft.credential} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, credential: event.target.value })} /><button type="button" disabled={Boolean(busy) || !runtimeDraft.credential} onClick={() => void saveToolCredential()}><KeyRound size={14} /> 저장</button></div>
+            <div className="agent-tool-runtime-actions"><button type="button" disabled={Boolean(busy) || !toolRuntimes?.runtimes.some((item) => item.toolId === runtimeDraft.toolId)} onClick={() => void transitionToolRuntime("probe")}><RefreshCw size={14} /> Probe</button><button type="button" disabled={Boolean(busy) || toolRuntimes?.runtimes.find((item) => item.toolId === runtimeDraft.toolId)?.state !== "probed"} onClick={() => void transitionToolRuntime("activate")}><ShieldCheck size={14} /> 활성화</button></div>
+            <small>브라우저는 command path나 credential 원문을 읽지 못합니다. MCP stdio는 서버에 등록된 실행 adapter가 없으면 probe에서 차단됩니다.</small>
+          </div>
+        </div>
+      </section>
 
       <div className="agent-template-grid">
         <section>

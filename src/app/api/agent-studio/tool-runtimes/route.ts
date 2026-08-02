@@ -14,9 +14,13 @@ export async function GET(request: Request) {
   try {
     assertLoopbackSameOrigin(request);
     await ariRuntime.initialize();
-    const result = await requireAgentHostClient().getManagedToolRuntimes();
+    const client = requireAgentHostClient();
+    const [result, credentials] = await Promise.all([
+      client.getManagedToolRuntimes(),
+      client.getManagedToolCredentials(),
+    ]);
     return NextResponse.json(
-      { registry: publicManagedToolRuntimeRegistry(result.registry) },
+      { registry: publicManagedToolRuntimeRegistry(result.registry, credentials.registry) },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (error) {

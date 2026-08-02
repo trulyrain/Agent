@@ -66,6 +66,24 @@ test("AC06 pane tree supports keyboard split, resize, tab move, merge, close, ma
   await expect(page.locator(".workbench-pane")).toHaveCount(2);
 });
 
+test("AC09 Tool and Browser workbench surface stays accessible without horizontal overflow", async ({ page }) => {
+  await page.route("**/api/managed-browser/sessions*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [] }) });
+  });
+  await page.route("**/api/managed-tools/invocations*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ invocations: [] }) });
+  });
+  await page.goto("/");
+  await page.keyboard.press("Alt+9");
+  const panel = page.locator(".managed-browser-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("Tools & Browser", { exact: true })).toBeVisible();
+  const dimensions = await page.evaluate(() => ({ viewport: window.innerWidth, body: document.body.scrollWidth }));
+  expect(dimensions.body).toBeLessThanOrEqual(dimensions.viewport);
+  const result = await new AxeBuilder({ page }).include(".managed-browser-panel").analyze();
+  expect(result.violations.filter((item) => item.impact === "critical" || item.impact === "serious")).toEqual([]);
+});
+
 test("AC06 Inbox approves the exact Run and returns to its conversation without a mouse", async ({
   page,
   request,

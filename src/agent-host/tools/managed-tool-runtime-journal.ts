@@ -3,8 +3,10 @@ import { AgentHostConflictError, AgentHostIntegrityError } from "../errors";
 import type { AgentCapabilityRegistry } from "../custom-agent/capability-registry-protocol";
 import {
   managedToolRuntimeRegistrySchema,
+  managedToolRuntimeSchema,
   type ManagedToolRuntime,
   type ManagedToolRuntimeRegistry,
+  type ManagedToolRuntimeProbeParams,
   type ManagedToolRuntimeUpsertParams,
 } from "./managed-tool-runtime-protocol";
 
@@ -45,6 +47,58 @@ export class ManagedToolRuntimeJournal {
     return this.commit(input.idempotencyKey, revision, next, input.profile.toolId);
   }
 
+  recordProbe(
+    input: ManagedToolRuntimeProbeParams,
+    result: { ok: boolean; stateCode: "probe_succeeded" | "adapter_unavailable" | "authentication_required" | "policy_blocked" | "probe_failed" },
+  ) {
+    const current = this.get();
+    if (!current || current.revision !== input.expectedRegistryRevision) {
+      throw new AgentHostConflictError("The managed tool runtime registry revision changed before probe settlement.");
+    }
+    const existing = current.runtimes.find((item) => item.toolId === input.toolId);
+    if (!existing || existing.runtimeRevision !== input.expectedRuntimeRevision || !existing.enabled) {
+      throw new AgentHostConflictError("The managed tool runtime changed before probe settlement.");
+    }
+    const nextRuntime = managedToolRuntimeSchema.parse({
+      ...existing,
+      runtimeRevision: existing.runtimeRevision + 1,
+      state: result.ok ? "probed" : "unhealthy",
+      stateCode: result.stateCode,
+      dispatchReady: false,
+      lastProbedAt: input.timestamp,
+      updatedAt: input.timestamp,
+    });
+    const next = managedToolRuntimeRegistrySchema.parse({
+      ...current,
+      revision: current.revision + 1,
+      runtimes: current.runtimes.map((item) => item.toolId === input.toolId ? nextRuntime : item),
+      updatedAt: input.timestamp,
+    });
+    const transition = this.database.transitionState({
+      aggregateType: AGGREGATE_TYPE,
+      aggregateId: AGGREGATE_ID,
+      expectedVersion: current.revision,
+      nextState: "active",
+      statePayload: next,
+      eventType: result.ok ? "tool.runtime.probed" : "tool.runtime.probe-failed",
+      eventPayload: { toolId: input.toolId, stateCode: result.stateCode, dispatchReady: false },
+      idempotencyKey: input.idempotencyKey,
+      commandPayload: { action: "probe", toolId: input.toolId, runtimeRevision: input.expectedRuntimeRevision, result },
+    });
+    return { registry: this.get()!, replayed: transition.replayed };
+  }
+
+  activate(input: ManagedToolRuntimeProbeParams) {
+    const current = this.get();
+    if (!current || current.revision !== input.expectedRegistryRevision) throw new AgentHostConflictError("The managed tool runtime registry changed before activation.");
+    const existing = current.runtimes.find((item) => item.toolId === input.toolId);
+    if (!existing || existing.runtimeRevision !== input.expectedRuntimeRevision || existing.state !== "probed" || existing.stateCode !== "probe_succeeded" || !existing.enabled) throw new AgentHostConflictError("The managed tool runtime has not passed its exact probe.");
+    const nextRuntime = managedToolRuntimeSchema.parse({ ...existing, runtimeRevision: existing.runtimeRevision + 1, state: "ready", stateCode: "ready", dispatchReady: true, updatedAt: input.timestamp });
+    const next = managedToolRuntimeRegistrySchema.parse({ ...current, revision: current.revision + 1, runtimes: current.runtimes.map((item) => item.toolId === input.toolId ? nextRuntime : item), updatedAt: input.timestamp });
+    const transition = this.database.transitionState({ aggregateType: AGGREGATE_TYPE, aggregateId: AGGREGATE_ID, expectedVersion: current.revision, nextState: "active", statePayload: next, eventType: "tool.runtime.activated", eventPayload: { toolId: input.toolId, dispatchReady: true }, idempotencyKey: input.idempotencyKey, commandPayload: { action: "activate", toolId: input.toolId, runtimeRevision: input.expectedRuntimeRevision } });
+    return { registry: this.get()!, replayed: transition.replayed };
+  }
+
   private isReplay(existing: ManagedToolRuntime, input: ManagedToolRuntimeUpsertParams) {
     return existing.updatedAt === input.updatedAt &&
       Object.entries(input.profile).every(([key, value]) =>
@@ -56,6 +110,7 @@ export class ManagedToolRuntimeJournal {
     const enabled = input.profile.enabled;
     return {
       ...input.profile,
+      configurationRevision: (existing?.configurationRevision ?? 0) + 1,
       runtimeRevision: (existing?.runtimeRevision ?? 0) + 1,
       state: enabled ? "unprobed" : "disabled",
       stateCode: enabled ? "probe_required" : "disabled_by_user",

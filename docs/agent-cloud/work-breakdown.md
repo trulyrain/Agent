@@ -397,14 +397,19 @@ supervised invocation과 managed Browser에 연결한다.
 차단되고, 실제 invocation이 exact Run/Task/Attempt와 runtime revision에 귀속되며,
 재시작·취소·crash 뒤 중복 실행과 orphan이 없다.
 
-### AC-09A 현재 판정
+### AC-09A~G 현재 판정
 
-2026-08-02 기준 별도 Host aggregate와 RPC, loopback same-origin API를 추가했다.
-capability revision/kind/command/origin/R2·R3 정책 drift를 fail closed하며 새 profile은
-항상 `unprobed`, `dispatchReady=false`다. browser projection은 command/origin과
-credential slot ID를 제거한다. 실제 probe/process/network/credential/Tool 호출은
-아직 없으므로 AC-09 전체 완료가 아니다. 세부 계약은
-[AC-09 Managed Tools & Browser Runtime 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
+2026-08-02 기준 Host-owned runtime/credential/invocation/Browser aggregate와 RPC,
+set-only DPAPI credential, MCP HTTPS probe/invocation, exact approval, cancel/restart
+stale-settlement 차단, content-addressed Browser artifact 계약, Agent Studio 및
+Tools & Browser Workbench를 구현했다. desktop/tablet/360px 접근성과 overflow
+검증도 통과했다.
+
+단, 실제 `mcp-stdio` Job Object orphan-0, production Browser adapter, 실제 모델의
+구조화 Tool round-trip과 end-to-end secret canary는 아직 운영 evidence가 없다.
+따라서 AC-09A~G 구현 작업은 한 번 순회했지만 AC-09 전체 완료 판정은 보류한다.
+세부 evidence는 [AC-09 Managed Tools & Browser Runtime 구현 보고서](./ac09-implementation-report.md)와
+[실행 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
 
 ## 첫 구현 묶음
 

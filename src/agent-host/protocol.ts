@@ -56,8 +56,30 @@ import {
 } from "./custom-agent/capability-registry-protocol";
 import {
   managedToolRuntimeGetParamsSchema,
+  managedToolRuntimeActivateParamsSchema,
+  managedToolRuntimeProbeParamsSchema,
   managedToolRuntimeUpsertParamsSchema,
 } from "./tools/managed-tool-runtime-protocol";
+import {
+  managedToolInvocationApproveParamsSchema,
+  managedToolInvocationCancelParamsSchema,
+  managedToolInvocationExecuteParamsSchema,
+  managedToolInvocationGetParamsSchema,
+  managedToolInvocationListParamsSchema,
+  managedToolInvocationPrepareParamsSchema,
+} from "./tools/managed-tool-invocation-protocol";
+import {
+  managedBrowserCaptureParamsSchema,
+  managedBrowserCloseParamsSchema,
+  managedBrowserCreateParamsSchema,
+  managedBrowserGetParamsSchema,
+  managedBrowserListParamsSchema,
+  managedBrowserNavigateParamsSchema,
+} from "./browser/managed-browser-protocol";
+import {
+  managedToolCredentialGetParamsSchema,
+  managedToolCredentialRecordParamsSchema,
+} from "./tools/managed-tool-credential-protocol";
 import {
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
@@ -97,17 +119,69 @@ export {
   type CapabilityToolUpsertParams,
 } from "./custom-agent/capability-registry-protocol";
 export {
+  managedToolRuntimeActivateParamsSchema,
   managedToolRuntimeGetParamsSchema,
   managedToolRuntimeGetResultSchema,
   managedToolRuntimeMutationResultSchema,
   managedToolRuntimeProfileSchema,
+  managedToolRuntimeProbeParamsSchema,
   managedToolRuntimeRegistrySchema,
   managedToolRuntimeSchema,
   managedToolRuntimeUpsertParamsSchema,
   type ManagedToolRuntime,
+  type ManagedToolRuntimeActivateParams,
   type ManagedToolRuntimeRegistry,
+  type ManagedToolRuntimeProbeParams,
   type ManagedToolRuntimeUpsertParams,
 } from "./tools/managed-tool-runtime-protocol";
+export {
+  managedToolInvocationApproveParamsSchema,
+  managedToolInvocationCancelParamsSchema,
+  managedToolInvocationExecuteParamsSchema,
+  managedToolInvocationGetParamsSchema,
+  managedToolInvocationGetResultSchema,
+  managedToolInvocationListParamsSchema,
+  managedToolInvocationListResultSchema,
+  managedToolInvocationMutationResultSchema,
+  managedToolInvocationPrepareParamsSchema,
+  managedToolInvocationProvenanceSchema,
+  managedToolInvocationSchema,
+  type ManagedToolInvocation,
+  type ManagedToolInvocationApproveParams,
+  type ManagedToolInvocationCancelParams,
+  type ManagedToolInvocationExecuteParams,
+  type ManagedToolInvocationPrepareParams,
+} from "./tools/managed-tool-invocation-protocol";
+export {
+  managedBrowserArtifactSchema,
+  managedBrowserCaptureParamsSchema,
+  managedBrowserCloseParamsSchema,
+  managedBrowserCreateParamsSchema,
+  managedBrowserGetParamsSchema,
+  managedBrowserGetResultSchema,
+  managedBrowserListParamsSchema,
+  managedBrowserListResultSchema,
+  managedBrowserMutationResultSchema,
+  managedBrowserNavigateParamsSchema,
+  managedBrowserProvenanceSchema,
+  managedBrowserSessionSchema,
+  managedBrowserTabSchema,
+  type ManagedBrowserCaptureParams,
+  type ManagedBrowserCloseParams,
+  type ManagedBrowserCreateParams,
+  type ManagedBrowserNavigateParams,
+  type ManagedBrowserSession,
+} from "./browser/managed-browser-protocol";
+export {
+  managedToolCredentialGetParamsSchema,
+  managedToolCredentialGetResultSchema,
+  managedToolCredentialMutationResultSchema,
+  managedToolCredentialRecordParamsSchema,
+  managedToolCredentialRegistrySchema,
+  managedToolCredentialSlotSchema,
+  type ManagedToolCredentialRecordParams,
+  type ManagedToolCredentialRegistry,
+} from "./tools/managed-tool-credential-protocol";
 export {
   agentTeamTemplateSchema,
   customAgentTemplateRegistrySchema,
@@ -1123,6 +1197,22 @@ export const rpcMethodSchema = z.enum([
   "agent.capability.upsertTool",
   "tool.runtime.get",
   "tool.runtime.configure",
+  "tool.runtime.probe",
+  "tool.runtime.activate",
+  "tool.credential.get",
+  "tool.credential.record",
+  "tool.invocation.prepare",
+  "tool.invocation.approve",
+  "tool.invocation.execute",
+  "tool.invocation.cancel",
+  "tool.invocation.get",
+  "tool.invocation.list",
+  "browser.session.create",
+  "browser.session.navigate",
+  "browser.session.capture",
+  "browser.session.close",
+  "browser.session.get",
+  "browser.session.list",
   "agent.template.get",
   "agent.template.upsertTeam",
   "agent.template.upsertProject",
@@ -1344,6 +1434,38 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return managedToolRuntimeGetParamsSchema;
     case "tool.runtime.configure":
       return managedToolRuntimeUpsertParamsSchema;
+    case "tool.runtime.probe":
+      return managedToolRuntimeProbeParamsSchema;
+    case "tool.runtime.activate":
+      return managedToolRuntimeActivateParamsSchema;
+    case "tool.credential.get":
+      return managedToolCredentialGetParamsSchema;
+    case "tool.credential.record":
+      return managedToolCredentialRecordParamsSchema;
+    case "tool.invocation.prepare":
+      return managedToolInvocationPrepareParamsSchema;
+    case "tool.invocation.approve":
+      return managedToolInvocationApproveParamsSchema;
+    case "tool.invocation.execute":
+      return managedToolInvocationExecuteParamsSchema;
+    case "tool.invocation.cancel":
+      return managedToolInvocationCancelParamsSchema;
+    case "tool.invocation.get":
+      return managedToolInvocationGetParamsSchema;
+    case "tool.invocation.list":
+      return managedToolInvocationListParamsSchema;
+    case "browser.session.create":
+      return managedBrowserCreateParamsSchema;
+    case "browser.session.navigate":
+      return managedBrowserNavigateParamsSchema;
+    case "browser.session.capture":
+      return managedBrowserCaptureParamsSchema;
+    case "browser.session.close":
+      return managedBrowserCloseParamsSchema;
+    case "browser.session.get":
+      return managedBrowserGetParamsSchema;
+    case "browser.session.list":
+      return managedBrowserListParamsSchema;
     case "agent.template.get":
       return templateRegistryGetParamsSchema;
     case "agent.template.upsertTeam":
@@ -1444,6 +1566,17 @@ function packageMutationMethod(method: RpcMethod): boolean {
     method === "agent.capability.upsertPublisher" ||
     method === "agent.capability.upsertTool" ||
     method === "tool.runtime.configure" ||
+    method === "tool.runtime.probe" ||
+    method === "tool.runtime.activate" ||
+    method === "tool.credential.record" ||
+    method === "tool.invocation.prepare" ||
+    method === "tool.invocation.approve" ||
+    method === "tool.invocation.execute" ||
+    method === "tool.invocation.cancel" ||
+    method === "browser.session.create" ||
+    method === "browser.session.navigate" ||
+    method === "browser.session.capture" ||
+    method === "browser.session.close" ||
     method === "agent.template.upsertTeam" ||
     method === "agent.template.upsertProject";
 }

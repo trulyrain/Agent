@@ -18,6 +18,15 @@ describe("SecretStore contract", () => {
     await expect(store.set("../../escape", "value")).rejects.toThrow("Invalid credential reference");
   });
 
+  it("accepts opaque managed Tool credential references", async () => {
+    const store = new MemorySecretStore();
+    const reference = `ari:tool:${"a".repeat(64)}`;
+    await store.set(reference, "fixture-tool-value");
+    expect(await store.get(reference)).toBe("fixture-tool-value");
+    await store.delete(reference);
+    expect(await store.get(reference)).toBeUndefined();
+  });
+
   it.skipIf(process.platform !== "win32")("round-trips an encrypted blob with the current Windows account", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-dpapi-test-"));
     try {

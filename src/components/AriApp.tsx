@@ -73,6 +73,7 @@ import {
   type FleetEntry,
   type UsagePanelData,
 } from "./AgentIdePanels";
+import { ManagedBrowserPanel } from "./ManagedBrowserPanel";
 import {
   RunReviewPanel,
   type ReviewArtifact,
@@ -1136,6 +1137,18 @@ export function AriApp() {
       : undefined,
   );
   const usagePanelData = buildUsagePanelData(state.usage);
+  const toolExecutionLabels = useMemo(() => Object.fromEntries(
+    (orchestration?.attempts ?? []).map((attempt) => {
+      const agent = state.registry?.agentDefinitions.find((item) => item.id === attempt.agentDefinitionId);
+      const provider = state.registry?.providerConnections.find((item) => item.id === attempt.providerConnectionId);
+      const model = state.registry?.modelProfiles.find((item) => item.id === attempt.modelProfileId);
+      return [attempt.attemptId, {
+        agent: agent?.displayName ?? attempt.agentDefinitionId,
+        provider: provider?.displayName ?? attempt.providerConnectionId,
+        model: model?.displayName ?? attempt.modelProfileId,
+      }];
+    }),
+  ), [orchestration?.attempts, state.registry]);
   const activeForgeConnections = (
     state.registry?.forgeConnections ?? []
   ).filter(
@@ -3025,6 +3038,15 @@ export function AriApp() {
               return (
                 <UsageWorkbenchPanel
                   usage={usagePanelData}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "browser") {
+              return (
+                <ManagedBrowserPanel
+                  runId={activeRun?.id}
+                  executionLabels={toolExecutionLabels}
                   onClose={() => setInspectorOpen(false)}
                 />
               );

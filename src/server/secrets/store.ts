@@ -116,7 +116,7 @@ export class MemorySecretStore implements SecretStore {
 }
 
 function assertReference(reference: string) {
-  if (!/^ari:(?:provider|forge):[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
+  if (!/^ari:(?:provider|forge|tool):[a-zA-Z0-9:_-]{1,240}$/.test(reference)) {
     throw new Error("Invalid credential reference.");
   }
 }

@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A~G 완료, AC-09A Managed Tool runtime binding 진행, 실제 Tool 실행·AC-07 원격 canary 보류**
+상태: **AC-08A~G 완료, AC-09A~G loopback 코드 기준선 구현·운영 gate 진행, AC-07 원격 canary 보류**
 작성 기준일: 2026-08-02
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -47,6 +47,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-08 최종 구현 보고서](./ac08-final-report.md): immutable catalog, Agent Studio, evaluation, signed capability registry와 template 검증 결과
 - [AC-09 Managed Tools & Browser Runtime 규격](./ac09-managed-tools-browser-spec.md): capability-bound runtime, credential/probe, supervised MCP와 managed Browser 후속 계약
 - [AC-09A Managed Tool Runtime Binding 보고서](./ac09a-managed-tool-runtime-report.md): fail-closed Host aggregate/RPC/API와 AC09-01/02 검증 결과
+- [AC-09 Managed Tools & Browser 구현 보고서](./ac09-implementation-report.md): credential/probe/invocation/Browser/UI/orchestrator 구현 evidence와 운영 미충족 gate
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계
@@ -78,7 +79,7 @@ hash/count로 결합하고, production stdout은 완전한 strict UTF-8 JSONL �
 | AC-07B loopback 관리 기반 통과 | Agent Host schema v9와 v8→v9 offline backup/migration/rollback, hash-only device/session journal, redacted inventory RPC, version-fenced idempotent device revoke를 구현했다. same-origin loopback 관리 API와 Settings에서 장치·세션·capability를 조회하고 장치와 모든 active session을 원자적으로 폐기한다. desktop/tablet/mobile UI와 접근성을 검증했다. WebAuthn pairing, TLS/private overlay, CSRF/rate-limit, WebSocket epoch disconnect와 mobile PWA가 없으므로 remote bind는 계속 비활성이다. |
 | AC-07 코드 기준선 | ES256 WebAuthn과 short-lived hash-only session, 최소 remote projection, raw-answer 비저장 clarification gate, authenticated WebSocket epoch revoke, Inbox/R1/Run/diff/artifact PWA 및 private TLS/overlay startup gate를 연결했다. 자동화된 보안·반응형 E2E는 통과했으며 기본 listener는 loopback-only다. 실제 Windows Hello·외부 모바일·사설 TLS revoke canary와 일반 remote bind 승인은 보류한다. |
 | AC-08 Custom Agent Platform | schema v1 manifest/review, content-addressed staging, Host-owned immutable catalog, 평가 통과 default와 exact dispatch, Agent Studio, Ed25519 Publisher·Tool/MCP registry, 팀/Project template을 연결했다. package/model/runtime/예산 정책과 project digest pin은 신규 Run snapshot에 고정되고 rollback은 기존 Run을 바꾸지 않는다. |
-| AC-09A Managed Tool binding | Host-owned runtime registry와 loopback API를 추가했다. capability revision/kind/command/origin/R2·R3 drift를 차단하고 probe 전에는 항상 dispatch 불가다. credential/probe/process/browser/tool invocation은 아직 구현하지 않았다. |
+| AC-09 Managed Tools & Browser | set-only credential, MCP HTTPS probe/invocation, exact approval, cancel/restart stale 방지, Browser session/artifact 계약, Agent Studio와 Tools & Browser Workbench를 연결했다. stdio Job Object orphan-0, production Browser adapter, 실제 모델 Tool round-trip과 실제 secret canary가 남아 전체 운영 완료는 보류다. |
 
 Coder의 최신 경계는 `workspaceAccess: git-worktree`를 명시한 Agent만
 선택되며 LLM process는 계속 read-only로 실행된다. Coder의 strict JSON

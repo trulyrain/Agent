@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const host = vi.hoisted(() => ({
   getManagedToolRuntimes: vi.fn(),
+  getManagedToolCredentials: vi.fn(),
   configureManagedToolRuntime: vi.fn(),
 }));
 const runtime = vi.hoisted(() => ({ initialize: vi.fn() }));
@@ -15,6 +16,7 @@ describe("AC-09A managed tool runtime route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     host.getManagedToolRuntimes.mockResolvedValue({ registry: registry() });
+    host.getManagedToolCredentials.mockResolvedValue({ registry: undefined });
     host.configureManagedToolRuntime.mockResolvedValue({ registry: registry(), replayed: false });
   });
 

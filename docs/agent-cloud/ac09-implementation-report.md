@@ -1,0 +1,55 @@
+# AC-09 Managed Tools & Browser Runtime 구현 보고서
+
+상태: **A~G 코드 기준선 구현, 운영 completion 보류**  
+작성 기준일: 2026-08-02
+
+## 구현 결과
+
+- Agent Host가 capability-bound runtime, credential metadata, invocation lease와
+  Browser session의 sole writer다.
+- credential 원문은 loopback same-origin set/replace에서만 받고 OS 계정 암호화
+  저장소에 둔다. Web/Host state는 configured count와 revision만 본다.
+- MCP HTTPS는 exact origin, redirect 거부, 10초 probe, 60초 invocation, 2 MiB
+  output 한도, strict UTF-8/JSON 검증과 중앙 redaction을 적용한다.
+- runtime은 `unprobed -> probed -> ready`를 분리하며 활성화 전 dispatch하지 않는다.
+- invocation은 project/thread/run/task/attempt generation, package digest, policy hash,
+  capability/configuration/runtime revision과 input hash/count를 고정한다.
+- R2와 `always` 정책은 exact approval payload hash 없이는 실행하지 않는다.
+- 취소/restart는 durable terminal state로 수렴하며 늦은 adapter 결과는 stale
+  completion으로 정산되지 않는다.
+- Browser는 허용 HTTPS origin, path/title hash, content-addressed capture metadata만
+  저장하며 restart의 active session은 자동 재실행 없이 interrupted로 정규화한다.
+- Agent Studio에서 HTTP/stdio capability, credential, probe와 activate 상태를
+  구성·관측한다. Workbench Alt+9는 Tool/Browser 실행 이력과 Agent, Provider,
+  Model, Tool/runtime/capability revision을 표시한다.
+
+## 검증 evidence
+
+- TypeScript production build 통과.
+- Host/route/orchestrator focused Vitest에서 credential 비노출, exact approval,
+  origin drift, secret-shaped input, cancel stale settlement, restart interrupted,
+  Browser origin/path hash와 artifact hash를 검증했다.
+- Playwright focused gate: 14 passed / 10 viewport-specific skipped. Agent Studio와
+  Tools & Browser surface를 desktop 1440, tablet 768, mobile 360에서 검증했고
+  serious/critical accessibility violation과 horizontal overflow는 0건이다.
+- 실제 Provider 호출과 사용량 telemetry는 이 변경에서 발생하지 않았다.
+
+## 미충족 운영 gate
+
+| 항목 | 상태 | 완료에 필요한 evidence |
+|---|---|---|
+| MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
+| production Browser adapter | 미충족 | 격리 browser binary, origin policy, 실제 screenshot/DOM-safe capture |
+| model Tool round-trip | 미충족 | Chat read-only와 Work 하위 Agent의 구조화 호출 3회 및 재시작 이력 |
+| 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
+
+이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
+않는 저장소 정책 때문에 자동으로 우회하지 않았다. 따라서 AC-09A~G의 구현 순서는
+모두 수행했지만 AC-09 전체를 완료로 판정하지 않는다.
+
+## Rollback
+
+이 변경에는 Agent Host DB schema migration이 없다. 새 aggregate는 독립 타입이며
+기존 Chat/Work/RuntimeSession 경로를 바꾸지 않는다. runtime을 disabled로 구성하거나
+해당 credential을 삭제하면 dispatch가 fail closed한다. 코드 rollback 시 기존 AC-08
+package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.

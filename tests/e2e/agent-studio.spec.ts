@@ -20,6 +20,10 @@ async function mockAgentStudio(page: Page) {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({}) });
       return;
     }
+    if (url.pathname === "/api/agent-studio/tool-runtimes" && method === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({}) });
+      return;
+    }
     if (url.pathname === "/api/agent-studio/templates" && method === "GET") {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ registry: templates }) });
       return;
@@ -51,6 +55,7 @@ test("Agent Studio stays responsive and has no serious accessibility violations"
   await expect(studio.getByRole("heading", { name: "새 version 작성" })).toBeVisible();
   await expect(studio.getByRole("heading", { name: "Agent 팀 템플릿" })).toBeVisible();
   await expect(studio.getByRole("heading", { name: "Project 템플릿" })).toBeVisible();
+  await expect(studio.getByRole("heading", { name: "Managed Tool Runtime" })).toBeVisible();
 
   const layout = await page.evaluate(() => {
     const studio = document.querySelector<HTMLElement>(".agent-studio");

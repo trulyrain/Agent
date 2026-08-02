@@ -70,6 +70,41 @@ import {
   managedToolRuntimeMutationResultSchema,
   managedToolRuntimeUpsertParamsSchema,
   type ManagedToolRuntimeUpsertParams,
+  managedToolRuntimeProbeParamsSchema,
+  type ManagedToolRuntimeProbeParams,
+  managedToolRuntimeActivateParamsSchema,
+  type ManagedToolRuntimeActivateParams,
+  managedToolCredentialGetParamsSchema,
+  managedToolCredentialGetResultSchema,
+  managedToolCredentialMutationResultSchema,
+  managedToolCredentialRecordParamsSchema,
+  type ManagedToolCredentialRecordParams,
+  managedToolInvocationApproveParamsSchema,
+  managedToolInvocationCancelParamsSchema,
+  managedToolInvocationExecuteParamsSchema,
+  managedToolInvocationGetParamsSchema,
+  managedToolInvocationGetResultSchema,
+  managedToolInvocationListParamsSchema,
+  managedToolInvocationListResultSchema,
+  managedToolInvocationMutationResultSchema,
+  managedToolInvocationPrepareParamsSchema,
+  type ManagedToolInvocationApproveParams,
+  type ManagedToolInvocationCancelParams,
+  type ManagedToolInvocationExecuteParams,
+  type ManagedToolInvocationPrepareParams,
+  managedBrowserCaptureParamsSchema,
+  managedBrowserCloseParamsSchema,
+  managedBrowserCreateParamsSchema,
+  managedBrowserGetParamsSchema,
+  managedBrowserGetResultSchema,
+  managedBrowserListParamsSchema,
+  managedBrowserListResultSchema,
+  managedBrowserMutationResultSchema,
+  managedBrowserNavigateParamsSchema,
+  type ManagedBrowserCaptureParams,
+  type ManagedBrowserCloseParams,
+  type ManagedBrowserCreateParams,
+  type ManagedBrowserNavigateParams,
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
   templateRegistryGetParamsSchema,
@@ -577,6 +612,100 @@ export class AgentHostClient {
     const input = parseClientInput(managedToolRuntimeUpsertParamsSchema, params);
     const result = await this.rpc<unknown>("tool.runtime.configure", input, input.idempotencyKey);
     return parseHostResult(managedToolRuntimeMutationResultSchema, result);
+  }
+
+  async probeManagedToolRuntime(params: ManagedToolRuntimeProbeParams) {
+    const input = parseClientInput(managedToolRuntimeProbeParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.runtime.probe", input, input.idempotencyKey);
+    return parseHostResult(managedToolRuntimeMutationResultSchema, result);
+  }
+
+  async activateManagedToolRuntime(params: ManagedToolRuntimeActivateParams) {
+    const input = parseClientInput(managedToolRuntimeActivateParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.runtime.activate", input, input.idempotencyKey);
+    return parseHostResult(managedToolRuntimeMutationResultSchema, result);
+  }
+
+  async getManagedToolCredentials() {
+    const input = parseClientInput(managedToolCredentialGetParamsSchema, {});
+    const result = await this.rpc<unknown>("tool.credential.get", input);
+    return parseHostResult(managedToolCredentialGetResultSchema, result);
+  }
+
+  async recordManagedToolCredential(params: ManagedToolCredentialRecordParams) {
+    const input = parseClientInput(managedToolCredentialRecordParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.credential.record", input, input.idempotencyKey);
+    return parseHostResult(managedToolCredentialMutationResultSchema, result);
+  }
+
+  async prepareManagedToolInvocation(params: ManagedToolInvocationPrepareParams) {
+    const input = parseClientInput(managedToolInvocationPrepareParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.invocation.prepare", input, input.idempotencyKey);
+    return parseHostResult(managedToolInvocationMutationResultSchema, result);
+  }
+
+  async approveManagedToolInvocation(params: ManagedToolInvocationApproveParams) {
+    const input = parseClientInput(managedToolInvocationApproveParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.invocation.approve", input, input.idempotencyKey);
+    return parseHostResult(managedToolInvocationMutationResultSchema, result);
+  }
+
+  async executeManagedToolInvocation(params: ManagedToolInvocationExecuteParams) {
+    const input = parseClientInput(managedToolInvocationExecuteParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.invocation.execute", input, input.idempotencyKey);
+    return parseHostResult(managedToolInvocationMutationResultSchema, result);
+  }
+
+  async cancelManagedToolInvocation(params: ManagedToolInvocationCancelParams) {
+    const input = parseClientInput(managedToolInvocationCancelParamsSchema, params);
+    const result = await this.rpc<unknown>("tool.invocation.cancel", input, input.idempotencyKey);
+    return parseHostResult(managedToolInvocationMutationResultSchema, result);
+  }
+
+  async getManagedToolInvocation(invocationId: string) {
+    const input = parseClientInput(managedToolInvocationGetParamsSchema, { invocationId });
+    const result = await this.rpc<unknown>("tool.invocation.get", input);
+    return parseHostResult(managedToolInvocationGetResultSchema, result);
+  }
+
+  async listManagedToolInvocations(runId?: string) {
+    const input = parseClientInput(managedToolInvocationListParamsSchema, { runId });
+    const result = await this.rpc<unknown>("tool.invocation.list", input);
+    return parseHostResult(managedToolInvocationListResultSchema, result);
+  }
+
+  async createManagedBrowserSession(params: ManagedBrowserCreateParams) {
+    const input = parseClientInput(managedBrowserCreateParamsSchema, params);
+    const result = await this.rpc<unknown>("browser.session.create", input, input.idempotencyKey);
+    return parseHostResult(managedBrowserMutationResultSchema, result);
+  }
+
+  async navigateManagedBrowser(params: ManagedBrowserNavigateParams) {
+    const input = parseClientInput(managedBrowserNavigateParamsSchema, params);
+    const result = await this.rpc<unknown>("browser.session.navigate", input, input.idempotencyKey);
+    return parseHostResult(managedBrowserMutationResultSchema, result);
+  }
+
+  async captureManagedBrowser(params: ManagedBrowserCaptureParams) {
+    const input = parseClientInput(managedBrowserCaptureParamsSchema, params);
+    const result = await this.rpc<unknown>("browser.session.capture", input, input.idempotencyKey);
+    return parseHostResult(managedBrowserMutationResultSchema, result);
+  }
+
+  async closeManagedBrowser(params: ManagedBrowserCloseParams) {
+    const input = parseClientInput(managedBrowserCloseParamsSchema, params);
+    const result = await this.rpc<unknown>("browser.session.close", input, input.idempotencyKey);
+    return parseHostResult(managedBrowserMutationResultSchema, result);
+  }
+
+  async getManagedBrowserSession(sessionId: string) {
+    const input = parseClientInput(managedBrowserGetParamsSchema, { sessionId });
+    return parseHostResult(managedBrowserGetResultSchema, await this.rpc<unknown>("browser.session.get", input));
+  }
+
+  async listManagedBrowserSessions(runId?: string) {
+    const input = parseClientInput(managedBrowserListParamsSchema, { runId });
+    return parseHostResult(managedBrowserListResultSchema, await this.rpc<unknown>("browser.session.list", input));
   }
 
   async getCustomAgentTemplates() {

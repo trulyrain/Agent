@@ -1,6 +1,6 @@
 # AC-09 Managed Tools & Browser Runtime 실행 규격
 
-상태: **AC-09A Host-owned runtime binding 기준선 구현, 실제 Tool 실행은 비활성**
+상태: **AC-09A~G loopback 코드 기준선 구현, 운영 completion gate 진행 중**
 작성 기준일: 2026-08-02
 
 ## 1. 목표
@@ -96,8 +96,35 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 - desktop/tablet/360px keyboard/focus/overflow E2E
 - secret canary가 browser/log/argv/transcript/SQLite export에서 0
 
-## 8. 현재 제한
+## 8. 2026-08-02 구현 상태
 
-AC-09A는 실행 준비 계약만 제공한다. MCP package 설치, credential 입력, probe,
-process/network/browser 실행과 orchestrator tool call은 아직 비활성이다. AC-07의
-DNS/TLS 실제 원격 canary와 remote bind도 이 단계와 분리해 계속 보류한다.
+- set-only Tool credential은 OS 계정 암호화 저장소에만 원문을 두고 Host에는
+  slot/configuration revision/configured metadata만 기록한다.
+- MCP HTTPS는 exact origin, redirect 거부, bounded probe/invocation과 credential
+  header 격리를 적용한다. probe 뒤 별도 activate 전에는 dispatch되지 않는다.
+- invocation은 Run/Task/Attempt/package/policy/runtime snapshot과 input hash/count에
+  결합되고, R2/항상 승인은 exact payload hash에서 중단한다. raw input/output은
+  durable state와 Web projection에 저장하지 않는다.
+- 취소 또는 Host 재시작 뒤 terminal state를 늦은 adapter 결과가 덮어쓰지 못한다.
+- managed Browser session/origin/tab hash와 content-addressed artifact 계약, read-only
+  Workbench projection이 연결되었다.
+- Agent Studio는 capability transport, credential, probe, activate 상태를 표시하며
+  Workbench는 Tool/Browser 상태와 Agent·Provider·Model·revision을 표시한다.
+
+## 9. 운영 완료 전 남은 gate
+
+다음 항목은 코드 interface나 synthetic test만으로 완료라고 주장하지 않는다.
+
+- 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision, cancel/crash
+  orphan 0 canary. 현재 기본 adapter는 MCP HTTPS만 실제 실행한다.
+- 격리 브라우저 바이너리를 소유하는 production Browser adapter와 실제 navigation,
+  screenshot/DOM-safe capture canary. adapter가 없으면 session 생성은 fail closed한다.
+- Chat 동기식 read-only Tool과 Work planner가 구조화 Tool call을 생성하는 실제 모델
+  round-trip. 서버 오케스트레이션 bridge와 durable 호출 원장은 준비되어 있지만
+  일반 모델 응답을 임의 Tool 요청으로 해석하지 않는다.
+- 실제 MCP/Browser secret canary의 process/log/argv/SQLite export 전 구간 0건과
+  외부 process crash injection.
+
+따라서 AC09-03/05와 UI 자동화 기준선은 충족했지만 AC09-04/06/07/08/09의 운영
+판정은 부분 충족이다. AC-07 DNS/TLS 실제 원격 canary와 remote bind도 계속 분리해
+보류한다.

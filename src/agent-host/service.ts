@@ -74,9 +74,47 @@ import {
   managedToolRuntimeGetParamsSchema,
   managedToolRuntimeGetResultSchema,
   managedToolRuntimeMutationResultSchema,
+  managedToolRuntimeProbeParamsSchema,
+  managedToolRuntimeActivateParamsSchema,
   managedToolRuntimeUpsertParamsSchema,
 } from "./tools/managed-tool-runtime-protocol";
 import { ManagedToolRuntimeJournal } from "./tools/managed-tool-runtime-journal";
+import {
+  managedToolCredentialGetParamsSchema,
+  managedToolCredentialGetResultSchema,
+  managedToolCredentialMutationResultSchema,
+  managedToolCredentialRecordParamsSchema,
+} from "./tools/managed-tool-credential-protocol";
+import { ManagedToolCredentialJournal } from "./tools/managed-tool-credential-journal";
+import { ManagedToolEngine } from "./tools/managed-tool-engine";
+import type { ManagedToolAdapterRegistry, ManagedToolCredentialResolver } from "./tools/managed-tool-adapter";
+import {
+  managedToolInvocationApproveParamsSchema,
+  managedToolInvocationCancelParamsSchema,
+  managedToolInvocationExecuteParamsSchema,
+  managedToolInvocationGetParamsSchema,
+  managedToolInvocationGetResultSchema,
+  managedToolInvocationListParamsSchema,
+  managedToolInvocationListResultSchema,
+  managedToolInvocationMutationResultSchema,
+  managedToolInvocationPrepareParamsSchema,
+} from "./tools/managed-tool-invocation-protocol";
+import { ManagedToolInvocationJournal } from "./tools/managed-tool-invocation-journal";
+import type { ManagedBrowserAdapter } from "./browser/managed-browser-adapter";
+import { ManagedBrowserArtifactStore } from "./browser/managed-browser-artifact-store";
+import { ManagedBrowserEngine } from "./browser/managed-browser-engine";
+import { ManagedBrowserJournal } from "./browser/managed-browser-journal";
+import {
+  managedBrowserCaptureParamsSchema,
+  managedBrowserCloseParamsSchema,
+  managedBrowserCreateParamsSchema,
+  managedBrowserGetParamsSchema,
+  managedBrowserGetResultSchema,
+  managedBrowserListParamsSchema,
+  managedBrowserListResultSchema,
+  managedBrowserMutationResultSchema,
+  managedBrowserNavigateParamsSchema,
+} from "./browser/managed-browser-protocol";
 import {
   projectTemplateUpsertParamsSchema,
   teamTemplateUpsertParamsSchema,
@@ -171,6 +209,10 @@ export interface AgentHostServiceOptions {
   gitWorkspaceRuntime?: GitWorkspaceRuntime;
   gitWorkspaceRuntimeFactory?: GitWorkspaceRuntimeFactory;
   forgeRuntime?: ForgeHostRuntime;
+  managedToolCredentialResolver?: ManagedToolCredentialResolver;
+  managedToolAdapters?: ManagedToolAdapterRegistry;
+  managedBrowserAdapter?: ManagedBrowserAdapter;
+  managedBrowserArtifactDirectory?: string;
   now?: () => number;
 }
 
@@ -223,6 +265,11 @@ export class AgentHostService {
   readonly agentPackages: AgentPackageCatalogJournal;
   readonly agentCapabilities: AgentCapabilityRegistryJournal;
   readonly managedToolRuntimes: ManagedToolRuntimeJournal;
+  readonly managedToolCredentials: ManagedToolCredentialJournal;
+  readonly managedTools: ManagedToolEngine;
+  readonly managedToolInvocations: ManagedToolInvocationJournal;
+  readonly managedBrowserJournal: ManagedBrowserJournal;
+  readonly managedBrowser: ManagedBrowserEngine;
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   private readonly processId: number;
   private readonly leaseName: string;
@@ -302,6 +349,22 @@ export class AgentHostService {
     this.agentPackages = new AgentPackageCatalogJournal(database);
     this.agentCapabilities = new AgentCapabilityRegistryJournal(database);
     this.managedToolRuntimes = new ManagedToolRuntimeJournal(database);
+    this.managedToolCredentials = new ManagedToolCredentialJournal(database);
+    this.managedToolInvocations = new ManagedToolInvocationJournal(database);
+    this.managedTools = new ManagedToolEngine({
+      runtimes: this.managedToolRuntimes,
+      credentials: this.managedToolCredentials,
+      credentialResolver: options.managedToolCredentialResolver,
+      adapters: options.managedToolAdapters,
+      invocations: this.managedToolInvocations,
+      capabilities: this.agentCapabilities,
+    });
+    this.managedBrowserJournal = new ManagedBrowserJournal(database);
+    this.managedBrowser = new ManagedBrowserEngine({
+      journal: this.managedBrowserJournal,
+      adapter: options.managedBrowserAdapter,
+      artifacts: options.managedBrowserArtifactDirectory ? new ManagedBrowserArtifactStore(options.managedBrowserArtifactDirectory) : undefined,
+    });
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.runtime = new RuntimeSessionRuntime({
       database,
@@ -321,6 +384,8 @@ export class AgentHostService {
     this.stopping = false;
     this.lostLeaseEpoch = undefined;
     this.orchestration.recover(this.startedAt);
+    this.managedTools.recover(this.startedAt);
+    this.managedBrowser.recover(this.startedAt);
     this.database.registerHost(this.hostId, this.processId, this.startedAt);
     const lease = this.database.acquireLease(
       this.leaseName,
@@ -971,6 +1036,72 @@ export class AgentHostService {
         return managedToolRuntimeMutationResultSchema.parse(
           this.managedToolRuntimes.upsert(input, this.agentCapabilities.get()),
         );
+      }
+      case "tool.runtime.probe": {
+        const input = managedToolRuntimeProbeParamsSchema.parse(request.params);
+        return managedToolRuntimeMutationResultSchema.parse(await this.managedTools.probe(input));
+      }
+      case "tool.runtime.activate": {
+        const input = managedToolRuntimeActivateParamsSchema.parse(request.params);
+        return managedToolRuntimeMutationResultSchema.parse(this.managedTools.activate(input));
+      }
+      case "tool.credential.get": {
+        managedToolCredentialGetParamsSchema.parse(request.params);
+        return managedToolCredentialGetResultSchema.parse({ registry: this.managedToolCredentials.get() });
+      }
+      case "tool.credential.record": {
+        const input = managedToolCredentialRecordParamsSchema.parse(request.params);
+        return managedToolCredentialMutationResultSchema.parse(
+          this.managedToolCredentials.record(input, this.managedToolRuntimes.get()),
+        );
+      }
+      case "tool.invocation.prepare": {
+        const input = managedToolInvocationPrepareParamsSchema.parse(request.params);
+        return managedToolInvocationMutationResultSchema.parse(this.managedTools.prepare(input));
+      }
+      case "tool.invocation.approve": {
+        const input = managedToolInvocationApproveParamsSchema.parse(request.params);
+        return managedToolInvocationMutationResultSchema.parse(this.managedTools.approve(input));
+      }
+      case "tool.invocation.execute": {
+        const input = managedToolInvocationExecuteParamsSchema.parse(request.params);
+        return managedToolInvocationMutationResultSchema.parse(await this.managedTools.execute(input));
+      }
+      case "tool.invocation.cancel": {
+        const input = managedToolInvocationCancelParamsSchema.parse(request.params);
+        return managedToolInvocationMutationResultSchema.parse(this.managedTools.cancel(input));
+      }
+      case "tool.invocation.get": {
+        const input = managedToolInvocationGetParamsSchema.parse(request.params);
+        return managedToolInvocationGetResultSchema.parse({ invocation: this.managedToolInvocations.get(input.invocationId) });
+      }
+      case "tool.invocation.list": {
+        const input = managedToolInvocationListParamsSchema.parse(request.params);
+        return managedToolInvocationListResultSchema.parse({ invocations: this.managedToolInvocations.list(input.runId) });
+      }
+      case "browser.session.create": {
+        const input = managedBrowserCreateParamsSchema.parse(request.params);
+        return managedBrowserMutationResultSchema.parse(await this.managedBrowser.create(input));
+      }
+      case "browser.session.navigate": {
+        const input = managedBrowserNavigateParamsSchema.parse(request.params);
+        return managedBrowserMutationResultSchema.parse(await this.managedBrowser.navigate(input));
+      }
+      case "browser.session.capture": {
+        const input = managedBrowserCaptureParamsSchema.parse(request.params);
+        return managedBrowserMutationResultSchema.parse(await this.managedBrowser.capture(input));
+      }
+      case "browser.session.close": {
+        const input = managedBrowserCloseParamsSchema.parse(request.params);
+        return managedBrowserMutationResultSchema.parse(await this.managedBrowser.close(input));
+      }
+      case "browser.session.get": {
+        const input = managedBrowserGetParamsSchema.parse(request.params);
+        return managedBrowserGetResultSchema.parse({ session: this.managedBrowserJournal.get(input.sessionId) });
+      }
+      case "browser.session.list": {
+        const input = managedBrowserListParamsSchema.parse(request.params);
+        return managedBrowserListResultSchema.parse({ sessions: this.managedBrowserJournal.list(input.runId) });
       }
       case "agent.template.get": {
         templateRegistryGetParamsSchema.parse(request.params);

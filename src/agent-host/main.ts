@@ -12,6 +12,8 @@ import { createConfiguredGitWorkspaceRuntimeFactory } from "./workspace/configur
 import { createConfiguredForgeGitPush } from "./forge/credential-isolated-git-push";
 import { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { WindowsDpapiForgeCredentialResolver } from "./forge/windows-dpapi-forge-credential";
+import { WindowsDpapiToolCredentialResolver } from "./tools/windows-dpapi-tool-credential";
+import { DefaultManagedToolAdapterRegistry } from "./tools/managed-mcp-http-adapter";
 
 interface AgentHostShutdownResources {
   server: Pick<AgentHostServer, "close">;
@@ -63,6 +65,7 @@ async function main(): Promise<void> {
     environment: process.env,
   });
   const database = new AgentHostDatabase(databasePath);
+  const credentialDirectory = path.join(path.dirname(databasePath), "secrets");
   let runtimeSupervisor;
   let terminalRuntimeFactory;
   let gitWorkspaceRuntimeFactory;
@@ -87,7 +90,7 @@ async function main(): Promise<void> {
         ? new ForgeHostRuntime(database, {
             ariStorePath: path.join(ariDataDirectory, "ari.json"),
             secretStore: new WindowsDpapiForgeCredentialResolver(
-              path.join(path.dirname(databasePath), "secrets"),
+              credentialDirectory,
             ),
             ...(forgeGitPush ? { gitPush: forgeGitPush } : {}),
           })
@@ -110,6 +113,9 @@ async function main(): Promise<void> {
       ? { gitWorkspaceRuntimeFactory }
       : {}),
     ...(forgeRuntime ? { forgeRuntime } : {}),
+    managedToolCredentialResolver: new WindowsDpapiToolCredentialResolver(credentialDirectory),
+    managedToolAdapters: new DefaultManagedToolAdapterRegistry(),
+    managedBrowserArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "browser"),
     requestLauncherShutdown: async () => {
       const shutdown = launcherShutdown;
       if (!shutdown) {
