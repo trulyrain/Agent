@@ -32,6 +32,7 @@ import {
 } from "./agent-host/cancel-recovery";
 import { cancelRuntimeSessionWithPolicy } from "./agent-host/cancel-policy";
 import {
+  type AgentHostClient,
   createAgentHostClient,
   requireAgentHostClient,
 } from "./agent-host/client";
@@ -42,6 +43,8 @@ import {
 } from "./agent-host/work-runtime-executor";
 import { HostOwnedWorkRuntimeWorktreeProvisioner } from "./agent-host/work-runtime-worktree";
 import { AgentHostDurableWorkCoordinator } from "./agent-host/durable-work-coordinator";
+import { ManagedToolOrchestrator } from "./agent-host/managed-tool-orchestrator";
+import { ManagedToolRoundTrip } from "./agent-host/managed-tool-roundtrip";
 import { createReadOnlyWorkRuntimePolicy } from "./agent-host/runtime-policy";
 import {
   AriOrchestrator,
@@ -50,6 +53,7 @@ import {
   createOrchestrator,
   createStorePersistence,
   type DurableWorkCoordinator,
+  type OrchestratorOptions,
 } from "./orchestrator";
 import { createProviderGateway, type ProviderGateway } from "./providers";
 import { createRegistryHttpProviders } from "./providers/registry-factory";
@@ -157,6 +161,7 @@ export interface ResolvedAgentModelSelection {
   maxSensitivity: Sensitivity;
   local: boolean;
   toolAllowlist: string[];
+  managedToolIds: string[];
   fallbackPolicy: AgentDefinition["modelSelector"]["fallbackPolicy"];
   permissionPolicyId: string;
   concurrency: number;
@@ -215,6 +220,10 @@ export class AriRuntime {
       );
     const router = new DeterministicModelRouter(this.gateway);
     const configuredHost = createAgentHostClient();
+    const managedToolRoundTripExecutor = createManagedToolRoundTripExecutor(
+      configuredHost,
+      this.gateway,
+    );
     const durableWorkCoordinator =
       options.durableWorkCoordinator ??
       (configuredHost
@@ -232,6 +241,9 @@ export class AriRuntime {
         request: input.request,
         selection: input.selection,
       }),
+      ...(managedToolRoundTripExecutor
+        ? { executeManagedToolRoundTrip: managedToolRoundTripExecutor }
+        : {}),
       loadWorktreeEvidence: ({ projectId, worktreeResult }) =>
         loadVerifiedWorktreeArtifactEvidence({
           backend: new LocalWorkspaceBackend(this.store),
@@ -583,12 +595,12 @@ export class AriRuntime {
         right.revision - left.revision ||
         left.id.localeCompare(right.id));
     const packageCandidates = candidatesByRole.filter((item) => item.packageBinding);
-    let eligiblePackageKeys = new Set<string>();
+    let eligiblePackageVersions = new Map<string, { requestedTools: string[] }>();
     if (packageCandidates.length) {
       try {
         const client = createAgentHostClient();
         const catalogs = client ? (await client.listAgentPackages()).catalogs : [];
-        eligiblePackageKeys = new Set(
+        eligiblePackageVersions = new Map(
           catalogs.flatMap((item) => {
             const allowedDigests = new Set<string>();
             if (item.defaultDigestSha256) allowedDigests.add(item.defaultDigestSha256);
@@ -599,8 +611,10 @@ export class AriRuntime {
               .filter((version) =>
                 allowedDigests.has(version.digestSha256) &&
                 version.evaluation.status === "passed")
-              .map((version) =>
-                `${version.agentDefinitionId}:${version.agentDefinitionRevision}:${version.digestSha256}`);
+              .map((version) => [
+                `${version.agentDefinitionId}:${version.agentDefinitionRevision}:${version.digestSha256}`,
+                { requestedTools: [...version.requestedTools] },
+              ] as const);
           }),
         );
       } catch {
@@ -614,9 +628,9 @@ export class AriRuntime {
         : projectPackagePin
           ? item.packageBinding?.packageId === projectPackagePin.packageId &&
             item.packageBinding.digestSha256 === projectPackagePin.digestSha256 &&
-            eligiblePackageKeys.has(`${item.id}:${item.revision}:${item.packageBinding.digestSha256}`)
+            eligiblePackageVersions.has(`${item.id}:${item.revision}:${item.packageBinding.digestSha256}`)
           : !item.packageBinding ||
-            eligiblePackageKeys.has(`${item.id}:${item.revision}:${item.packageBinding.digestSha256}`),
+            eligiblePackageVersions.has(`${item.id}:${item.revision}:${item.packageBinding.digestSha256}`),
     );
     if (!agent) return undefined;
 
@@ -706,6 +720,11 @@ export class AriRuntime {
       ...selected.model.reasoningEfforts,
       reasoningEffort,
     ])];
+    const packageVersion = agent.packageBinding
+      ? eligiblePackageVersions.get(
+          `${agent.id}:${agent.revision}:${agent.packageBinding.digestSha256}`,
+        )
+      : undefined;
     return {
       agentDefinitionId: agent.id,
       agentDefinitionRevision: agent.revision,
@@ -734,6 +753,9 @@ export class AriRuntime {
             isLoopbackBaseUrl(providerConnection.baseUrl),
         ),
       toolAllowlist: [...agent.toolAllowlist],
+      managedToolIds: (packageVersion?.requestedTools ?? []).filter(
+        (toolId) => toolId !== "web-search",
+      ),
       fallbackPolicy: agent.modelSelector.fallbackPolicy,
       permissionPolicyId: agent.permissionPolicyId,
       concurrency: agent.concurrency,
@@ -1839,6 +1861,91 @@ function isLoopbackBaseUrl(value: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+export function createManagedToolRoundTripExecutor(
+  host: AgentHostClient | undefined,
+  gateway: ProviderGateway,
+): OrchestratorOptions["executeManagedToolRoundTrip"] | undefined {
+  if (!host) return undefined;
+  const roundTrip = new ManagedToolRoundTrip(new ManagedToolOrchestrator(host));
+  return async (input) => {
+    const provenance = input.reservation.managedToolProvenance;
+    if (!provenance || !input.selection.packageBinding) {
+      throw new StoreConflictError("Managed Tool execution requires durable package provenance.");
+    }
+    if (input.selection.packageBinding.digestSha256 !== provenance.packageDigestSha256) {
+      throw new StoreConflictError("Managed Tool package provenance changed before dispatch.");
+    }
+    const [runtimeResult, capabilityResult] = await Promise.all([
+      host.getManagedToolRuntimes(),
+      host.getAgentCapabilityRegistry(),
+    ]);
+    const runtimeRegistry = runtimeResult.registry;
+    const capabilityRegistry = capabilityResult.registry;
+    if (!runtimeRegistry || !capabilityRegistry) {
+      throw new StoreConflictError("Managed Tool registries are unavailable.");
+    }
+    const allowed = new Map<string, ReadonlySet<string>>();
+    for (const toolId of input.selection.managedToolIds ?? []) {
+      const capability = capabilityRegistry.tools.find(
+        (item) => item.toolId === toolId && item.enabled,
+      );
+      const runtime = runtimeRegistry.runtimes.find(
+        (item) => item.toolId === toolId,
+      );
+      if (
+        !capability || !runtime ||
+        capability.risk === "R2" || capability.risk === "R3" ||
+        runtime.capabilityRegistryRevision !== capabilityRegistry.revision ||
+        runtime.state !== "ready" || !runtime.dispatchReady ||
+        runtime.approvalPolicy !== "risk-gated" ||
+        !runtime.operationAllowlist?.length
+      ) {
+        throw new StoreConflictError(
+          `Managed Tool '${toolId}' is not eligible for synchronous Work execution.`,
+        );
+      }
+      allowed.set(toolId, new Set(runtime.operationAllowlist));
+    }
+    if (!allowed.size) {
+      throw new StoreConflictError("The Agent package has no eligible Managed Tool grant.");
+    }
+    const toolContract = [...allowed.entries()].map(([toolId, operations]) => ({
+      toolId,
+      operations: [...operations].sort(),
+    }));
+    return roundTrip.run({
+      messages: [
+        {
+          role: "system",
+          content:
+            "Managed Tool protocol: respond with exactly one JSON object. " +
+            "Use {\"type\":\"tool_calls\",\"calls\":[{\"callId\":\"stable:id\",\"toolId\":\"...\",\"operation\":\"...\",\"arguments\":{}}]} when a listed Tool is required, " +
+            "or {\"type\":\"final\",\"text\":\"...\"} when the answer is complete. " +
+            `Only these exact Tool operations are authorized: ${JSON.stringify(toolContract)}`,
+        },
+        ...input.request.messages,
+      ],
+      invokeModel: (messages) => gateway.complete(input.providerId, {
+        ...input.request,
+        messages,
+        model: input.model,
+        responseFormat: "json",
+      }),
+      allowed,
+      provenance: {
+        projectId: input.context.projectId,
+        threadId: input.context.threadId,
+        runId: input.context.runId,
+        taskId: input.context.taskId,
+        attemptId: input.reservation.attemptId,
+        attemptGeneration: provenance.attemptGeneration,
+        packageDigestSha256: provenance.packageDigestSha256,
+        policyHashSha256: provenance.policyHashSha256,
+      },
+    });
+  };
 }
 
 function isReasoningEffortValue(

@@ -166,6 +166,8 @@ export interface WorkAgentModelSelection {
   maxSensitivity?: Sensitivity;
   local?: boolean;
   toolAllowlist?: readonly string[];
+  /** Immutable Tool IDs requested by the evaluated package version. */
+  managedToolIds?: readonly string[];
   fallbackPolicy?: "none" | "same-provider" | "policy-routed";
   permissionPolicyId?: string;
   concurrency?: number;
@@ -185,6 +187,11 @@ export interface DurableAttemptReservation {
   attemptId: string;
   dispatchId: string;
   schedulerEpoch: number;
+  managedToolProvenance?: {
+    attemptGeneration: number;
+    packageDigestSha256: string;
+    policyHashSha256: string;
+  };
 }
 
 export interface DurableAttemptLifecycle {
@@ -255,6 +262,14 @@ export interface OrchestratorOptions {
       attemptId?: string;
     };
   }) => Awaitable<ModelResponse>;
+  executeManagedToolRoundTrip?: (input: {
+    request: CompleteRequest;
+    providerId: ProviderId;
+    model: string;
+    selection: WorkAgentModelSelection;
+    reservation: DurableAttemptReservation;
+    context: { projectId: string; threadId: string; runId: string; taskId: string };
+  }) => Awaitable<{ response: ModelResponse; toolInvocationIds: string[]; modelRequestCount: number; modelUsage: Array<{ response: ModelResponse; latencyMs: number }> }>;
   loadWorktreeEvidence?: (input: {
     projectId: string;
     worktreeResult: NonNullable<ModelResponse["worktreeResult"]>;
@@ -467,6 +482,7 @@ export class AriOrchestrator {
   private readonly maxParallel: number;
   private readonly resolveAgentModelSelection?: OrchestratorOptions["resolveAgentModelSelection"];
   private readonly executeWorkRuntime?: OrchestratorOptions["executeWorkRuntime"];
+  private readonly executeManagedToolRoundTrip?: OrchestratorOptions["executeManagedToolRoundTrip"];
   private readonly durableWorkCoordinator?: DurableWorkCoordinator;
   private readonly runtimeRuns = new Map<string, RuntimeWork>();
   private readonly activeExecutions = new Map<string, Promise<ApproveWorkResult>>();
@@ -479,6 +495,7 @@ export class AriOrchestrator {
     this.persistence = options.persistence;
     this.resolveAgentModelSelection = options.resolveAgentModelSelection;
     this.executeWorkRuntime = options.executeWorkRuntime;
+    this.executeManagedToolRoundTrip = options.executeManagedToolRoundTrip;
     this.loadWorktreeEvidence = options.loadWorktreeEvidence;
     this.loadAgentInstructions = options.loadAgentInstructions;
     this.durableWorkCoordinator = options.durableWorkCoordinator;
@@ -1878,7 +1895,24 @@ export class AriOrchestrator {
         }
         const runtimeExecution = options.runtimeSelection?.runtimeExecution;
         const taskId = options.context.taskId;
-        const response = runtimeExecution &&
+        const managedRoundTrip =
+          this.executeManagedToolRoundTrip &&
+          durableReservation?.managedToolProvenance &&
+          options.runtimeSelection?.managedToolIds?.length &&
+          options.projectId && options.context.runId && taskId &&
+          !runtimeExecution &&
+          route.providerId === options.runtimeSelection.providerId &&
+          route.model === options.runtimeSelection.model
+            ? await this.executeManagedToolRoundTrip({
+                request: { ...options.request, model: route.model },
+                providerId: route.providerId,
+                model: route.model,
+                selection: options.runtimeSelection,
+                reservation: durableReservation,
+                context: { projectId: options.projectId, threadId: options.context.threadId, runId: options.context.runId, taskId },
+              })
+            : undefined;
+        const response = managedRoundTrip?.response ?? (runtimeExecution &&
             this.executeWorkRuntime &&
             options.projectId &&
             options.context.runId &&
@@ -1904,22 +1938,25 @@ export class AriOrchestrator {
           : await this.gateway.complete(route.providerId, {
               ...options.request,
               model: route.model,
-            });
+            }));
         throwIfAborted(options.request.signal);
         assertNoUnexecutedToolCallTranscript(
           options.request.role,
           response.text,
         );
-        await this.persistUsage(response, {
-          threadId: options.context.threadId,
-          runId: options.context.runId,
-          taskId:
-            options.context.usageTaskId === null
-              ? undefined
-              : options.context.usageTaskId ?? options.context.taskId,
-          agentRole: options.request.role,
-          latencyMs: Date.now() - startedAt,
-        });
+        const usageResponses = managedRoundTrip?.modelUsage ?? [{ response, latencyMs: Date.now() - startedAt }];
+        for (const usageResponse of usageResponses) {
+          await this.persistUsage(usageResponse.response, {
+            threadId: options.context.threadId,
+            runId: options.context.runId,
+            taskId:
+              options.context.usageTaskId === null
+                ? undefined
+                : options.context.usageTaskId ?? options.context.taskId,
+            agentRole: options.request.role,
+            latencyMs: usageResponse.latencyMs,
+          });
+        }
         throwIfAborted(options.request.signal);
         if (options.context.runId) {
           await this.event(options.context.runId, {
@@ -1934,6 +1971,12 @@ export class AriOrchestrator {
                 ? { totalTokens: response.usage.totalTokens }
                 : {}),
               costSource: response.costSource ?? "unavailable",
+              ...(managedRoundTrip
+                ? {
+                    modelRequestCount: managedRoundTrip.modelRequestCount,
+                    toolInvocationCount: managedRoundTrip.toolInvocationIds.length,
+                  }
+                : {}),
               ...((response.costSource ?? "unavailable") !== "unavailable"
                 ? { estimatedCostUsd: response.usage.estimatedCostUsd }
                 : {}),
@@ -2079,6 +2122,7 @@ export class AriOrchestrator {
               model: selection.model,
               reasoningEffort: selection.reasoningEffort ?? "auto",
               toolGrant: [...(selection.toolAllowlist ?? [])],
+              managedToolIds: [...(selection.managedToolIds ?? [])],
               agentPolicy: agentPolicyMetadata(selection),
               ...(selection.packageBinding
                 ? { packageBinding: selection.packageBinding as unknown as JsonValue }
@@ -2146,6 +2190,7 @@ export class AriOrchestrator {
         planTaskId: task.id,
         planRevision: numericMetadata(run.metadata?.planRevision),
         toolGrant: [...(selection?.toolAllowlist ?? [])],
+        managedToolIds: [...(selection?.managedToolIds ?? [])],
         ...(selection
           ? { agentPolicy: agentPolicyMetadata(selection) }
           : {}),
@@ -2888,6 +2933,7 @@ function workAgentSelectionMetadata(
     maxSensitivity: selection.maxSensitivity ?? "public",
     local: selection.local ?? false,
     toolAllowlist: [...(selection.toolAllowlist ?? [])],
+    managedToolIds: [...(selection.managedToolIds ?? [])],
     agentPolicy: agentPolicyMetadata(selection),
     ...(selection.packageBinding
       ? { packageBinding: selection.packageBinding as unknown as JsonValue }
@@ -3006,6 +3052,7 @@ function workAgentSelectionFromMetadata(
     model: value.model,
     reasoningEffort: value.reasoningEffort,
     toolAllowlist: stringArrayMetadata(value.toolAllowlist),
+    managedToolIds: stringArrayMetadata(value.managedToolIds),
     ...(agentPolicy ?? {}),
     ...(provenance ?? {}),
     ...(packageBinding ? { packageBinding } : {}),
@@ -3073,6 +3120,7 @@ function agentSelectionFromTask(
     model: task.model,
     reasoningEffort: task.reasoningEffort ?? "auto",
     toolAllowlist: stringArrayMetadata(task.metadata?.toolGrant),
+    managedToolIds: stringArrayMetadata(task.metadata?.managedToolIds),
     ...(agentPolicy ?? {}),
     ...(provenance ?? {}),
     ...(packageBinding ? { packageBinding } : {}),

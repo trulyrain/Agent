@@ -244,6 +244,9 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
     ) {
       throw new Error("The selected Agent is missing durable Registry provenance.");
     }
+    if (input.selection.managedToolIds?.length && !input.selection.packageBinding) {
+      throw new Error("Managed Tool grants require an immutable Agent package binding.");
+    }
     const snapshot = parseSnapshot(
       await this.host.orchestrationSnapshot(input.run.id),
       input.run.id,
@@ -383,7 +386,22 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
       },
       `attempt-running:${attemptId}`,
     );
-    return { attemptId, dispatchId, schedulerEpoch };
+    const managedToolProvenance = input.selection.managedToolIds?.length && input.selection.packageBinding
+      ? {
+          attemptGeneration: attemptNumber,
+          packageDigestSha256: input.selection.packageBinding.digestSha256,
+          policyHashSha256: payloadHash({
+            domain: "ari-managed-tool-policy-v1",
+            agentDefinitionId: input.selection.agentDefinitionId,
+            agentDefinitionRevision: input.selection.agentDefinitionRevision,
+            packageDigestSha256: input.selection.packageBinding.digestSha256,
+            permissionPolicyId: input.selection.permissionPolicyId ?? "",
+            managedToolIds: [...new Set(input.selection.managedToolIds)].sort(),
+            toolAllowlist: [...new Set(input.selection.toolAllowlist ?? [])].sort(),
+          }),
+        }
+      : undefined;
+    return { attemptId, dispatchId, schedulerEpoch, ...(managedToolProvenance ? { managedToolProvenance } : {}) };
   }
 
   async complete(

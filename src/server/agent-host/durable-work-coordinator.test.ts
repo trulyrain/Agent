@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ import type {
   ProviderReadiness,
   ReasoningEffort,
   Role,
+  WorkRun,
+  WorkTask,
 } from "@/core/types";
 import {
   AriOrchestrator,
@@ -40,6 +43,40 @@ afterEach(async () => {
 });
 
 describe("Web Work to durable Agent Host integration", () => {
+  it("returns package-bound managed Tool provenance for the exact durable attempt", async () => {
+    const commands: OrchestrationHostCommand[] = [];
+    const runId = "run:managed-tools";
+    const planTaskId = "research";
+    const durableTaskId = `task:${createHash("sha256").update(`${runId}\0${planTaskId}`).digest("hex").slice(0, 48)}`;
+    const coordinator = new AgentHostDurableWorkCoordinator({
+      orchestrationCommand: async (command: OrchestrationHostCommand) => { commands.push(command); return {}; },
+      orchestrationSnapshot: async () => ({
+        run: { run_id: runId, budget_limit_microusd: null, budget_reserved_microusd: 0, budget_settled_microusd: 0 },
+        tasks: [{ run_id: runId, plan_revision: 1, task_id: durableTaskId, state: "ready", current_attempt_number: 1, task_version: 3 }],
+      }),
+    } as unknown as AgentHostClient);
+    const selected = {
+      ...selection("researcher", "durable-provider")!,
+      managedToolIds: ["mcp:release", "mcp:docs"],
+      packageBinding: { packageId: "agent.research", version: "1.0.0", digestSha256: "a".repeat(64), publisherId: "publisher:local" },
+    };
+    const reservation = await coordinator.reserve({
+      run: { id: runId, sensitivity: "internal" } as WorkRun,
+      task: { id: planTaskId, role: "researcher" } as WorkTask,
+      selection: selected,
+      route: { providerId: selected.providerId, model: selected.model, score: 100, policy: "balanced", reasons: [], candidates: [] },
+      routeRequest: { role: "researcher", mode: "work", sensitivity: "internal", policy: "balanced" },
+      invocationAttempt: 1,
+    });
+    expect(reservation.managedToolProvenance).toMatchObject({
+      attemptGeneration: 2,
+      packageDigestSha256: "a".repeat(64),
+      policyHashSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+    });
+    expect(reservation.attemptId).toMatch(/^attempt-[a-f0-9]{48}$/u);
+    expect(JSON.stringify(commands)).not.toContain("mcp:docs");
+  });
+
   it("opens and resolves a hash-only clarification gate", async () => {
     const commands: Array<Record<string, unknown>> = [];
     const coordinator = new AgentHostDurableWorkCoordinator({
@@ -103,6 +140,7 @@ describe("Web Work to durable Agent Host integration", () => {
     const provider = new DurableWorkProvider();
     const gateway = new ProviderGateway([provider]);
     const coordinator = new AgentHostDurableWorkCoordinator(client);
+    const managedToolExecutions: string[] = [];
     const mainAgentSelection: WorkAgentModelSelection = {
       agentDefinitionId: "agent:main:v3",
       agentDefinitionRevision: 3,
@@ -130,8 +168,35 @@ describe("Web Work to durable Agent Host integration", () => {
       router: new DeterministicModelRouter(gateway, "balanced"),
       persistence: createStorePersistence(store),
       durableWorkCoordinator: coordinator,
-      resolveAgentModelSelection: async (role) =>
-        selection(role, provider.descriptor.id),
+      resolveAgentModelSelection: async (role) => {
+        const selected = selection(role, provider.descriptor.id);
+        return role === "researcher" && selected
+          ? {
+              ...selected,
+              managedToolIds: ["mcp:docs"],
+              packageBinding: { packageId: "agent.research", version: "1.0.0", digestSha256: "a".repeat(64), publisherId: "publisher:local" },
+            }
+          : selected;
+      },
+      executeManagedToolRoundTrip: async ({ request, providerId, model, reservation }) => {
+        managedToolExecutions.push(reservation.attemptId);
+        const first = await gateway.complete(providerId, { ...request, model });
+        const second = await gateway.complete(providerId, { ...request, model });
+        return {
+          response: {
+            ...second,
+            usage: {
+              inputTokens: first.usage.inputTokens + second.usage.inputTokens,
+              outputTokens: first.usage.outputTokens + second.usage.outputTokens,
+              totalTokens: first.usage.totalTokens + second.usage.totalTokens,
+              estimatedCostUsd: first.usage.estimatedCostUsd + second.usage.estimatedCostUsd,
+            },
+          },
+          toolInvocationIds: ["tool-invocation:fixture"],
+          modelRequestCount: 2,
+          modelUsage: [{ response: first, latencyMs: 1 }, { response: second, latencyMs: 1 }],
+        };
+      },
     });
 
     let runId = "";
@@ -166,6 +231,12 @@ describe("Web Work to durable Agent Host integration", () => {
         );
       }
       expect(result.run.status).toBe("completed");
+      expect(managedToolExecutions).toHaveLength(1);
+      const webUsage = await store.listUsage({ runId });
+      expect(webUsage.filter((entry) => entry.agentRole === "researcher")).toEqual([
+        expect.objectContaining({ source: "provider_reported", totalTokens: 20 }),
+        expect.objectContaining({ source: "provider_reported", totalTokens: 20 }),
+      ]);
 
       const snapshot = (await client.orchestrationSnapshot(runId)) as {
         run: Record<string, unknown>;

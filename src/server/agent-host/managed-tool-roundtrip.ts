@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import type { ChatMessage, ModelResponse } from "@/core/types";
+import type { ChatMessage, CostSource, ModelResponse, UsageSource } from "@/core/types";
 import type { ManagedToolInvocationPrepareParams } from "@/agent-host/protocol";
 
 import type { ManagedToolOrchestrator } from "./managed-tool-orchestrator";
@@ -28,14 +28,19 @@ export class ManagedToolRoundTrip {
     allowed: ReadonlyMap<string, ReadonlySet<string>>;
     provenance: ManagedToolInvocationPrepareParams["provenance"];
     maxRounds?: number;
-  }): Promise<{ response: ModelResponse; toolInvocationIds: string[] }> {
+  }): Promise<{ response: ModelResponse; toolInvocationIds: string[]; modelRequestCount: number; modelUsage: Array<{ response: ModelResponse; latencyMs: number }> }> {
     const messages = [...input.messages];
     const invocationIds: string[] = [];
+    const modelResponses: ModelResponse[] = [];
+    const modelUsage: Array<{ response: ModelResponse; latencyMs: number }> = [];
     const maxRounds = Math.min(5, Math.max(1, input.maxRounds ?? 3));
     for (let round = 0; round < maxRounds; round += 1) {
+      const startedAt = Date.now();
       const response = await input.invokeModel(messages);
+      modelResponses.push(response);
+      modelUsage.push({ response, latencyMs: Math.max(0, Date.now() - startedAt) });
       const decision = parseDecision(response.text);
-      if (decision.type === "final") return { response: { ...response, text: decision.text }, toolInvocationIds: invocationIds };
+      if (decision.type === "final") return { response: aggregateResponses(modelResponses, decision.text), toolInvocationIds: invocationIds, modelRequestCount: modelResponses.length, modelUsage };
       const seen = new Set<string>();
       for (const call of decision.calls) {
         if (seen.has(call.callId)) throw new Error("The model returned duplicate managed Tool call identifiers.");
@@ -69,6 +74,39 @@ export class ManagedToolRoundTrip {
     }
     throw new Error("The model exceeded the managed Tool round-trip limit without a final answer.");
   }
+}
+
+function aggregateResponses(responses: readonly ModelResponse[], text: string): ModelResponse {
+  const final = responses.at(-1);
+  if (!final) throw new Error("The managed Tool round-trip produced no model response.");
+  if (responses.some((item) => item.provider !== final.provider || item.model !== final.model)) {
+    throw new Error("A managed Tool round-trip cannot change Provider or model mid-attempt.");
+  }
+  const usageSource = exactSource(responses.map((item) => item.usageSource ?? "unavailable"));
+  const costSource = exactCostSource(responses.map((item) => item.costSource ?? "unavailable"));
+  return {
+    ...final,
+    text,
+    usage: responses.reduce((total, item) => ({
+      inputTokens: total.inputTokens + item.usage.inputTokens,
+      outputTokens: total.outputTokens + item.usage.outputTokens,
+      totalTokens: total.totalTokens + item.usage.totalTokens,
+      estimatedCostUsd: total.estimatedCostUsd + item.usage.estimatedCostUsd,
+    }), { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 }),
+    usageSource,
+    costSource,
+    evidence: responses.flatMap((item) => item.evidence ?? []),
+    ...(usageSource === "unavailable" ? { usageEstimate: undefined } : {}),
+    ...(costSource === "unavailable" ? { costEstimate: undefined } : {}),
+  };
+}
+
+function exactSource(values: readonly UsageSource[]): UsageSource {
+  return values.every((item) => item === values[0]) ? values[0]! : "unavailable";
+}
+
+function exactCostSource(values: readonly CostSource[]): CostSource {
+  return values.every((item) => item === values[0]) ? values[0]! : "unavailable";
 }
 
 function parseDecision(text: string) {

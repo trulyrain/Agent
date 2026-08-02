@@ -121,10 +121,9 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   canary는 통과했다. 강제 process crash orphan 0과 실제 로그인 credential/cookie
   비노출 canary 전에는 운영 완료로 판정하지 않는다. adapter는 명시적 서버 플래그가
   없으면 session 생성을 fail closed한다.
-- Chat 동기식 read-only Tool과 Work planner가 구조화 Tool call을 생성하는 실제 모델
-  round-trip. result artifact/private read와 exact allowlist 기반 병렬 round-trip engine은
-  준비됐지만 Chat/Work production composition에서 일반 모델 응답을 임의 Tool 요청으로
-  해석하지 않으며 실제 Provider 호출 증거가 아직 없다.
+- package-bound Work Agent의 구조화 Tool call production composition은 연결됐다.
+  result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했지만
+  Chat 동기식 read-only Tool 연결과 실제 Provider 3회 호출 증거는 아직 없다.
 - 실제 MCP/Browser secret canary의 process/log/argv/SQLite export 전 구간 0건과
   외부 process crash injection.
 

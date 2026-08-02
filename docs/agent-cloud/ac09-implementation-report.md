@@ -40,7 +40,7 @@
 |---|---|---|
 | MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
-| model Tool round-trip | 부분 충족 | result artifact/private read/병렬 round-trip engine 충족, Chat/Work production composition과 실제 모델 3회 필요 |
+| model Tool round-trip | 부분 충족 | package-bound Work production composition과 요청별 사용량 정산 충족, Chat composition과 실제 Provider 3회 필요 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
 이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
@@ -107,5 +107,10 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - Agent package 작성기는 Host capability registry의 활성 Managed Tool을 선택해
   `requestedTools`에 봉인한다. prepare/staging review도 같은 Host-derived policy를 사용해
   등록되지 않은 Tool 요청은 게시 전 차단한다.
-- 실제 Chat/Work composition과 Provider 모델을 사용한 3회 round-trip은 아직 연결·실행하지
+- 평가를 통과한 package version의 `requestedTools`를 Work Agent 선택에 고정하고 durable
+  Attempt가 package digest, attempt generation과 server-owned policy hash를 발급한다.
+  정확히 일치하는 R0/R1, `risk-gated`, ready runtime만 구조화 모델 라운드트립에 들어간다.
+- 각 모델 요청은 Web usage에 별도로 기록하고 durable Attempt에는 합산 token/cost를
+  정산한다. 승인 필수/R2/R3/runtime drift는 모델을 호출하기 전에 차단한다.
+- Chat composition과 실제 Provider 모델을 사용한 3회 round-trip은 아직 실행하지
   않았으므로 AC09-08 전체 완료 판정은 변경하지 않는다.
