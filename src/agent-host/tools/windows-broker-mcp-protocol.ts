@@ -71,6 +71,7 @@ export function sealWindowsBrokerMcpLaunchBinding(input: WindowsBrokerMcpLaunchP
 }
 
 export const windowsBrokerMcpFrameKindSchema = z.enum([
+  "launch-nonce",
   "workspace-path",
   "credential-block",
   "stdin",
@@ -90,6 +91,7 @@ export type WindowsBrokerMcpFrameKind = z.infer<typeof windowsBrokerMcpFrameKind
 export type WindowsBrokerMcpFrameDirection = "host-to-broker" | "broker-to-host";
 
 const KIND_TO_BYTE: Readonly<Record<WindowsBrokerMcpFrameKind, number>> = Object.freeze({
+  "launch-nonce": 14,
   "workspace-path": 1,
   "credential-block": 2,
   stdin: 3,
@@ -233,6 +235,7 @@ export class WindowsBrokerMcpSequenceGate {
   readonly #direction: WindowsBrokerMcpFrameDirection;
   readonly #next = new Map<"credential-block" | "stdin" | "stdout" | "stderr", number>();
   #workspaceAccepted = false;
+  #launchNonceAccepted = false;
   #processStarted = false;
   #cancelAccepted = false;
   #exitAccepted = false;
@@ -243,6 +246,11 @@ export class WindowsBrokerMcpSequenceGate {
 
   accept(frame: OwnedWindowsBrokerMcpFrame): void {
     assertDirection(frame.kind, this.#direction);
+    if (frame.kind === "launch-nonce") {
+      if (this.#launchNonceAccepted || frame.sequence !== 0) this.fail();
+      this.#launchNonceAccepted = true;
+      return;
+    }
     if (frame.kind === "workspace-path") {
       if (this.#workspaceAccepted || frame.sequence !== 0) this.fail();
       this.#workspaceAccepted = true;
@@ -321,6 +329,7 @@ function assertPayload(kind: WindowsBrokerMcpFrameKind, bytes: number): void {
   const empty = kind.endsWith("-close") || kind === "runtime-cancel";
   const invalid = !Number.isInteger(bytes) || bytes < 0 || bytes > max ||
     (empty && bytes !== 0) ||
+    (kind === "launch-nonce" && bytes !== 32) ||
     (kind === "workspace-path" && bytes === 0) ||
     (kind === "credential-block" && bytes === 0) ||
     (kind === "process-start" && bytes !== 80) ||
@@ -332,13 +341,13 @@ function assertPayload(kind: WindowsBrokerMcpFrameKind, bytes: number): void {
 
 function assertDirection(kind: WindowsBrokerMcpFrameKind, direction: WindowsBrokerMcpFrameDirection): void {
   const valid = direction === "host-to-broker"
-    ? ["workspace-path", "credential-block", "stdin", "stdin-close", "runtime-cancel", "runtime-exit-ack"].includes(kind)
+    ? ["launch-nonce", "workspace-path", "credential-block", "stdin", "stdin-close", "runtime-cancel", "runtime-exit-ack"].includes(kind)
     : ["stdout", "stdout-close", "stderr", "stderr-close", "process-start", "process-exit", "runtime-error"].includes(kind);
   if (!valid) throw new WindowsBrokerMcpProtocolError("mcp_frame_direction_invalid");
 }
 
 function streamFor(kind: Exclude<WindowsBrokerMcpFrameKind,
-  "workspace-path" | "process-start" | "process-exit" | "runtime-cancel" | "runtime-error" | "runtime-exit-ack">):
+  "launch-nonce" | "workspace-path" | "process-start" | "process-exit" | "runtime-cancel" | "runtime-error" | "runtime-exit-ack">):
   "credential-block" | "stdin" | "stdout" | "stderr" {
   if (kind === "credential-block") return kind;
   if (kind.startsWith("stdin")) return "stdin";

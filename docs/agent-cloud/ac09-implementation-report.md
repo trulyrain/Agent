@@ -48,7 +48,7 @@
 
 | 항목 | 상태 | 완료에 필요한 evidence |
 |---|---|---|
-| MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
+| MCP stdio supervisor | 코드 기준선 충족·운영 검증 대기 | protected catalog/bundle attestation, 별도 `ARI2MCP10`/`AMCP`, Windows Job Object, production composition과 실제 canary를 구현했다. 관리자 설치 승인 뒤 probe/invoke/cancel/Host crash orphan 0 실행 필요 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
 | model Tool round-trip | 충족 | package-bound Work·Chat production composition, 실제 Codex 각 3회, 요청별 사용량과 UI ledger 충족 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
@@ -72,13 +72,31 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   구현하고 fragmented/malformed/oversized/truncated 입력을 검증했다.
 - Codex용 Broker 프로토콜과 구분되는 `AMCP` v1 launch binding/data frame을 추가했다.
   binding에는 executable, argv, environment, raw credential/input/path가 들어갈 수 없다.
-- 현재 application composition에는 supervisor를 주입하지 않았다. 따라서 이 변경은
+- 이 사전 경계 시점에는 application composition에 supervisor를 주입하지 않았다. 따라서 당시 변경은
   안전한 native 구현 계약과 synthetic evidence이며, Windows service Job Object의 실제
   MCP process cancel/Host crash/orphan-0 canary 전에는 MCP stdio 운영 완료가 아니다.
 - durable Tool invocation의 Run/Task/Attempt provenance와 input hash/count를 adapter에
   전달하고 process open 직전 runtime/capability/policy revision drift를 재검증한다.
-  probe/invoke별 Broker launch plan과 workspace resolver 경계를 추가했지만 native
-  transport 구현과 production composition은 여전히 fail-closed 상태다.
+  probe/invoke별 Broker launch plan과 workspace resolver 경계를 추가했다. 이후 native
+  transport와 opt-in production composition은 아래 후속 묶음에서 구현했다.
+
+## 후속 진행 기록: MCP stdio production composition
+
+- `ARI_MANAGED_MCP_STDIO_LAUNCH=1`과 exact catalog path/SHA-256이 함께 있을 때만
+  protected catalog 및 모든 immutable Tool bundle의 manifest/file hash를 검증하고
+  stdio adapter를 production registry에 주입한다. 기본값은 계속 비활성이다.
+- native Broker에 Codex/Terminal과 분리된 `ARI2MCP10` 요청과 `AMCP` v1 channel을
+  구현했다. Web/package는 executable, argv, environment를 전달할 수 없고 Broker가
+  `Program Files/Ari Runtime Broker/tool-bundles/<bundleId>/bin/mcp-server.exe`만
+  suspended + restricted user token + kill-on-close Job Object로 실행한다.
+- credential은 owned binary frame으로만 Broker에 전달되어 child 환경 구성 직후 모든
+  Host/Broker 임시 Buffer가 zeroize된다. stdout/stderr는 bounded frame이며 cancel,
+  channel loss, service stop과 timeout은 Job 전체를 종료한다.
+- native `/W4 /WX` 빌드, Agent Host typecheck, 19개 집중 테스트와 ESLint를 통과했다.
+  실제 서비스 교체 및 canary bundle 설치는 시스템 전역 관리자 변경이므로 이 실행에서
+  승인되지 않았다. 따라서 준비된 `test:mcp-stdio:canary`의 실제 probe 1회,
+  invoke 3회, cancel/Host crash exact root·descendant orphan 0 evidence 전에는 운영
+  완료로 판정하지 않는다.
 
 ## 후속 진행 기록: Production Browser
 

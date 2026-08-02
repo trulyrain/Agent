@@ -14,6 +14,7 @@ import { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { WindowsDpapiForgeCredentialResolver } from "./forge/windows-dpapi-forge-credential";
 import { WindowsDpapiToolCredentialResolver } from "./tools/windows-dpapi-tool-credential";
 import { DefaultManagedToolAdapterRegistry } from "./tools/managed-mcp-http-adapter";
+import { createConfiguredManagedMcpStdioAdapter } from "./tools/configured-managed-mcp-stdio";
 import { PlaywrightManagedBrowserAdapter } from "./browser/playwright-managed-browser-adapter";
 
 interface AgentHostShutdownResources {
@@ -73,6 +74,7 @@ async function main(): Promise<void> {
   let forgeGitPush;
   let forgeRuntime;
   let managedBrowserAdapter;
+  let managedMcpStdioAdapter;
   try {
     runtimeSupervisor =
       await createConfiguredWindowsBrokerRuntime({ database });
@@ -100,6 +102,7 @@ async function main(): Promise<void> {
     managedBrowserAdapter = process.env.ARI_MANAGED_BROWSER_LAUNCH === "1"
       ? new PlaywrightManagedBrowserAdapter({ sensitiveValues: () => [token] })
       : undefined;
+    managedMcpStdioAdapter = await createConfiguredManagedMcpStdioAdapter();
   } catch (error) {
     database.close();
     throw error;
@@ -119,7 +122,7 @@ async function main(): Promise<void> {
       : {}),
     ...(forgeRuntime ? { forgeRuntime } : {}),
     managedToolCredentialResolver: new WindowsDpapiToolCredentialResolver(credentialDirectory),
-    managedToolAdapters: new DefaultManagedToolAdapterRegistry(),
+    managedToolAdapters: new DefaultManagedToolAdapterRegistry(undefined, managedMcpStdioAdapter),
     managedToolArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "tools"),
     ...(managedBrowserAdapter ? { managedBrowserAdapter } : {}),
     managedBrowserArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "browser"),

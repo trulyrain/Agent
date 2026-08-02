@@ -38,6 +38,8 @@ constexpr std::array<std::uint8_t, 9> kRunCodexRequest = {
     'A', 'R', 'I', '2', 'R', 'U', 'N', '0', '0'};
 constexpr std::array<std::uint8_t, 9> kRunTerminalRequest = {
     'A', 'R', 'I', '2', 'T', 'E', 'R', 'M', '0'};
+constexpr std::array<std::uint8_t, 9> kRunMcpRequest = {
+    'A', 'R', 'I', '2', 'M', 'C', 'P', '1', '0'};
 constexpr DWORD kIoTimeoutMs = 5000;
 constexpr DWORD kRuntimeTimeoutMs = 10 * 60 * 1000;
 constexpr DWORD kAcceptPollMs = 250;
@@ -54,6 +56,11 @@ constexpr DWORD kTerminalTerminateExitCode = 0x41524933;
 constexpr std::size_t kTerminalControlBytes = 1024;
 constexpr std::size_t kTerminalDataHeaderBytes = 48;
 constexpr std::size_t kMaximumTerminalFrameBytes = 1024 * 1024;
+constexpr std::size_t kMcpControlBytes = 1536;
+constexpr std::size_t kMcpDataHeaderBytes = 48;
+constexpr std::size_t kMaximumMcpFrameBytes = 2 * 1024 * 1024;
+constexpr std::size_t kMaximumMcpCredentialBytes = 64 * 1024;
+constexpr DWORD kMcpTerminateExitCode = 0x41524934;
 
 extern "C" BOOLEAN NTAPI SystemFunction036(PVOID, ULONG);
 
@@ -139,6 +146,34 @@ struct TerminalLaunchRequest {
   std::uint8_t reserved_tail[52];
 };
 
+struct McpLaunchRequest {
+  char magic[8];
+  std::uint32_t version;
+  std::uint32_t purpose;
+  std::uint32_t attempt_generation;
+  std::uint32_t workspace_access;
+  std::uint32_t workspace_byte_count;
+  std::uint32_t credential_count;
+  std::uint64_t command_catalog_revision;
+  std::uint64_t capability_registry_revision;
+  std::uint64_t configuration_revision;
+  std::uint64_t runtime_revision;
+  std::uint64_t input_byte_count;
+  std::uint8_t bundle_manifest_hash[32];
+  std::uint8_t policy_hash[32];
+  std::uint8_t workspace_hash[32];
+  std::uint8_t input_hash[32];
+  std::uint8_t credential_slot_set_hash[32];
+  std::uint8_t launch_nonce_hash[32];
+  std::uint8_t launch_binding_hash[32];
+  char invocation_id[201];
+  char command_ref[201];
+  char command_catalog_id[201];
+  char bundle_id[201];
+  char tool_id[201];
+  std::uint8_t reserved_tail[235];
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(ProbeReceipt) == 48, "Probe receipt ABI changed.");
@@ -150,6 +185,8 @@ static_assert(sizeof(RuntimeLaunchRequest) == kRuntimeControlBytes,
               "Runtime launch request ABI changed.");
 static_assert(sizeof(TerminalLaunchRequest) == kTerminalControlBytes,
               "Terminal launch request ABI changed.");
+static_assert(sizeof(McpLaunchRequest) == kMcpControlBytes,
+              "MCP launch request ABI changed.");
 
 enum class controller_state : std::uint32_t {
   armed_suspended = 1,
@@ -1085,6 +1122,173 @@ bool runtime_request_valid(const RuntimeLaunchRequest& request,
                                   model);
 }
 
+struct mcp_credential {
+  std::string slot_id;
+  std::vector<std::uint8_t> value;
+};
+
+bool mcp_request_valid(const McpLaunchRequest& request,
+                       std::string& bundle_id) {
+  std::string invocation_id;
+  std::string command_ref;
+  std::string command_catalog_id;
+  std::string tool_id;
+  const bool has_workspace = request.workspace_access == 1;
+  return std::memcmp(request.magic, "ARIMCP1\0", sizeof(request.magic)) == 0 &&
+         request.version == 1 && request.purpose <= 1 &&
+         request.attempt_generation > 0 && request.workspace_access <= 1 &&
+         request.workspace_byte_count <= kMaximumWorkspacePathBytes &&
+         request.credential_count <= 20 &&
+         request.command_catalog_revision > 0 &&
+         request.capability_registry_revision > 0 &&
+         request.configuration_revision > 0 && request.runtime_revision > 0 &&
+         request.input_byte_count > 0 &&
+         request.input_byte_count <= 16 * kMaximumMcpFrameBytes &&
+         bytes_zero(request.reserved_tail, sizeof(request.reserved_tail)) &&
+         !bytes_zero(request.bundle_manifest_hash, 32) &&
+         !bytes_zero(request.policy_hash, 32) &&
+         !bytes_zero(request.input_hash, 32) &&
+         !bytes_zero(request.credential_slot_set_hash, 32) &&
+         !bytes_zero(request.launch_nonce_hash, 32) &&
+         !bytes_zero(request.launch_binding_hash, 32) &&
+         (has_workspace
+              ? request.workspace_byte_count > 0 &&
+                    !bytes_zero(request.workspace_hash, 32)
+              : request.workspace_byte_count == 0 &&
+                    bytes_zero(request.workspace_hash, 32)) &&
+         extract_ascii_identifier(request.invocation_id,
+                                  sizeof(request.invocation_id), false,
+                                  invocation_id) &&
+         extract_ascii_identifier(request.command_ref,
+                                  sizeof(request.command_ref), false,
+                                  command_ref) &&
+         command_ref.rfind("server-command:mcp:", 0) == 0 &&
+         extract_ascii_identifier(request.command_catalog_id,
+                                  sizeof(request.command_catalog_id), false,
+                                  command_catalog_id) &&
+         extract_ascii_identifier(request.bundle_id, sizeof(request.bundle_id),
+                                  false, bundle_id) &&
+         extract_ascii_identifier(request.tool_id, sizeof(request.tool_id),
+                                  false, tool_id);
+}
+
+bool read_mcp_frame(HANDLE pipe, const McpLaunchRequest& request,
+                    std::uint8_t expected_kind,
+                    std::uint32_t expected_sequence,
+                    std::size_t maximum_payload,
+                    std::vector<std::uint8_t>& payload) {
+  std::array<std::uint8_t, kMcpDataHeaderBytes> header{};
+  if (!read_exact(pipe, header.data(), static_cast<DWORD>(header.size()))) {
+    SecureZeroMemory(header.data(), header.size());
+    return false;
+  }
+  const std::uint32_t sequence = read_big_endian_u32(header.data() + 8);
+  const std::uint32_t payload_bytes =
+      read_big_endian_u32(header.data() + 12);
+  const bool valid =
+      std::memcmp(header.data(), "AMCP", 4) == 0 && header[4] == 1 &&
+      header[5] == expected_kind && header[6] == 0 && header[7] == 0 &&
+      sequence == expected_sequence && payload_bytes <= maximum_payload &&
+      equal_capability(header.data() + 16, request.launch_binding_hash, 32);
+  SecureZeroMemory(header.data(), header.size());
+  if (!valid) return false;
+  payload.resize(payload_bytes);
+  if (payload_bytes != 0 &&
+      !read_exact(pipe, payload.data(), payload_bytes)) {
+    SecureZeroMemory(payload.data(), payload.size());
+    payload.clear();
+    return false;
+  }
+  return true;
+}
+
+bool decode_mcp_credential(std::vector<std::uint8_t>& payload,
+                           mcp_credential& credential) {
+  if (payload.size() < 10) return false;
+  const std::uint16_t slot_bytes =
+      static_cast<std::uint16_t>((payload[0] << 8) | payload[1]);
+  const std::uint32_t value_bytes = read_big_endian_u32(payload.data() + 4);
+  if (payload[2] != 0 || payload[3] != 0 || slot_bytes < 2 ||
+      slot_bytes > 200 || value_bytes < 1 ||
+      value_bytes > kMaximumMcpCredentialBytes ||
+      payload.size() != 8ull + slot_bytes + value_bytes) {
+    return false;
+  }
+  std::string slot(reinterpret_cast<const char*>(payload.data() + 8),
+                   slot_bytes);
+  const bool slot_valid = std::all_of(
+      slot.begin(), slot.end(), [](unsigned char value) {
+        return (value >= 'A' && value <= 'Z') ||
+               (value >= 'a' && value <= 'z') ||
+               (value >= '0' && value <= '9') || value == '.' ||
+               value == '_' || value == ':' || value == '-';
+      }) &&
+      ((slot[0] >= 'A' && slot[0] <= 'Z') ||
+       (slot[0] >= 'a' && slot[0] <= 'z') ||
+       (slot[0] >= '0' && slot[0] <= '9'));
+  if (!slot_valid) {
+    SecureZeroMemory(slot.data(), slot.size());
+    return false;
+  }
+  credential.slot_id = std::move(slot);
+  credential.value.assign(payload.begin() + 8 + slot_bytes, payload.end());
+  return true;
+}
+
+bool read_mcp_launch_material(HANDLE pipe, const McpLaunchRequest& request,
+                              std::vector<std::uint8_t>& workspace,
+                              std::vector<mcp_credential>& credentials) {
+  std::vector<std::uint8_t> nonce;
+  if (!read_mcp_frame(pipe, request, 14, 0, 32, nonce) ||
+      nonce.size() != 32) {
+    SecureZeroMemory(nonce.data(), nonce.size());
+    return false;
+  }
+  std::array<std::uint8_t, 32> nonce_hash{};
+  const bool nonce_valid =
+      sha256_bytes(nonce.data(), nonce.size(), nonce_hash) &&
+      equal_capability(nonce_hash.data(), request.launch_nonce_hash, 32);
+  SecureZeroMemory(nonce.data(), nonce.size());
+  SecureZeroMemory(nonce_hash.data(), nonce_hash.size());
+  if (!nonce_valid) return false;
+  if (request.workspace_access == 1) {
+    if (!read_mcp_frame(pipe, request, 1, 0, kMaximumWorkspacePathBytes,
+                        workspace) ||
+        workspace.size() != request.workspace_byte_count) {
+      return false;
+    }
+    std::array<std::uint8_t, 32> workspace_hash{};
+    const bool workspace_valid =
+        sha256_bytes(workspace.data(), workspace.size(), workspace_hash) &&
+        equal_capability(workspace_hash.data(), request.workspace_hash, 32);
+    SecureZeroMemory(workspace_hash.data(), workspace_hash.size());
+    if (!workspace_valid) return false;
+  }
+  credentials.reserve(request.credential_count);
+  std::string previous_slot;
+  for (std::uint32_t index = 0; index < request.credential_count; ++index) {
+    std::vector<std::uint8_t> payload;
+    if (!read_mcp_frame(pipe, request, 2, index,
+                        kMaximumMcpCredentialBytes + 208, payload)) {
+      return false;
+    }
+    mcp_credential credential;
+    const bool valid = decode_mcp_credential(payload, credential) &&
+                       (previous_slot.empty() ||
+                        previous_slot < credential.slot_id);
+    SecureZeroMemory(payload.data(), payload.size());
+    if (!valid) {
+      SecureZeroMemory(credential.value.data(), credential.value.size());
+      SecureZeroMemory(credential.slot_id.data(), credential.slot_id.size());
+      return false;
+    }
+    previous_slot = credential.slot_id;
+    credentials.push_back(std::move(credential));
+  }
+  SecureZeroMemory(previous_slot.data(), previous_slot.size());
+  return true;
+}
+
 bool read_runtime_input(HANDLE pipe, const RuntimeLaunchRequest& request,
                         std::vector<std::uint8_t>& workspace,
                         std::vector<std::uint8_t>& prompt) {
@@ -1609,6 +1813,57 @@ bool verified_bundle(const RuntimeLaunchRequest& request,
          text.find(expected_bundle) != std::string::npos;
 }
 
+bool verified_mcp_bundle(const McpLaunchRequest& request,
+                         const std::string& bundle_id,
+                         std::wstring& executable) {
+  const std::wstring wide_bundle(bundle_id.begin(), bundle_id.end());
+  const std::wstring root =
+      L"C:\\Program Files\\Ari Runtime Broker\\tool-bundles\\" +
+      wide_bundle;
+  const std::wstring manifest = root + L"\\bundle-manifest.json";
+  executable = root + L"\\bin\\mcp-server.exe";
+  unique_handle manifest_file(CreateFileW(
+      manifest.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  unique_handle executable_file(CreateFileW(
+      executable.c_str(), FILE_READ_ATTRIBUTES | FILE_EXECUTE, FILE_SHARE_READ,
+      nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!manifest_file || !executable_file) return false;
+  FILE_ATTRIBUTE_TAG_INFO manifest_tag{};
+  FILE_ATTRIBUTE_TAG_INFO executable_tag{};
+  if (!GetFileInformationByHandleEx(manifest_file.get(), FileAttributeTagInfo,
+                                    &manifest_tag, sizeof(manifest_tag)) ||
+      !GetFileInformationByHandleEx(executable_file.get(), FileAttributeTagInfo,
+                                    &executable_tag, sizeof(executable_tag)) ||
+      (manifest_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (executable_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(manifest_file.get(), &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 64 * 1024) {
+    return false;
+  }
+  std::vector<char> bytes(static_cast<std::size_t>(size.QuadPart));
+  DWORD read = 0;
+  if (!ReadFile(manifest_file.get(), bytes.data(),
+                static_cast<DWORD>(bytes.size()), &read, nullptr) ||
+      read != bytes.size()) {
+    SecureZeroMemory(bytes.data(), bytes.size());
+    return false;
+  }
+  const std::string text(bytes.data(), bytes.size());
+  SecureZeroMemory(bytes.data(), bytes.size());
+  const std::string expected_hash =
+      "\"manifestHash\":\"" + lower_hex(request.bundle_manifest_hash, 32) +
+      "\"";
+  const std::string expected_bundle =
+      "\"bundleId\":\"" + bundle_id + "\"";
+  return text.find(expected_hash) != std::string::npos &&
+         text.find(expected_bundle) != std::string::npos;
+}
+
 bool case_equal(std::wstring_view left, std::wstring_view right) {
   return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
                               right.data(), static_cast<int>(right.size()),
@@ -1735,6 +1990,90 @@ bool safe_user_environment(HANDLE token, std::vector<wchar_t>& result) {
   }
   result.push_back(L'\0');
   return !entries.empty();
+}
+
+bool append_mcp_credentials(std::vector<wchar_t>& environment,
+                            std::vector<mcp_credential>& credentials) {
+  std::vector<std::wstring> entries;
+  for (const wchar_t* cursor = environment.data();
+       cursor < environment.data() + environment.size() && *cursor != L'\0';) {
+    std::wstring entry(cursor);
+    cursor += entry.size() + 1;
+    entries.push_back(std::move(entry));
+  }
+  std::vector<std::wstring> credential_names;
+  const auto wipe_temporaries = [&]() {
+    for (auto& entry : entries) {
+      SecureZeroMemory(entry.data(), entry.size() * sizeof(wchar_t));
+    }
+    for (auto& name : credential_names) {
+      SecureZeroMemory(name.data(), name.size() * sizeof(wchar_t));
+    }
+  };
+  for (auto& credential : credentials) {
+    if (credential.value.empty() ||
+        std::find(credential.value.begin(), credential.value.end(), 0) !=
+            credential.value.end()) {
+      wipe_temporaries();
+      return false;
+    }
+    std::wstring name = L"ARI_MCP_CREDENTIAL_";
+    for (unsigned char value : credential.slot_id) {
+      if (value >= 'a' && value <= 'z') {
+        name.push_back(static_cast<wchar_t>(value - 'a' + 'A'));
+      } else if ((value >= 'A' && value <= 'Z') ||
+                 (value >= '0' && value <= '9')) {
+        name.push_back(static_cast<wchar_t>(value));
+      } else {
+        name.push_back(L'_');
+      }
+    }
+    if (std::find(credential_names.begin(), credential_names.end(), name) !=
+        credential_names.end()) {
+      SecureZeroMemory(name.data(), name.size() * sizeof(wchar_t));
+      wipe_temporaries();
+      return false;
+    }
+    const int required = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        reinterpret_cast<const char*>(credential.value.data()),
+        static_cast<int>(credential.value.size()), nullptr, 0);
+    if (required <= 0 || required > 64 * 1024) {
+      SecureZeroMemory(name.data(), name.size() * sizeof(wchar_t));
+      wipe_temporaries();
+      return false;
+    }
+    std::wstring value(static_cast<std::size_t>(required), L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(credential.value.data()),
+            static_cast<int>(credential.value.size()), value.data(),
+            required) != required) {
+      SecureZeroMemory(name.data(), name.size() * sizeof(wchar_t));
+      SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+      wipe_temporaries();
+      return false;
+    }
+    credential_names.push_back(name);
+    entries.push_back(name + L"=" + value);
+    SecureZeroMemory(name.data(), name.size() * sizeof(wchar_t));
+    SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const std::wstring& left, const std::wstring& right) {
+              return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1,
+                                          TRUE) == CSTR_LESS_THAN;
+            });
+  SecureZeroMemory(environment.data(),
+                   environment.size() * sizeof(wchar_t));
+  environment.clear();
+  for (const auto& entry : entries) {
+    environment.insert(environment.end(), entry.begin(), entry.end());
+    environment.push_back(L'\0');
+  }
+  environment.push_back(L'\0');
+  wipe_temporaries();
+  return true;
 }
 
 std::wstring runtime_reasoning(std::uint32_t value) {
@@ -1889,6 +2228,319 @@ bool read_runtime_exit_ack(
   SecureZeroMemory(payload.data(), payload.size());
   if (!payload_valid) SetLastError(ERROR_INVALID_DATA);
   return payload_valid;
+}
+
+bool write_mcp_frame(HANDLE pipe, std::mutex& write_mutex,
+                     const McpLaunchRequest& request, std::uint8_t kind,
+                     std::uint32_t sequence, const std::uint8_t* payload,
+                     std::uint32_t payload_bytes) {
+  if (payload_bytes > kMaximumMcpFrameBytes ||
+      (payload_bytes != 0 && payload == nullptr)) {
+    return false;
+  }
+  std::array<std::uint8_t, kMcpDataHeaderBytes> header{};
+  std::memcpy(header.data(), "AMCP", 4);
+  header[4] = 1;
+  header[5] = kind;
+  write_big_endian_u32(header.data() + 8, sequence);
+  write_big_endian_u32(header.data() + 12, payload_bytes);
+  std::memcpy(header.data() + 16, request.launch_binding_hash, 32);
+  std::scoped_lock lock(write_mutex);
+  const bool written =
+      write_exact(pipe, header.data(), static_cast<DWORD>(header.size())) &&
+      (payload_bytes == 0 || write_exact(pipe, payload, payload_bytes));
+  SecureZeroMemory(header.data(), header.size());
+  return written;
+}
+
+void pump_mcp_output(HANDLE source, HANDLE destination,
+                     std::mutex& write_mutex,
+                     const McpLaunchRequest& request,
+                     std::uint8_t data_kind, std::uint8_t close_kind,
+                     std::atomic_bool& channel_alive) {
+  std::array<std::uint8_t, 8192> buffer{};
+  std::uint32_t sequence = 0;
+  while (channel_alive.load()) {
+    DWORD read = 0;
+    if (!ReadFile(source, buffer.data(), static_cast<DWORD>(buffer.size()),
+                  &read, nullptr)) {
+      if (GetLastError() == ERROR_BROKEN_PIPE) break;
+      channel_alive.store(false);
+      break;
+    }
+    if (read == 0) break;
+    if (!write_mcp_frame(destination, write_mutex, request, data_kind,
+                         sequence++, buffer.data(), read)) {
+      channel_alive.store(false);
+      break;
+    }
+    SecureZeroMemory(buffer.data(), read);
+  }
+  SecureZeroMemory(buffer.data(), buffer.size());
+  if (channel_alive.load() &&
+      !write_mcp_frame(destination, write_mutex, request, close_kind,
+                       sequence, nullptr, 0)) {
+    channel_alive.store(false);
+  }
+}
+
+bool read_mcp_exit_ack(
+    HANDLE pipe, const McpLaunchRequest& request,
+    const std::array<std::uint8_t, 32>& controller_id) {
+  std::vector<std::uint8_t> payload;
+  const bool read = read_mcp_frame(pipe, request, 13, 0, 32, payload);
+  const bool valid =
+      read && payload.size() == controller_id.size() &&
+      equal_capability(payload.data(), controller_id.data(),
+                       controller_id.size());
+  SecureZeroMemory(payload.data(), payload.size());
+  return valid;
+}
+
+bool execute_mcp_runtime(HANDLE pipe, HANDLE restricted_user_token,
+                         const McpLaunchRequest& request,
+                         const std::string& bundle_id,
+                         std::vector<std::uint8_t>& workspace_bytes,
+                         std::vector<mcp_credential>& credentials,
+                         std::uint32_t& failure_stage,
+                         DWORD& failure_win32) {
+  failure_stage = 121;
+  failure_win32 = 0;
+  std::wstring executable;
+  std::wstring workspace;
+  if (!verified_mcp_bundle(request, bundle_id, executable) ||
+      (request.workspace_access == 1
+           ? !canonical_workspace(workspace_bytes, workspace)
+           : !token_profile_path(restricted_user_token, workspace))) {
+    return false;
+  }
+  failure_stage = 122;
+  unique_handle job;
+  if (!create_kill_on_close_job(job)) return false;
+  SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE stdin_read_raw = nullptr;
+  HANDLE stdin_write_raw = nullptr;
+  HANDLE stdout_read_raw = nullptr;
+  HANDLE stdout_write_raw = nullptr;
+  HANDLE stderr_read_raw = nullptr;
+  HANDLE stderr_write_raw = nullptr;
+  if (!CreatePipe(&stdin_read_raw, &stdin_write_raw, &inheritable, 0) ||
+      !CreatePipe(&stdout_read_raw, &stdout_write_raw, &inheritable, 0) ||
+      !CreatePipe(&stderr_read_raw, &stderr_write_raw, &inheritable, 0)) {
+    return false;
+  }
+  unique_handle stdin_read(stdin_read_raw);
+  unique_handle stdin_write(stdin_write_raw);
+  unique_handle stdout_read(stdout_read_raw);
+  unique_handle stdout_write(stdout_write_raw);
+  unique_handle stderr_read(stderr_read_raw);
+  unique_handle stderr_write(stderr_write_raw);
+  if (!SetHandleInformation(stdin_write.get(), HANDLE_FLAG_INHERIT, 0) ||
+      !SetHandleInformation(stdout_read.get(), HANDLE_FLAG_INHERIT, 0) ||
+      !SetHandleInformation(stderr_read.get(), HANDLE_FLAG_INHERIT, 0)) {
+    return false;
+  }
+  failure_stage = 123;
+  attribute_list attributes(2);
+  if (!attributes) return false;
+  HANDLE jobs[] = {job.get()};
+  std::array<HANDLE, 3> inherited{
+      stdin_read.get(), stdout_write.get(), stderr_write.get()};
+  if (!UpdateProcThreadAttribute(attributes.get(), 0,
+                                 PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs,
+                                 sizeof(jobs), nullptr, nullptr) ||
+      !UpdateProcThreadAttribute(
+          attributes.get(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+          inherited.data(), sizeof(HANDLE) * inherited.size(), nullptr,
+          nullptr)) {
+    return false;
+  }
+  failure_stage = 124;
+  std::vector<wchar_t> environment;
+  if (!safe_user_environment(restricted_user_token, environment) ||
+      !append_mcp_credentials(environment, credentials)) {
+    return false;
+  }
+  std::wstring command = L"\"" + executable + L"\"";
+  std::vector<wchar_t> mutable_command(command.begin(), command.end());
+  mutable_command.push_back(L'\0');
+  SecureZeroMemory(command.data(), command.size() * sizeof(wchar_t));
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdInput = stdin_read.get();
+  startup.StartupInfo.hStdOutput = stdout_write.get();
+  startup.StartupInfo.hStdError = stderr_write.get();
+  startup.lpAttributeList = attributes.get();
+  PROCESS_INFORMATION child{};
+  const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                      CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+  failure_stage = 125;
+  const BOOL created = CreateProcessAsUserW(
+      restricted_user_token, executable.c_str(), mutable_command.data(),
+      nullptr, nullptr, TRUE, flags, environment.data(), workspace.c_str(),
+      &startup.StartupInfo, &child);
+  const DWORD creation_error = created ? 0 : GetLastError();
+  SecureZeroMemory(mutable_command.data(),
+                   mutable_command.size() * sizeof(wchar_t));
+  SecureZeroMemory(environment.data(),
+                   environment.size() * sizeof(wchar_t));
+  SecureZeroMemory(workspace_bytes.data(), workspace_bytes.size());
+  workspace_bytes.clear();
+  for (auto& credential : credentials) {
+    SecureZeroMemory(credential.value.data(), credential.value.size());
+    SecureZeroMemory(credential.slot_id.data(), credential.slot_id.size());
+  }
+  credentials.clear();
+  if (!created) {
+    failure_win32 = creation_error;
+    return false;
+  }
+  failure_stage = 126;
+  unique_handle child_process(child.hProcess);
+  unique_handle child_thread(child.hThread);
+  stdin_read.reset();
+  stdout_write.reset();
+  stderr_write.reset();
+  std::uint64_t child_creation_time = 0;
+  if (child.dwProcessId == 0 ||
+      !process_creation_time(child_process.get(), child_creation_time)) {
+    failure_win32 = GetLastError();
+    TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    return false;
+  }
+  std::mutex write_mutex;
+  std::atomic_bool channel_alive{true};
+  std::array<std::uint8_t, 32> controller_id{};
+  std::array<std::uint8_t, 80> start_payload{};
+  if (!secure_random(controller_id.data(), controller_id.size())) {
+    TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    return false;
+  }
+  std::memcpy(start_payload.data(), &child.dwProcessId, sizeof(child.dwProcessId));
+  std::memcpy(start_payload.data() + 8, &child_creation_time,
+              sizeof(child_creation_time));
+  std::memcpy(start_payload.data() + 16, controller_id.data(),
+              controller_id.size());
+  if (!write_mcp_frame(pipe, write_mutex, request, 9, 0,
+                       start_payload.data(),
+                       static_cast<std::uint32_t>(start_payload.size())) ||
+      ResumeThread(child_thread.get()) == static_cast<DWORD>(-1)) {
+    SecureZeroMemory(start_payload.data(), start_payload.size());
+    TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    wait_for_job_empty(job.get());
+    SecureZeroMemory(controller_id.data(), controller_id.size());
+    return false;
+  }
+  SecureZeroMemory(start_payload.data(), start_payload.size());
+  child_thread.reset();
+  std::thread stdout_thread(pump_mcp_output, stdout_read.get(), pipe,
+                            std::ref(write_mutex), std::cref(request),
+                            static_cast<std::uint8_t>(5),
+                            static_cast<std::uint8_t>(6),
+                            std::ref(channel_alive));
+  std::thread stderr_thread(pump_mcp_output, stderr_read.get(), pipe,
+                            std::ref(write_mutex), std::cref(request),
+                            static_cast<std::uint8_t>(7),
+                            static_cast<std::uint8_t>(8),
+                            std::ref(channel_alive));
+  bool terminated_by_broker = false;
+  bool stdin_closed = false;
+  std::uint32_t stdin_sequence = 0;
+  const ULONGLONG deadline = GetTickCount64() + kRuntimeTimeoutMs;
+  while (!terminated_by_broker &&
+         WaitForSingleObject(child_process.get(), 25) == WAIT_TIMEOUT) {
+    DWORD available = 0;
+    if (!channel_alive.load() ||
+        !PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) ||
+        GetTickCount64() >= deadline ||
+        (g_stop_event &&
+         WaitForSingleObject(g_stop_event.get(), 0) == WAIT_OBJECT_0)) {
+      terminated_by_broker = true;
+      channel_alive.store(false);
+      TerminateJobObject(job.get(), kMcpTerminateExitCode);
+      break;
+    }
+    if (available < kMcpDataHeaderBytes) continue;
+    std::array<std::uint8_t, kMcpDataHeaderBytes> header{};
+    if (!read_exact(pipe, header.data(), static_cast<DWORD>(header.size()))) {
+      channel_alive.store(false);
+      terminated_by_broker = true;
+      TerminateJobObject(job.get(), kMcpTerminateExitCode);
+      break;
+    }
+    const std::uint8_t kind = header[5];
+    const std::uint32_t sequence = read_big_endian_u32(header.data() + 8);
+    const std::uint32_t payload_bytes = read_big_endian_u32(header.data() + 12);
+    const bool header_valid =
+        std::memcmp(header.data(), "AMCP", 4) == 0 && header[4] == 1 &&
+        header[6] == 0 && header[7] == 0 &&
+        payload_bytes <= kMaximumMcpFrameBytes &&
+        equal_capability(header.data() + 16, request.launch_binding_hash, 32);
+    SecureZeroMemory(header.data(), header.size());
+    if (!header_valid) {
+      channel_alive.store(false);
+      terminated_by_broker = true;
+      TerminateJobObject(job.get(), kMcpTerminateExitCode);
+      break;
+    }
+    std::vector<std::uint8_t> payload(payload_bytes);
+    const bool payload_read =
+        payload_bytes == 0 ||
+        read_exact(pipe, payload.data(), payload_bytes);
+    bool accepted = false;
+    if (payload_read && kind == 3 && !stdin_closed &&
+        sequence == stdin_sequence && payload_bytes > 0) {
+      DWORD written = 0;
+      accepted = WriteFile(stdin_write.get(), payload.data(), payload_bytes,
+                           &written, nullptr) && written == payload_bytes;
+      if (accepted) ++stdin_sequence;
+    } else if (payload_read && kind == 4 && !stdin_closed &&
+               sequence == stdin_sequence && payload_bytes == 0) {
+      stdin_write.reset();
+      stdin_closed = true;
+      accepted = true;
+    } else if (payload_read && kind == 11 && sequence == 0 &&
+               payload_bytes == 0) {
+      accepted = true;
+      terminated_by_broker = true;
+      TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    }
+    SecureZeroMemory(payload.data(), payload.size());
+    if (!accepted) {
+      channel_alive.store(false);
+      terminated_by_broker = true;
+      TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    }
+  }
+  stdin_write.reset();
+  WaitForSingleObject(child_process.get(), kIoTimeoutMs);
+  DWORD exit_code = kMcpTerminateExitCode;
+  GetExitCodeProcess(child_process.get(), &exit_code);
+  stdout_thread.join();
+  stderr_thread.join();
+  if (!wait_for_job_empty(job.get())) {
+    terminated_by_broker = true;
+    TerminateJobObject(job.get(), kMcpTerminateExitCode);
+    wait_for_job_empty(job.get());
+  }
+  if (!channel_alive.load()) {
+    SecureZeroMemory(controller_id.data(), controller_id.size());
+    return false;
+  }
+  std::array<std::uint8_t, 8> exit_payload{};
+  std::memcpy(exit_payload.data(), &exit_code, sizeof(exit_code));
+  const std::uint32_t terminated = terminated_by_broker ? 1u : 0u;
+  std::memcpy(exit_payload.data() + 4, &terminated, sizeof(terminated));
+  const bool exit_written = write_mcp_frame(
+      pipe, write_mutex, request, 10, 0, exit_payload.data(),
+      static_cast<std::uint32_t>(exit_payload.size()));
+  SecureZeroMemory(exit_payload.data(), exit_payload.size());
+  const bool acknowledged =
+      exit_written && read_mcp_exit_ack(pipe, request, controller_id);
+  SecureZeroMemory(controller_id.data(), controller_id.size());
+  if (!acknowledged) failure_win32 = GetLastError();
+  return acknowledged;
 }
 
 bool execute_codex_runtime(HANDLE pipe, HANDLE restricted_user_token,
@@ -2758,10 +3410,11 @@ bool serve_one(HANDLE pipe) {
   const bool probe = request == kProbeRequest;
   const bool runtime = request == kRunCodexRequest;
   const bool terminal = request == kRunTerminalRequest;
+  const bool mcp = request == kRunMcpRequest;
   bool known_controller_operation = false;
   const controller_operation operation =
       operation_for_request(request, known_controller_operation);
-  if (!probe && !runtime && !terminal &&
+  if (!probe && !runtime && !terminal && !mcp &&
       !known_controller_operation) {
     report_runtime_failure(81, 0);
     SecureZeroMemory(request.data(), request.size());
@@ -2794,11 +3447,11 @@ bool serve_one(HANDLE pipe) {
     return false;
   }
   if (!authenticated) {
-    if (runtime || terminal) {
+    if (runtime || terminal || mcp) {
       report_runtime_failure(82, failure_stage);
     }
     SecureZeroMemory(request.data(), request.size());
-    if (runtime || terminal) return false;
+    if (runtime || terminal || mcp) return false;
     if (probe) {
       ProbeReceipt denied = probe_receipt(
           verified_flags, GetCurrentProcessId(), client_process_id,
@@ -2878,6 +3531,54 @@ bool serve_one(HANDLE pipe) {
     SecureZeroMemory(prompt.data(), prompt.size());
     SecureZeroMemory(bundle_id.data(), bundle_id.size());
     SecureZeroMemory(model.data(), model.size());
+    SecureZeroMemory(&launch, sizeof(launch));
+    return accepted;
+  }
+  if (mcp) {
+    SecureZeroMemory(request.data(), request.size());
+    McpLaunchRequest launch{};
+    std::vector<std::uint8_t> workspace;
+    std::vector<mcp_credential> credentials;
+    std::string bundle_id;
+    std::uint32_t mcp_failure_stage = 120;
+    DWORD mcp_failure_win32 = 0;
+    bool binding_available = false;
+    bool accepted = false;
+    if (read_exact(pipe, &launch, static_cast<DWORD>(sizeof(launch)))) {
+      binding_available =
+          std::memcmp(launch.magic, "ARIMCP1\0", sizeof(launch.magic)) == 0 &&
+          launch.version == 1 &&
+          !bytes_zero(launch.launch_binding_hash, 32);
+      mcp_failure_stage = 121;
+      if (mcp_request_valid(launch, bundle_id)) {
+        mcp_failure_stage = 122;
+        if (read_mcp_launch_material(pipe, launch, workspace, credentials)) {
+          accepted = execute_mcp_runtime(
+              pipe, restricted_client_token.get(), launch, bundle_id,
+              workspace, credentials, mcp_failure_stage,
+              mcp_failure_win32);
+        }
+      }
+    }
+    if (!accepted && binding_available) {
+      std::array<std::uint8_t, 8> failure_payload{};
+      std::memcpy(failure_payload.data(), &mcp_failure_stage,
+                  sizeof(mcp_failure_stage));
+      std::memcpy(failure_payload.data() + 4, &mcp_failure_win32,
+                  sizeof(mcp_failure_win32));
+      std::mutex failure_write_mutex;
+      write_mcp_frame(pipe, failure_write_mutex, launch, 12, 0,
+                      failure_payload.data(),
+                      static_cast<std::uint32_t>(failure_payload.size()));
+      SecureZeroMemory(failure_payload.data(), failure_payload.size());
+    }
+    if (!accepted) report_runtime_failure(mcp_failure_stage, mcp_failure_win32);
+    SecureZeroMemory(workspace.data(), workspace.size());
+    for (auto& credential : credentials) {
+      SecureZeroMemory(credential.value.data(), credential.value.size());
+      SecureZeroMemory(credential.slot_id.data(), credential.slot_id.size());
+    }
+    SecureZeroMemory(bundle_id.data(), bundle_id.size());
     SecureZeroMemory(&launch, sizeof(launch));
     return accepted;
   }

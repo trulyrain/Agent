@@ -150,11 +150,16 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   invocation/attempt, command catalog, bundle, Tool/runtime/capability/policy revision,
   input·credential-slot-set·workspace·nonce hash/count만 봉인한다.
 - `AMCP` data frame은 방향·순서·크기·binding hash를 검증하고 소유 Buffer를 성공/실패
-  모두에서 zeroize한다. 실제 native Broker가 같은 protocol과 Job Object lifecycle을
-  구현하기 전에는 production registry에 stdio adapter를 주입하지 않고
-  `adapter_unavailable`로 fail closed한다.
+  모두에서 zeroize한다. native Broker와 opt-in production registry composition은
+  구현되었으며, exact catalog path/SHA-256과 immutable bundle 전체 검증 중 하나라도
+  실패하면 startup 또는 `adapter_unavailable`로 fail closed한다.
 - Tool Engine의 durable invocation provenance는 adapter와 supervisor까지 그대로 전달한다.
   supervisor는 probe/invoke를 구분하고 invoke에서 exact input hash/count, Attempt
   generation, policy와 Tool/runtime/capability revision을 다시 검사한다. Broker 전송용
   nonce와 workspace path는 단일 소비 객체가 소유하며 authenticated transport가 복사한
   직후 성공/실패와 관계없이 zeroize한다.
+- 실제 서비스는 `ARI2MCP10`만 MCP launch로 수용하며 restricted user token,
+  suspended start, protected `tool-bundles` entrypoint, handle allowlist와
+  kill-on-close Job Object를 적용한다. cancel, Host pipe loss, timeout, service stop에서
+  전체 Job을 종료한 후에만 channel을 닫는다. native 빌드는 통과했지만 관리자 설치가
+  승인되지 않아 실제 orphan-0 canary evidence는 아직 없다.

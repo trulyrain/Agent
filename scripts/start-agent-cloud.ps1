@@ -20,6 +20,12 @@ param(
 
     [switch]$EnableForgeGitPush,
 
+    [switch]$EnableManagedMcpStdio,
+
+    [string]$ManagedMcpCatalogPath = "",
+
+    [string]$ManagedMcpCatalogSha256 = "",
+
     [string]$RemoteHostname = ""
 )
 
@@ -333,7 +339,19 @@ $forgeRuntimeLaunchRequested =
     [bool]$EnableForgeRuntime -or
     $env:ARI_FORGE_RUNTIME_LAUNCH -eq "1" -or
     $forgeGitPushLaunchRequested
-if ($codexRuntimeLaunchRequested) {
+$managedMcpStdioLaunchRequested =
+    [bool]$EnableManagedMcpStdio -or
+    $env:ARI_MANAGED_MCP_STDIO_LAUNCH -eq "1"
+if ($managedMcpStdioLaunchRequested) {
+    if ([string]::IsNullOrWhiteSpace($ManagedMcpCatalogPath)) { $ManagedMcpCatalogPath = $env:ARI_MANAGED_MCP_COMMAND_CATALOG_PATH }
+    if ([string]::IsNullOrWhiteSpace($ManagedMcpCatalogSha256)) { $ManagedMcpCatalogSha256 = $env:ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256 }
+    if ([string]::IsNullOrWhiteSpace($ManagedMcpCatalogPath) -or $ManagedMcpCatalogSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+        throw "Managed MCP stdio requires an exact protected catalog path and SHA-256."
+    }
+    $ManagedMcpCatalogPath = [System.IO.Path]::GetFullPath($ManagedMcpCatalogPath)
+    $ManagedMcpCatalogSha256 = $ManagedMcpCatalogSha256.ToLowerInvariant()
+}
+if ($codexRuntimeLaunchRequested -or $managedMcpStdioLaunchRequested) {
     Assert-RuntimeBrokerWorkspaceAcl -WorkspaceRoot $workspaceRoot
 }
 $gitExecutable = $null
@@ -377,7 +395,10 @@ $managedEnvironment = @(
     "ARI_FORGE_RUNTIME_LAUNCH",
     "ARI_FORGE_GIT_PUSH_LAUNCH",
     "ARI_GIT_EXECUTABLE",
-    "ARI_GIT_EXECUTABLE_SHA256"
+    "ARI_GIT_EXECUTABLE_SHA256",
+    "ARI_MANAGED_MCP_STDIO_LAUNCH",
+    "ARI_MANAGED_MCP_COMMAND_CATALOG_PATH",
+    "ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256"
 )
 $previousEnvironment = @{}
 foreach ($name in $managedEnvironment) {
@@ -448,6 +469,9 @@ try {
     $env:ARI_FORGE_GIT_PUSH_LAUNCH = if ($forgeGitPushLaunchRequested) { "1" } else { "0" }
     $env:ARI_GIT_EXECUTABLE = if ($gitExecutable) { $gitExecutable } else { "" }
     $env:ARI_GIT_EXECUTABLE_SHA256 = if ($gitExecutableSha256) { $gitExecutableSha256 } else { "" }
+    $env:ARI_MANAGED_MCP_STDIO_LAUNCH = if ($managedMcpStdioLaunchRequested) { "1" } else { "0" }
+    $env:ARI_MANAGED_MCP_COMMAND_CATALOG_PATH = if ($managedMcpStdioLaunchRequested) { $ManagedMcpCatalogPath } else { "" }
+    $env:ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256 = if ($managedMcpStdioLaunchRequested) { $ManagedMcpCatalogSha256 } else { "" }
 
     & npm.cmd run build:agent-host
     if ($LASTEXITCODE -ne 0) {
