@@ -65,3 +65,7 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - 현재 application composition에는 supervisor를 주입하지 않았다. 따라서 이 변경은
   안전한 native 구현 계약과 synthetic evidence이며, Windows service Job Object의 실제
   MCP process cancel/Host crash/orphan-0 canary 전에는 MCP stdio 운영 완료가 아니다.
+- durable Tool invocation의 Run/Task/Attempt provenance와 input hash/count를 adapter에
+  전달하고 process open 직전 runtime/capability/policy revision drift를 재검증한다.
+  probe/invoke별 Broker launch plan과 workspace resolver 경계를 추가했지만 native
+  transport 구현과 production composition은 여전히 fail-closed 상태다.

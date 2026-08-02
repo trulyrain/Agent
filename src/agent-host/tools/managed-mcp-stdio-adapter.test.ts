@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { canonicalJson, payloadHash } from "../canonical";
 import { ManagedMcpStdioAdapter, type ManagedMcpStdioSession } from "./managed-mcp-stdio-adapter";
 import { encodeManagedMcpStdioMessage, ManagedMcpStdioDecoder, ManagedMcpStdioProtocolError } from "./managed-mcp-stdio-framing";
 import { ManagedToolCommandCatalog } from "./managed-tool-command-catalog";
+import type { ManagedToolInvocation } from "./managed-tool-invocation-protocol";
 import type { ManagedToolRuntime } from "./managed-tool-runtime-protocol";
 
 describe("AC-09 MCP stdio server-owned boundary", () => {
@@ -29,7 +31,7 @@ describe("AC-09 MCP stdio server-owned boundary", () => {
     const session = scriptedSession();
     const supervisor = { open: vi.fn(async () => session) };
     const adapter = new ManagedMcpStdioAdapter(catalog(), supervisor);
-    const result = await adapter.invoke({ runtime: runtime(), operation: "docs.search", arguments: { query: "Cesium" }, credentials: new Map(), signal: new AbortController().signal });
+    const result = await adapter.invoke({ runtime: runtime(), invocation: invocation({ query: "Cesium" }), operation: "docs.search", arguments: { query: "Cesium" }, credentials: new Map(), signal: new AbortController().signal });
     expect(JSON.parse(Buffer.from(result.output).toString("utf8"))).toMatchObject({ content: [{ text: "safe" }] });
     expect(session.methods).toEqual(["initialize", "notifications/initialized", "tools/call"]);
     expect(session.close).toHaveBeenCalledTimes(1);
@@ -39,18 +41,25 @@ describe("AC-09 MCP stdio server-owned boundary", () => {
   it("accepts bounded server notifications but rejects unsupported server requests", async () => {
     const session = scriptedSession({ notificationBeforeToolResult: true });
     const adapter = new ManagedMcpStdioAdapter(catalog(), { open: async () => session });
-    await expect(adapter.invoke({ runtime: runtime(), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).resolves.toMatchObject({ mediaType: "application/json" });
+    await expect(adapter.invoke({ runtime: runtime(), invocation: invocation({}), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).resolves.toMatchObject({ mediaType: "application/json" });
 
     const requesting = scriptedSession({ requestBeforeToolResult: true });
     const rejecting = new ManagedMcpStdioAdapter(catalog(), { open: async () => requesting });
-    await expect(rejecting.invoke({ runtime: runtime(), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/sequence/iu);
+    await expect(rejecting.invoke({ runtime: runtime(), invocation: invocation({}), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/sequence/iu);
     expect(requesting.close).toHaveBeenCalledTimes(1);
   });
 
   it("fails closed for an unregistered command reference before process open", async () => {
     const supervisor = { open: vi.fn() };
     const adapter = new ManagedMcpStdioAdapter(catalog(), supervisor);
-    await expect(adapter.invoke({ runtime: { ...runtime(), commandRef: "server-command:mcp:other" }, operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/not registered/iu);
+    await expect(adapter.invoke({ runtime: { ...runtime(), commandRef: "server-command:mcp:other" }, invocation: invocation({}), operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/not registered/iu);
+    expect(supervisor.open).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when durable invocation provenance drifts before process open", async () => {
+    const supervisor = { open: vi.fn() };
+    const adapter = new ManagedMcpStdioAdapter(catalog(), supervisor);
+    await expect(adapter.invoke({ runtime: runtime(), invocation: { ...invocation({}), runtimeRevision: 2 }, operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/provenance drifted/iu);
     expect(supervisor.open).not.toHaveBeenCalled();
   });
 });
@@ -79,3 +88,4 @@ function scriptedSession(options: { notificationBeforeToolResult?: boolean; requ
 
 function catalog() { return new ManagedToolCommandCatalog({ schemaVersion: 1, catalogId: "catalog:mcp", revision: 1, commands: [{ commandRef: "server-command:mcp:docs", bundleId: "mcp-docs-1.0.0-win32-x64", bundleManifestHash: "a".repeat(64), protocolVersion: "2025-06-18", enabled: true }], updatedAt: "2026-08-02T10:00:00.000Z" }); }
 function runtime(): ManagedToolRuntime { return { toolId: "mcp:docs", capabilityRegistryRevision: 1, configurationRevision: 1, runtimeRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], workspaceAccess: "none", approvalPolicy: "risk-gated", enabled: true, state: "ready", stateCode: "ready", dispatchReady: true, createdAt: "2026-08-02T10:00:00.000Z", updatedAt: "2026-08-02T10:00:00.000Z" }; }
+function invocation(argumentsValue: Readonly<Record<string, unknown>>): ManagedToolInvocation { return { schemaVersion: 1, invocationId: "invocation:stdio", version: 2, toolId: "mcp:docs", configurationRevision: 1, runtimeRevision: 1, capabilityRegistryRevision: 1, provenance: { projectId: "project:1", threadId: "thread:1", runId: "run:1", taskId: "task:1", attemptId: "attempt:1", attemptGeneration: 1, packageDigestSha256: "a".repeat(64), policyHashSha256: "b".repeat(64) }, operation: "docs.search", inputHashSha256: payloadHash(argumentsValue), inputByteCount: Buffer.byteLength(canonicalJson(argumentsValue), "utf8"), risk: "R1", approvalRequired: false, state: "running", createdAt: "2026-08-02T10:00:00.000Z", updatedAt: "2026-08-02T10:00:00.000Z" }; }

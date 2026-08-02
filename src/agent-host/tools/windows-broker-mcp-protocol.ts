@@ -17,6 +17,7 @@ const commandRefSchema = z.string().regex(/^server-command:mcp:[a-z0-9][a-z0-9:-
 const windowsBrokerMcpLaunchPayloadSchema = z.object({
   schemaVersion: z.literal(1),
   protocolVersion: z.literal(WINDOWS_BROKER_MCP_PROTOCOL_VERSION),
+  purpose: z.enum(["probe", "invoke"]),
   invocationId: idSchema,
   attemptGeneration: z.number().int().positive().max(0x7fff_ffff),
   commandRef: commandRefSchema,
@@ -287,6 +288,7 @@ function mcpLaunchPayload(value: WindowsBrokerMcpLaunchBinding): WindowsBrokerMc
   return {
     schemaVersion: value.schemaVersion,
     protocolVersion: value.protocolVersion,
+    purpose: value.purpose,
     invocationId: value.invocationId,
     attemptGeneration: value.attemptGeneration,
     commandRef: value.commandRef,

@@ -145,3 +145,8 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   모두에서 zeroize한다. 실제 native Broker가 같은 protocol과 Job Object lifecycle을
   구현하기 전에는 production registry에 stdio adapter를 주입하지 않고
   `adapter_unavailable`로 fail closed한다.
+- Tool Engine의 durable invocation provenance는 adapter와 supervisor까지 그대로 전달한다.
+  supervisor는 probe/invoke를 구분하고 invoke에서 exact input hash/count, Attempt
+  generation, policy와 Tool/runtime/capability revision을 다시 검사한다. Broker 전송용
+  nonce와 workspace path는 단일 소비 객체가 소유하며 authenticated transport가 복사한
+  직후 성공/실패와 관계없이 zeroize한다.

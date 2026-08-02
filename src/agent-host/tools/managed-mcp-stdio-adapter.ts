@@ -1,7 +1,9 @@
 import { z } from "zod";
 
+import { canonicalJson, payloadHash } from "../canonical";
 import type { ManagedToolAdapter, ManagedToolInvocationResult } from "./managed-tool-adapter";
 import type { ManagedToolCommand, ManagedToolCommandCatalog } from "./managed-tool-command-catalog";
+import type { ManagedToolInvocation } from "./managed-tool-invocation-protocol";
 import { encodeManagedMcpStdioMessage, ManagedMcpStdioDecoder } from "./managed-mcp-stdio-framing";
 import type { ManagedToolRuntime } from "./managed-tool-runtime-protocol";
 
@@ -31,6 +33,9 @@ export interface ManagedMcpStdioSession {
 export interface ManagedMcpStdioSupervisor {
   open(input: {
     command: ManagedToolCommand;
+    runtime: ManagedToolRuntime;
+    purpose: "probe" | "invoke";
+    invocation?: ManagedToolInvocation;
     credentials: ReadonlyMap<string, Uint8Array>;
     signal: AbortSignal;
   }): Promise<ManagedMcpStdioSession>;
@@ -41,7 +46,7 @@ export class ManagedMcpStdioAdapter implements ManagedToolAdapter {
 
   async probe(input: Parameters<ManagedToolAdapter["probe"]>[0]) {
     try {
-      await this.run(input.runtime, input.credentials, input.signal);
+      await this.run(input.runtime, input.credentials, input.signal, undefined, undefined);
       return { ok: true as const, code: "probe_succeeded" as const };
     } catch {
       return { ok: false as const, code: "probe_failed" as const };
@@ -49,15 +54,17 @@ export class ManagedMcpStdioAdapter implements ManagedToolAdapter {
   }
 
   async invoke(input: Parameters<ManagedToolAdapter["invoke"]>[0]): Promise<ManagedToolInvocationResult> {
-    const result = await this.run(input.runtime, input.credentials, input.signal, { name: input.operation, arguments: input.arguments });
+    const result = await this.run(input.runtime, input.credentials, input.signal, input.invocation, { name: input.operation, arguments: input.arguments });
     return { mediaType: "application/json", output: Buffer.from(JSON.stringify(result ?? null), "utf8"), usage: { source: "unavailable" } };
   }
 
-  private async run(runtime: ManagedToolRuntime, credentials: ReadonlyMap<string, Uint8Array>, signal: AbortSignal, toolCall?: { name: string; arguments: Readonly<Record<string, unknown>> }) {
+  private async run(runtime: ManagedToolRuntime, credentials: ReadonlyMap<string, Uint8Array>, signal: AbortSignal, invocation?: ManagedToolInvocation, toolCall?: { name: string; arguments: Readonly<Record<string, unknown>> }) {
     if (runtime.adapterKind !== "mcp-stdio" || !runtime.commandRef) throw new Error("Managed MCP stdio adapter mismatch.");
     const command = this.catalog.resolve(runtime.commandRef);
     if (!command) throw new Error("Managed MCP stdio command is not registered on this server.");
-    const session = await this.supervisor.open({ command, credentials, signal });
+    if (toolCall && !invocation) throw new Error("Managed MCP stdio invocation provenance is missing.");
+    if (toolCall && invocation) assertInvocationBinding(runtime, invocation, toolCall);
+    const session = await this.supervisor.open({ command, runtime, purpose: toolCall ? "invoke" : "probe", invocation, credentials, signal });
     const decoder = new ManagedMcpStdioDecoder();
     try {
       const initialized = await request(session, decoder, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: command.protocolVersion, capabilities: {}, clientInfo: { name: "ari-agent-host", version: "0.1.0" } } }, 1);
@@ -69,6 +76,22 @@ export class ManagedMcpStdioAdapter implements ManagedToolAdapter {
       decoder.dispose();
       await session.close();
     }
+  }
+}
+
+function assertInvocationBinding(runtime: ManagedToolRuntime, invocation: ManagedToolInvocation, toolCall: { name: string; arguments: Readonly<Record<string, unknown>> }) {
+  const serialized = canonicalJson(toolCall.arguments);
+  if (
+    invocation.state !== "running" ||
+    invocation.toolId !== runtime.toolId ||
+    invocation.configurationRevision !== runtime.configurationRevision ||
+    invocation.runtimeRevision !== runtime.runtimeRevision ||
+    invocation.capabilityRegistryRevision !== runtime.capabilityRegistryRevision ||
+    invocation.operation !== toolCall.name ||
+    invocation.inputHashSha256 !== payloadHash(toolCall.arguments) ||
+    invocation.inputByteCount !== Buffer.byteLength(serialized, "utf8")
+  ) {
+    throw new Error("Managed MCP stdio invocation provenance drifted before process open.");
   }
 }
 

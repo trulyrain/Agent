@@ -113,7 +113,7 @@ export class ManagedToolEngine {
     this.active.set(input.invocationId, controller);
     const timer = setTimeout(() => controller.abort(), Math.min(INVOCATION_TIMEOUT_MS, this.options.invocationTimeoutMs ?? INVOCATION_TIMEOUT_MS));
     try {
-      const result = await adapter.invoke({ runtime, operation: current.operation, arguments: input.arguments, credentials, signal: controller.signal });
+      const result = await adapter.invoke({ runtime, invocation: started, operation: current.operation, arguments: input.arguments, credentials, signal: controller.signal });
       if (result.output.byteLength > MAX_OUTPUT_BYTES) throw new InvalidToolOutputError();
       const decoded = new TextDecoder("utf-8", { fatal: true }).decode(result.output);
       const safe = redactText(decoded, buffers.map((item) => item.toString("utf8")));

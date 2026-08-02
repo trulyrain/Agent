@@ -1,4 +1,5 @@
 import type { ManagedToolRuntime } from "./managed-tool-runtime-protocol";
+import type { ManagedToolInvocation } from "./managed-tool-invocation-protocol";
 
 export type ManagedToolProbeResult = {
   ok: boolean;
@@ -19,6 +20,7 @@ export interface ManagedToolAdapter {
   }): Promise<ManagedToolProbeResult>;
   invoke(input: {
     runtime: ManagedToolRuntime;
+    invocation: ManagedToolInvocation;
     operation: string;
     arguments: Readonly<Record<string, unknown>>;
     credentials: ReadonlyMap<string, Uint8Array>;

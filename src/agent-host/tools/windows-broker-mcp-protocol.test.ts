@@ -71,6 +71,7 @@ function payload() {
   return {
     schemaVersion: 1 as const,
     protocolVersion: 1 as const,
+    purpose: "invoke" as const,
     invocationId: "tool-invocation:01",
     attemptGeneration: 1,
     commandRef: "server-command:mcp:docs",
