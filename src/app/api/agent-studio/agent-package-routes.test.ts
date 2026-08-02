@@ -13,6 +13,16 @@ vi.mock("@/server/agent-studio/bundle-store", () => ({
   createAgentPackageBundleStore: () => packageStore,
 }));
 
+vi.mock("@/server/agent-studio/review-policy", async () => {
+  const { LOCAL_AGENT_PACKAGE_REVIEW_POLICY } = await import("@/core/agent-package");
+  return {
+    resolveAgentPackageReviewPolicy: vi.fn(async () => ({
+      ...LOCAL_AGENT_PACKAGE_REVIEW_POLICY,
+      registeredToolIds: ["web-search", "mcp:docs"],
+    })),
+  };
+});
+
 import { POST as reviewPackage } from "./packages/review/route";
 import { POST as stagePackage } from "./packages/stage/route";
 import { POST as preparePackage } from "./packages/prepare/route";
@@ -142,6 +152,7 @@ describe("AC-08D Agent Studio package preparation", () => {
       roles: ["researcher"],
       instructions: "Use first-party sources.",
       webSearch: true,
+      requestedTools: ["mcp:docs"],
       workspaceAccess: "read",
       concurrency: 3,
       timeoutMs: 900_000,
@@ -156,12 +167,11 @@ describe("AC-08D Agent Studio package preparation", () => {
       timeoutMs: 900_000,
       retryLimit: 2,
       budgetUsd: 4.25,
+      requestedTools: ["web-search", "mcp:docs"],
     });
     expect(packageStore.stage).toHaveBeenLastCalledWith(expect.objectContaining({
-      manifest: expect.objectContaining({
-        agent: expect.objectContaining({ budgetUsd: 4.25 }),
-      }),
-    }));
+      manifest: expect.objectContaining({ agent: expect.objectContaining({ budgetUsd: 4.25 }) }),
+    }), expect.objectContaining({ registeredToolIds: expect.arrayContaining(["mcp:docs"]) }));
   });
 });
 

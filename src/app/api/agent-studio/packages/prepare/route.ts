@@ -7,12 +7,12 @@ import { z } from "zod";
 import {
   agentPackageManifestSchema,
   canonicalAgentPackagePayload,
-  LOCAL_AGENT_PACKAGE_REVIEW_POLICY,
   reviewAgentPackage,
   type AgentPackageManifest,
 } from "@/core/agent-package";
 import { agentRoleSchema, modelCapabilitySchema } from "@/core/registry";
 import { createAgentPackageBundleStore } from "@/server/agent-studio/bundle-store";
+import { resolveAgentPackageReviewPolicy } from "@/server/agent-studio/review-policy";
 import { apiError } from "@/server/http";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
@@ -33,6 +33,7 @@ const inputSchema = z
     instructions: z.string().min(1).max(512 * 1024),
     requiredModelCapabilities: z.array(modelCapabilitySchema).max(20).default(["chat"]),
     webSearch: z.boolean().default(false),
+    requestedTools: z.array(z.string().trim().min(2).max(160).regex(/^[a-z0-9][a-z0-9._:-]*$/u)).max(100).default([]),
     workspaceAccess: z.enum(["none", "read"]).default("none"),
     concurrency: z.number().int().positive().max(8).default(1),
     timeoutMs: z.number().int().positive().max(86_400_000).default(600_000),
@@ -62,7 +63,7 @@ export async function POST(request: Request) {
     const instructionHash = sha256(instructionBytes);
     const runtimeCapabilities = [
       "chat" as const,
-      ...(input.webSearch ? ["tools" as const] : []),
+      ...(input.webSearch || input.requestedTools.length ? ["tools" as const] : []),
       ...(input.workspaceAccess === "read" ? ["workspace-read" as const] : []),
     ];
     const manifest: AgentPackageManifest = {
@@ -82,16 +83,16 @@ export async function POST(request: Request) {
         requiredModelCapabilities: [
           ...new Set([
             ...input.requiredModelCapabilities,
-            ...(input.webSearch ? ["tools" as const] : []),
+            ...(input.webSearch || input.requestedTools.length ? ["tools" as const] : []),
           ]),
         ],
         requestedRuntimeCapabilities: runtimeCapabilities,
-        requestedTools: input.webSearch ? ["web-search"] : [],
+        requestedTools: [...new Set([...(input.webSearch ? ["web-search"] : []), ...input.requestedTools])],
         secretRequirements: [],
         networkOrigins: [],
         workspaceAccess: input.workspaceAccess,
         declaredRisk:
-          input.webSearch || input.workspaceAccess === "read" ? "R1" : "R0",
+          input.webSearch || input.requestedTools.length || input.workspaceAccess === "read" ? "R1" : "R0",
         concurrency: input.concurrency,
         timeoutMs: input.timeoutMs,
         retryLimit: input.retryLimit,
@@ -107,14 +108,15 @@ export async function POST(request: Request) {
       Buffer.from(canonicalAgentPackagePayload(manifest), "utf8"),
     );
     const parsedManifest = agentPackageManifestSchema.parse(manifest);
-    const review = reviewAgentPackage(parsedManifest, LOCAL_AGENT_PACKAGE_REVIEW_POLICY);
+    const policy = await resolveAgentPackageReviewPolicy(parsedManifest);
+    const review = reviewAgentPackage(parsedManifest, policy);
     const receipt = await bundleStore.stage({
       manifest: parsedManifest,
       files: [{
         path: "instructions.md",
         contentBase64: instructionBytes.toString("base64"),
       }],
-    });
+    }, policy);
     return NextResponse.json(
       { manifest: parsedManifest, review, receipt },
       { status: 201, headers: { "cache-control": "no-store" } },

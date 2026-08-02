@@ -104,5 +104,8 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - Agent Studio runtime 설정은 허용 operation 이름을 명시적으로 저장한다. Host는 durable
   invocation을 만들기 직전에 이를 다시 검사하며, 기존 목록이 없는 runtime은 읽을 수는
   있지만 재구성 전에는 Tool 호출을 준비할 수 없다.
+- Agent package 작성기는 Host capability registry의 활성 Managed Tool을 선택해
+  `requestedTools`에 봉인한다. prepare/staging review도 같은 Host-derived policy를 사용해
+  등록되지 않은 Tool 요청은 게시 전 차단한다.
 - 실제 Chat/Work composition과 Provider 모델을 사용한 3회 round-trip은 아직 연결·실행하지
   않았으므로 AC09-08 전체 완료 판정은 변경하지 않는다.

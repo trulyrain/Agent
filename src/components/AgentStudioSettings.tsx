@@ -60,6 +60,7 @@ type AgentStudioDraft = {
   role: string;
   instructions: string;
   webSearch: boolean;
+  managedTools: string[];
   workspaceAccess: "none" | "read";
   selectionMode: "auto" | "manual";
   modelId: string;
@@ -117,6 +118,7 @@ export function AgentStudioSettings({
     instructions:
       "공식 문서와 1차 출처를 우선 조사하고, 사실·추론·미확인 항목을 구분하세요. 모든 핵심 주장에 출처를 연결하세요.",
     webSearch: true,
+    managedTools: [],
     workspaceAccess: "read",
     selectionMode: "auto",
     modelId: "",
@@ -166,15 +168,16 @@ export function AgentStudioSettings({
     ) ?? [],
     [registry],
   );
+  const needsTools = draft.webSearch || draft.managedTools.length > 0;
   const verifiedModels = useMemo(
     () => registry?.modelProfiles.filter(
       (item) => item.enabled
         && !item.userDisabled
         && item.availability === "verified"
         && item.capabilities.includes("chat")
-        && (!draft.webSearch || item.capabilities.includes("tools")),
+        && (!needsTools || item.capabilities.includes("tools")),
     ) ?? [],
-    [draft.webSearch, registry],
+    [needsTools, registry],
   );
   const selectedModel = verifiedModels.find((item) => item.id === draft.modelId);
   const reasoningOptions = useMemo(
@@ -204,6 +207,7 @@ export function AgentStudioSettings({
             instructions: draft.instructions,
             requiredModelCapabilities: ["chat"],
             webSearch: draft.webSearch,
+            requestedTools: draft.managedTools,
             workspaceAccess: draft.workspaceAccess,
             concurrency: draft.concurrency,
             timeoutMs: draft.timeoutMinutes * 60_000,
@@ -540,6 +544,7 @@ export function AgentStudioSettings({
             <label><input type="checkbox" checked={draft.webSearch} disabled={draft.role !== "researcher"} onChange={(event) => setDraft({ ...draft, webSearch: event.target.checked, modelId: "", runtimeId: "", defaultReasoning: "auto" })} /> Web Search</label>
             <label><input type="checkbox" checked={draft.workspaceAccess === "read"} onChange={(event) => setDraft({ ...draft, workspaceAccess: event.target.checked ? "read" : "none" })} /> Workspace 읽기</label>
           </div>
+          {capabilities?.tools.some((item) => item.enabled && item.toolId !== "web-search") && <fieldset className="agent-studio-tool-grants"><legend>Managed Tool 요청</legend>{capabilities.tools.filter((item) => item.enabled && item.toolId !== "web-search").map((tool) => <label key={tool.toolId}><input type="checkbox" checked={draft.managedTools.includes(tool.toolId)} onChange={(event) => setDraft((current) => ({ ...current, managedTools: event.target.checked ? [...new Set([...current.managedTools, tool.toolId])] : current.managedTools.filter((item) => item !== tool.toolId), modelId: "", runtimeId: "", defaultReasoning: "auto" }))} /><span>{tool.displayName}<small>{tool.toolId} · {tool.risk}</small></span></label>)}</fieldset>}
           <fieldset className="agent-studio-policy">
             <legend>실행 정책</legend>
             <label><span>모델 선택</span><select value={draft.selectionMode} onChange={(event) => setDraft({ ...draft, selectionMode: event.target.value as AgentStudioDraft["selectionMode"], modelId: "", runtimeId: "", defaultReasoning: "auto" })}><option value="auto">정책 자동 선택</option><option value="manual">등록 모델 고정</option></select></label>
