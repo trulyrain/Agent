@@ -40,7 +40,7 @@
 |---|---|---|
 | MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
-| model Tool round-trip | 미충족 | Chat read-only와 Work 하위 Agent의 구조화 호출 3회 및 재시작 이력 |
+| model Tool round-trip | 부분 충족 | result artifact/private read/병렬 round-trip engine 충족, Chat/Work production composition과 실제 모델 3회 필요 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
 이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
@@ -84,3 +84,16 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   redaction과 Host shutdown resource close를 확인했다.
 - 강제 browser process crash 후 orphan 0 및 실제 로그인 credential/cookie 전 구간
   canary는 아직 수행하지 않았으므로 AC09-07/09 전체 완료 판정은 보류한다.
+
+## 후속 진행 기록: Tool result와 모델 round-trip
+
+- redaction을 통과한 Tool 결과를 2 MiB 이하 content-addressed artifact로 저장한다.
+  invocation에는 blob reference, media type, hash/count만 남기며 raw 결과를 durable
+  aggregate나 outbox에 넣지 않는다.
+- private Host RPC는 completed invocation의 exact result hash와 artifact bytes의
+  hash/count를 다시 검증한 뒤 base64 transport로 반환하고 읽은 Buffer를 zeroize한다.
+- 서버 Managed Tool bridge는 반환 bytes를 다시 검증·strict UTF-8 decode한다. 구조화된
+  `tool_calls/final` round-trip engine은 Agent의 exact Tool/operation allowlist를 검사하고
+  최대 4개 독립 호출을 병렬 실행한 뒤 결과를 `tool` message로 모델에 재주입한다.
+- 실제 Chat/Work composition과 Provider 모델을 사용한 3회 round-trip은 아직 연결·실행하지
+  않았으므로 AC09-08 전체 완료 판정은 변경하지 않는다.

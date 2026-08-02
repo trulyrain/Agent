@@ -88,6 +88,8 @@ import {
   managedToolInvocationListResultSchema,
   managedToolInvocationMutationResultSchema,
   managedToolInvocationPrepareParamsSchema,
+  managedToolInvocationResultParamsSchema,
+  managedToolInvocationResultSchema,
   type ManagedToolInvocationApproveParams,
   type ManagedToolInvocationCancelParams,
   type ManagedToolInvocationExecuteParams,
@@ -672,6 +674,12 @@ export class AgentHostClient {
     const input = parseClientInput(managedToolInvocationListParamsSchema, { runId });
     const result = await this.rpc<unknown>("tool.invocation.list", input);
     return parseHostResult(managedToolInvocationListResultSchema, result);
+  }
+
+  async getManagedToolInvocationResult(invocationId: string, expectedResultHashSha256: string) {
+    const input = parseClientInput(managedToolInvocationResultParamsSchema, { invocationId, expectedResultHashSha256 });
+    const result = await this.rpc<unknown>("tool.invocation.result", input);
+    return parseHostResult(managedToolInvocationResultSchema, result);
   }
 
   async createManagedBrowserSession(params: ManagedBrowserCreateParams) {

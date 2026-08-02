@@ -82,10 +82,10 @@ export class ManagedToolInvocationJournal {
     return this.commit(idempotencyKey, invocationId, current.version, next, "started", {});
   }
 
-  complete(input: { invocationId: string; expectedVersion: number; idempotencyKey: string; timestamp: string; resultHashSha256: string; resultByteCount: number; resultMediaType: "application/json" | "text/plain"; usageSource: "provider_reported" | "estimated" | "unavailable"; requestCount?: number; toolCallCount?: number }) {
+  complete(input: { invocationId: string; expectedVersion: number; idempotencyKey: string; timestamp: string; resultHashSha256: string; resultByteCount: number; resultMediaType: "application/json" | "text/plain"; resultBlobRef?: string; usageSource: "provider_reported" | "estimated" | "unavailable"; requestCount?: number; toolCallCount?: number }) {
     const current = this.require(input.invocationId, input.expectedVersion);
     if (current.state !== "running") throw new AgentHostConflictError("The managed tool invocation is not running.");
-    const next = managedToolInvocationSchema.parse({ ...current, version: current.version + 1, state: "completed", resultHashSha256: input.resultHashSha256, resultByteCount: input.resultByteCount, resultMediaType: input.resultMediaType, usageSource: input.usageSource, requestCount: input.requestCount, toolCallCount: input.toolCallCount, updatedAt: input.timestamp });
+    const next = managedToolInvocationSchema.parse({ ...current, version: current.version + 1, state: "completed", resultHashSha256: input.resultHashSha256, resultByteCount: input.resultByteCount, resultMediaType: input.resultMediaType, resultBlobRef: input.resultBlobRef, usageSource: input.usageSource, requestCount: input.requestCount, toolCallCount: input.toolCallCount, updatedAt: input.timestamp });
     return this.commit(input.idempotencyKey, input.invocationId, current.version, next, "completed", { resultHashSha256: input.resultHashSha256 });
   }
 

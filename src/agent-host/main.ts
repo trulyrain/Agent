@@ -120,6 +120,7 @@ async function main(): Promise<void> {
     ...(forgeRuntime ? { forgeRuntime } : {}),
     managedToolCredentialResolver: new WindowsDpapiToolCredentialResolver(credentialDirectory),
     managedToolAdapters: new DefaultManagedToolAdapterRegistry(),
+    managedToolArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "tools"),
     ...(managedBrowserAdapter ? { managedBrowserAdapter } : {}),
     managedBrowserArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "browser"),
     requestLauncherShutdown: async () => {

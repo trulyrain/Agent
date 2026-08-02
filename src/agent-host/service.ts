@@ -98,8 +98,11 @@ import {
   managedToolInvocationListResultSchema,
   managedToolInvocationMutationResultSchema,
   managedToolInvocationPrepareParamsSchema,
+  managedToolInvocationResultParamsSchema,
+  managedToolInvocationResultSchema,
 } from "./tools/managed-tool-invocation-protocol";
 import { ManagedToolInvocationJournal } from "./tools/managed-tool-invocation-journal";
+import { ManagedToolArtifactStore } from "./tools/managed-tool-artifact-store";
 import type { ManagedBrowserAdapter } from "./browser/managed-browser-adapter";
 import { ManagedBrowserArtifactStore } from "./browser/managed-browser-artifact-store";
 import { ManagedBrowserEngine } from "./browser/managed-browser-engine";
@@ -211,6 +214,7 @@ export interface AgentHostServiceOptions {
   forgeRuntime?: ForgeHostRuntime;
   managedToolCredentialResolver?: ManagedToolCredentialResolver;
   managedToolAdapters?: ManagedToolAdapterRegistry;
+  managedToolArtifactDirectory?: string;
   managedBrowserAdapter?: ManagedBrowserAdapter;
   managedBrowserArtifactDirectory?: string;
   now?: () => number;
@@ -358,6 +362,7 @@ export class AgentHostService {
       adapters: options.managedToolAdapters,
       invocations: this.managedToolInvocations,
       capabilities: this.agentCapabilities,
+      artifacts: options.managedToolArtifactDirectory ? new ManagedToolArtifactStore(options.managedToolArtifactDirectory) : undefined,
     });
     this.managedBrowserJournal = new ManagedBrowserJournal(database);
     this.managedBrowser = new ManagedBrowserEngine({
@@ -1079,6 +1084,10 @@ export class AgentHostService {
       case "tool.invocation.list": {
         const input = managedToolInvocationListParamsSchema.parse(request.params);
         return managedToolInvocationListResultSchema.parse({ invocations: this.managedToolInvocations.list(input.runId) });
+      }
+      case "tool.invocation.result": {
+        const input = managedToolInvocationResultParamsSchema.parse(request.params);
+        return managedToolInvocationResultSchema.parse(await this.managedTools.result(input.invocationId, input.expectedResultHashSha256));
       }
       case "browser.session.create": {
         const input = managedBrowserCreateParamsSchema.parse(request.params);

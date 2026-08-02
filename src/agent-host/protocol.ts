@@ -67,6 +67,8 @@ import {
   managedToolInvocationGetParamsSchema,
   managedToolInvocationListParamsSchema,
   managedToolInvocationPrepareParamsSchema,
+  managedToolInvocationResultParamsSchema,
+  managedToolInvocationResultSchema,
 } from "./tools/managed-tool-invocation-protocol";
 import {
   managedBrowserCaptureParamsSchema,
@@ -144,6 +146,8 @@ export {
   managedToolInvocationListResultSchema,
   managedToolInvocationMutationResultSchema,
   managedToolInvocationPrepareParamsSchema,
+  managedToolInvocationResultParamsSchema,
+  managedToolInvocationResultSchema,
   managedToolInvocationProvenanceSchema,
   managedToolInvocationSchema,
   type ManagedToolInvocation,
@@ -1207,6 +1211,7 @@ export const rpcMethodSchema = z.enum([
   "tool.invocation.cancel",
   "tool.invocation.get",
   "tool.invocation.list",
+  "tool.invocation.result",
   "browser.session.create",
   "browser.session.navigate",
   "browser.session.capture",
@@ -1454,6 +1459,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return managedToolInvocationGetParamsSchema;
     case "tool.invocation.list":
       return managedToolInvocationListParamsSchema;
+    case "tool.invocation.result":
+      return managedToolInvocationResultParamsSchema;
     case "browser.session.create":
       return managedBrowserCreateParamsSchema;
     case "browser.session.navigate":

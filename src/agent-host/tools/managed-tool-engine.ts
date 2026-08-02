@@ -9,6 +9,7 @@ import type { ManagedToolInvocationApproveParams, ManagedToolInvocationCancelPar
 import { managedToolCredentialReference } from "./tool-credential-reference";
 import type { ManagedToolAdapterRegistry, ManagedToolCredentialResolver, ManagedToolProbeResult } from "./managed-tool-adapter";
 import type { ManagedToolRuntimeJournal } from "./managed-tool-runtime-journal";
+import type { ManagedToolArtifactStore } from "./managed-tool-artifact-store";
 import { managedToolRuntimeProbeParamsSchema, type ManagedToolRuntimeProbeParams } from "./managed-tool-runtime-protocol";
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -25,6 +26,7 @@ export class ManagedToolEngine {
     invocations?: ManagedToolInvocationJournal;
     capabilities?: AgentCapabilityRegistryJournal;
     invocationTimeoutMs?: number;
+    artifacts?: ManagedToolArtifactStore;
   }) {}
   private readonly active = new Map<string, AbortController>();
 
@@ -130,7 +132,8 @@ export class ManagedToolEngine {
         }
         throw new Error("Managed Tool invocation changed before settlement.");
       }
-      return journal.complete({ invocationId: input.invocationId, expectedVersion: started.version, idempotencyKey: `${input.idempotencyKey}:complete`, timestamp: new Date().toISOString(), resultHashSha256: createHash("sha256").update(bytes).digest("hex"), resultByteCount: bytes.byteLength, resultMediaType: result.mediaType, usageSource: result.usage?.source ?? "unavailable", requestCount: result.usage?.requests, toolCallCount: result.usage?.toolCalls });
+      const stored = this.options.artifacts ? await this.options.artifacts.put(bytes) : undefined;
+      return journal.complete({ invocationId: input.invocationId, expectedVersion: started.version, idempotencyKey: `${input.idempotencyKey}:complete`, timestamp: new Date().toISOString(), resultHashSha256: createHash("sha256").update(bytes).digest("hex"), resultByteCount: bytes.byteLength, resultMediaType: result.mediaType, resultBlobRef: stored?.blobRef, usageSource: result.usage?.source ?? "unavailable", requestCount: result.usage?.requests, toolCallCount: result.usage?.toolCalls });
     } catch (error) {
       const beforeFailure = journal.get(input.invocationId);
       if (beforeFailure && ["cancelled", "interrupted"].includes(beforeFailure.state)) {
@@ -152,6 +155,17 @@ export class ManagedToolEngine {
   }
 
   recover(timestamp: string) { return this.options.invocations?.recover(timestamp) ?? []; }
+
+  async result(invocationId: string, expectedHash: string) {
+    const invocation = this.options.invocations?.get(invocationId);
+    if (!invocation || invocation.state !== "completed" || invocation.resultHashSha256 !== expectedHash || !invocation.resultBlobRef || invocation.resultByteCount === undefined || !invocation.resultMediaType || !this.options.artifacts) {
+      throw new Error("Managed Tool result artifact is unavailable.");
+    }
+    const bytes = await this.options.artifacts.get(invocation.resultBlobRef, expectedHash, invocation.resultByteCount);
+    try {
+      return { invocationId, mediaType: invocation.resultMediaType, sha256: expectedHash, byteCount: bytes.byteLength, contentBase64: bytes.toString("base64") };
+    } finally { bytes.fill(0); }
+  }
 
   private async resolveCredentials(runtime: import("./managed-tool-runtime-protocol").ManagedToolRuntime) {
     const map = new Map<string, Uint8Array>();

@@ -35,6 +35,7 @@ export const managedToolInvocationSchema = z.object({
   resultHashSha256: hash.optional(),
   resultByteCount: z.number().int().nonnegative().max(2 * 1024 * 1024).optional(),
   resultMediaType: z.enum(["application/json", "text/plain"]).optional(),
+  resultBlobRef: z.string().regex(/^sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u).optional(),
   usageSource: z.enum(["provider_reported", "estimated", "unavailable"]).optional(),
   requestCount: z.number().int().nonnegative().safe().optional(),
   toolCallCount: z.number().int().nonnegative().safe().optional(),
@@ -83,6 +84,14 @@ export const managedToolInvocationCancelParamsSchema = z.object({
   timestamp,
 }).strict();
 export const managedToolInvocationGetParamsSchema = z.object({ invocationId: id }).strict();
+export const managedToolInvocationResultParamsSchema = z.object({ invocationId: id, expectedResultHashSha256: hash }).strict();
+export const managedToolInvocationResultSchema = z.object({
+  invocationId: id,
+  mediaType: z.enum(["application/json", "text/plain"]),
+  sha256: hash,
+  byteCount: z.number().int().nonnegative().max(2 * 1024 * 1024),
+  contentBase64: z.string().max(3 * 1024 * 1024),
+}).strict();
 export const managedToolInvocationGetResultSchema = z.object({ invocation: managedToolInvocationSchema.optional() }).strict();
 export const managedToolInvocationListParamsSchema = z.object({ runId: id.optional() }).strict();
 export const managedToolInvocationListResultSchema = z.object({ invocations: z.array(managedToolInvocationSchema) }).strict();

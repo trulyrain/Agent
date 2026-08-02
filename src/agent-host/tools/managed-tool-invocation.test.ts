@@ -9,6 +9,7 @@ import { canonicalJson } from "../canonical";
 import { AgentCapabilityRegistryJournal } from "../custom-agent/capability-registry-journal";
 import { AgentHostDatabase } from "../database";
 import type { ManagedToolAdapter } from "./managed-tool-adapter";
+import { ManagedToolArtifactStore } from "./managed-tool-artifact-store";
 import { ManagedToolCredentialJournal } from "./managed-tool-credential-journal";
 import { ManagedToolEngine } from "./managed-tool-engine";
 import { ManagedToolInvocationJournal, managedToolInputHash } from "./managed-tool-invocation-journal";
@@ -40,6 +41,7 @@ describe("AC-09C durable managed Tool invocation", () => {
       invocations: fixture.invocations,
       capabilities: fixture.capabilities,
       adapters: { resolve: () => adapter },
+      artifacts: new ManagedToolArtifactStore(path.join(fixture.directory, "artifacts")),
     });
     const args = { query: "official documentation" };
     const serialized = canonicalJson(args);
@@ -53,6 +55,8 @@ describe("AC-09C durable managed Tool invocation", () => {
       timestamp: NOW,
     });
     expect(result.invocation).toMatchObject({ state: "completed", usageSource: "unavailable", inputByteCount: Buffer.byteLength(serialized) });
+    const artifact = await engine.result(result.invocation.invocationId, result.invocation.resultHashSha256!);
+    expect(Buffer.from(artifact.contentBase64, "base64").toString("utf8")).toBe("authorization=[redacted]");
     const durable = JSON.stringify(fixture.database.aggregateState("managed-tool-invocation", prepared.invocation.invocationId));
     expect(durable).not.toContain("official documentation");
     expect(durable).not.toContain("sensitive-output-value");
@@ -134,7 +138,7 @@ function readyFixture(risk: "R1" | "R2", approvalPolicy: "always" | "risk-gated"
   runtimes.upsert({ idempotencyKey: `tool-runtime:${risk.toLowerCase()}:0001`, expectedRevision: 0, profile: { toolId: "mcp:docs", capabilityRegistryRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], workspaceAccess: "none", approvalPolicy, enabled: true }, updatedAt: NOW }, capabilities.get());
   runtimes.recordProbe({ idempotencyKey: `tool-probe:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 1, expectedRuntimeRevision: 1, timestamp: NOW }, { ok: true, stateCode: "probe_succeeded" });
   runtimes.activate({ idempotencyKey: `tool-activate:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 2, expectedRuntimeRevision: 2, timestamp: NOW });
-  return { database, capabilities, runtimes, credentials: new ManagedToolCredentialJournal(database), invocations: new ManagedToolInvocationJournal(database) };
+  return { directory, database, capabilities, runtimes, credentials: new ManagedToolCredentialJournal(database), invocations: new ManagedToolInvocationJournal(database) };
 }
 
 function prepareInput(fixture: ReturnType<typeof readyFixture>, args: Record<string, unknown>) {

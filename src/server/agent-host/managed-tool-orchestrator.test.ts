@@ -39,6 +39,8 @@ describe("AC-09F managed Tool orchestration bridge", () => {
     }));
     expect(host.executeManagedToolInvocation).toHaveBeenCalledTimes(1);
     expect(result.state).toBe("completed");
+    const withResult = await orchestrator.result(result);
+    expect(withResult).toMatchObject({ mediaType: "application/json", text: '{"answer":"safe"}' });
   });
 
   it("stops at exact approval and does not execute until that approval is supplied", async () => {
@@ -60,6 +62,8 @@ describe("AC-09F managed Tool orchestration bridge", () => {
 });
 
 function fixture(state: "ready" | "awaiting-approval") {
+  const resultBytes = Buffer.from('{"answer":"safe"}', "utf8");
+  const resultHash = createHash("sha256").update(resultBytes).digest("hex");
   const invocation = {
     schemaVersion: 1 as const,
     invocationId: state === "ready" ? "invocation:1" : "invocation:2",
@@ -83,6 +87,7 @@ function fixture(state: "ready" | "awaiting-approval") {
     getManagedToolRuntimes: vi.fn(async () => ({ registry: { schemaVersion: 1, revision: 4, updatedAt: NOW, runtimes: [{ toolId: "mcp:docs", configurationRevision: 2, runtimeRevision: 7, state: "ready", dispatchReady: true }] } })),
     prepareManagedToolInvocation: vi.fn(async () => ({ invocation, replayed: false })),
     approveManagedToolInvocation: vi.fn(),
-    executeManagedToolInvocation: vi.fn(async () => ({ invocation: { ...invocation, version: 3, state: "completed" }, replayed: false })),
+    executeManagedToolInvocation: vi.fn(async () => ({ invocation: { ...invocation, version: 3, state: "completed", resultHashSha256: resultHash, resultByteCount: resultBytes.byteLength, resultMediaType: "application/json", usageSource: "unavailable" }, replayed: false })),
+    getManagedToolInvocationResult: vi.fn(async () => ({ invocationId: invocation.invocationId, mediaType: "application/json" as const, sha256: resultHash, byteCount: resultBytes.byteLength, contentBase64: resultBytes.toString("base64") })),
   };
 }

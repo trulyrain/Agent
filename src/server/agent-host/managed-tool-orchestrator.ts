@@ -31,6 +31,7 @@ export class ManagedToolOrchestrator {
       | "prepareManagedToolInvocation"
       | "approveManagedToolInvocation"
       | "executeManagedToolInvocation"
+      | "getManagedToolInvocationResult"
     >,
   ) {}
 
@@ -102,5 +103,24 @@ export class ManagedToolOrchestrator {
         timestamp: input.timestamp,
       })
     ).invocation;
+  }
+
+  async dispatchWithResult(input: ManagedToolDispatchRequest) {
+    const invocation = await this.dispatch(input);
+    return { invocation, result: await this.result(invocation) };
+  }
+
+  async result(invocation: ManagedToolInvocation) {
+    if (invocation.state !== "completed" || !invocation.resultHashSha256) {
+      throw new Error("The managed Tool invocation has no completed result artifact.");
+    }
+    const result = await this.host.getManagedToolInvocationResult(invocation.invocationId, invocation.resultHashSha256);
+    const bytes = Buffer.from(result.contentBase64, "base64");
+    try {
+      if (bytes.byteLength !== result.byteCount || createHash("sha256").update(bytes).digest("hex") !== result.sha256) {
+        throw new Error("The managed Tool result artifact failed server-side verification.");
+      }
+      return { mediaType: result.mediaType, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), sha256: result.sha256, byteCount: result.byteCount };
+    } finally { bytes.fill(0); }
   }
 }

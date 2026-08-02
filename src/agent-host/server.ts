@@ -99,6 +99,7 @@ export interface AgentHostServerOptions {
   forgeRuntime?: ForgeHostRuntime;
   managedToolCredentialResolver?: ManagedToolCredentialResolver;
   managedToolAdapters?: ManagedToolAdapterRegistry;
+  managedToolArtifactDirectory?: string;
   managedBrowserAdapter?: ManagedBrowserAdapter;
   managedBrowserArtifactDirectory?: string;
   requestLauncherShutdown?: () => Promise<void>;
@@ -176,6 +177,7 @@ export class AgentHostServer {
       forgeRuntime: options.forgeRuntime,
       managedToolCredentialResolver: options.managedToolCredentialResolver,
       managedToolAdapters: options.managedToolAdapters,
+      managedToolArtifactDirectory: options.managedToolArtifactDirectory,
       managedBrowserAdapter: options.managedBrowserAdapter,
       managedBrowserArtifactDirectory: options.managedBrowserArtifactDirectory,
     });
