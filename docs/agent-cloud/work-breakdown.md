@@ -405,8 +405,9 @@ stale-settlement 차단, content-addressed Browser artifact 계약, Agent Studio
 Tools & Browser Workbench를 구현했다. desktop/tablet/360px 접근성과 overflow
 검증도 통과했다.
 
-단, 실제 `mcp-stdio` Job Object orphan-0와 Browser process crash/실제 credential
-end-to-end secret canary는 아직 운영 evidence가 없다. MCP stdio의 protected
+단, 실제 `mcp-stdio` Job Object orphan-0와 Browser 실제 credential
+end-to-end secret canary는 아직 운영 evidence가 없다. Browser Host 강제 종료는
+실제 Chromium descendant 3개/orphan 0을 통과했다. MCP stdio의 protected
 catalog/bundle verifier, production pipe transport, native `ARI2MCP10`/`AMCP` Job
 Object 경계와 canary runner는 구현·빌드했지만 관리자 서비스/bundle 설치 승인이
 남았다. AC-09A~G 구현 작업은 한 번 순회했고 production Browser positive canary와

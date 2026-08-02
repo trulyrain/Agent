@@ -49,7 +49,7 @@
 | 항목 | 상태 | 완료에 필요한 evidence |
 |---|---|---|
 | MCP stdio supervisor | 코드 기준선 충족·운영 검증 대기 | protected catalog/bundle attestation, 별도 `ARI2MCP10`/`AMCP`, Windows Job Object, production composition과 실제 canary를 구현했다. 관리자 설치 승인 뒤 probe/invoke/cancel/Host crash orphan 0 실행 필요 |
-| production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
+| production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture와 Host 강제 종료 descendant 3개/orphan 0 통과, credential/cookie 전체 canary 필요 |
 | model Tool round-trip | 충족 | package-bound Work·Chat production composition, 실제 Codex 각 3회, 요청별 사용량과 UI ledger 충족 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
@@ -110,11 +110,14 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - 2026-08-02 실제 Chromium canary에서 HTTPS navigation, 10,438-byte PNG와 267-byte
   safe DOM capture가 성공했다. 단위 검증에서는 cross-origin 차단, secret canary
   redaction과 Host shutdown resource close를 확인했다.
-- 강제 browser process crash 후 orphan 0 및 실제 로그인 credential/cookie 전 구간
-  canary는 아직 수행하지 않았으므로 AC09-07/09 전체 완료 판정은 보류한다.
+- 별도 Host child에서 실제 Chromium process tree descendant 3개를 관측한 뒤 Host를
+  `SIGKILL`하고 PID+creation date 동일성으로 7.5초 동안 재검사한 결과 orphan 0을
+  확인했다. `test:managed-browser:host-crash`가 이 evidence를 재현한다.
+- 현재 Browser session 계약에는 credential slot/cookie 주입이 없다. 따라서 실제 로그인
+  credential을 임의로 adapter option이나 durable RPC에 추가하지 않았고, set-only
+  credential binding 설계 및 실제 cookie secret canary는 계속 미충족이다.
 - Browser disconnect 시 adapter가 소유 session/context를 즉시 폐기하고, 다음 실패한
-  navigation/capture는 durable session을 `failed`로 정규화한다. 실제 OS process tree의
-  orphan-0 판정은 여전히 별도 강제-crash canary가 필요하다.
+  navigation/capture는 durable session을 `failed`로 정규화한다.
 
 ## 후속 진행 기록: Tool result와 모델 round-trip
 

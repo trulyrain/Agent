@@ -116,10 +116,12 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 다음 항목은 코드 interface나 synthetic test만으로 완료라고 주장하지 않는다.
 
 - 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision, cancel/crash
-  orphan 0 canary. 현재 기본 adapter는 MCP HTTPS만 실제 실행한다.
+  orphan 0 canary. opt-in production adapter와 native 경계는 구현됐고 관리자 설치
+  뒤 실제 canary 실행이 남았다.
 - production Browser adapter의 실제 navigation과 screenshot/DOM-safe capture positive
-  canary는 통과했다. 강제 process crash orphan 0과 실제 로그인 credential/cookie
-  비노출 canary 전에는 운영 완료로 판정하지 않는다. adapter는 명시적 서버 플래그가
+  canary는 통과했다. Host 강제 종료 시 실제 Chromium descendant 3개/orphan 0도
+  통과했다. 실제 로그인 credential/cookie 비노출 canary 전에는 운영 완료로
+  판정하지 않는다. adapter는 명시적 서버 플래그가
   없으면 session 생성을 fail closed한다.
 - package-bound Work Agent의 구조화 Tool call production composition은 연결됐다.
   result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했다.
@@ -130,8 +132,9 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   실제 Codex CLI `gpt-5.4-mini` Chat→Tool→Chat 3회가 통과했고 6 model requests,
   80,545 total tokens, Web store/Host SQLite/artifact authorization canary 원문 누출
   0건을 확인했다. 답변 증거에서 exact Chat ledger를 여는 반응형 UI도 검증했다.
-- 실제 MCP/Browser secret canary의 process/log/argv/SQLite export 전 구간 0건과
-  외부 process crash injection.
+- 실제 MCP stdio와 Browser login credential secret canary의
+  process/log/argv/SQLite export 전 구간 0건. Browser 외부 Host crash injection은
+  descendant 3개/orphan 0으로 충족했다.
 
 따라서 AC09-03/05/08과 UI 자동화 기준선은 충족했지만 AC09-04/06/07/09의 운영
 판정은 부분 충족이다. AC-07 DNS/TLS 실제 원격 canary와 remote bind도 계속 분리해

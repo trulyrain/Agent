@@ -290,9 +290,9 @@ AC07-03의 강제 원격 제한과 AC07-04의 UI 기능은 자동화 기준선�
 | AC09-04 | MCP process/network probe가 bounded, partial-health, redirect/TLS/origin 정책을 따른다 | HTTPS 충족, stdio protected catalog/bundle·native channel 코드 충족, 실제 설치 probe 대기 |
 | AC09-05 | invocation이 Run/Task/Attempt/package/runtime/policy/approval에 durable하게 결합된다 | 코드·격리 테스트 충족 |
 | AC09-06 | cancel/restart/crash에서 duplicate 0, stale settlement 0, orphan 0이다 | cancel/restart/stale와 stdio Job Object 코드 충족, 실제 stdio cancel/Host-crash orphan-0 canary 대기 |
-| AC09-07 | managed Browser가 origin/session/credential/artifact 경계를 지킨다 | production adapter·실제 navigation/capture·origin/redaction 충족, process crash/실제 credential canary 미충족 |
+| AC09-07 | managed Browser가 origin/session/credential/artifact 경계를 지킨다 | production adapter·실제 navigation/capture·origin/redaction·Host crash descendant 3/orphan 0 충족, 실제 credential/cookie canary 미충족 |
 | AC09-08 | Agent 진행 UI가 실제 Tool revision, 승인, 상태, 경과와 결과 artifact를 표시한다 | 충족: package-bound Work와 R0 Chat composition, 실제 Codex 각 3회, 요청별 usage, result/private read, exact operation allowlist와 답변→ledger UI |
-| AC09-09 | desktop/tablet/360px 접근성·focus·overflow와 secret canary 전체 gate를 통과한다 | UI E2E와 격리 Work/Chat Tool SQLite/artifact canary 0건 충족, stdio secret canary 구현·설치 실행 대기, browser credential canary 미충족 |
+| AC09-09 | desktop/tablet/360px 접근성·focus·overflow와 secret canary 전체 gate를 통과한다 | UI E2E와 격리 Work/Chat Tool SQLite/artifact canary 0건 및 Browser Host-crash orphan 0 충족, stdio secret canary 구현·설치 실행 대기, browser credential canary 미충족 |
 
 runtime은 구성만으로 실행 가능하다고 표시하지 않는다. credential/probe/activate가
 모두 exact revision에서 통과한 개별 HTTPS runtime만 `dispatchReady=true`가 된다.
