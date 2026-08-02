@@ -4,6 +4,11 @@
 > 제품 기준선: 현재 ChatGPT Web의 `Chat`과 `Work` 정보구조·핵심 상호작용  
 > 상세 격차표: [ChatGPT Web 기능 동등성 감사](chatgpt-parity-audit.md)
 
+> 이 문서는 제품 기능의 장기 방향을 설명하는 기준선이다. 2026-08-02까지 구현된
+> Agent Host·Work orchestration·Agent Studio·Managed Tools/Browser의 최신 완료 판정은
+> [Agent Cloud 작업 분해](agent-cloud/work-breakdown.md)와
+> [수용 기준](agent-cloud/acceptance-matrix.md)을 우선한다.
+
 ## 1. 목표와 원칙
 
 Ari는 한 대의 개인 PC에서 실행되는 로컬 우선 개인 업무 에이전트다. 사용자는 브라우저에서 Project를 만들고 `Chat`으로 대화하거나 `Work`로 결과를 맡긴다. Main Agent는 모델, 전문 Agent와 도구를 선택하고, 사용자는 계획·진행·승인·결과·비용을 통제한다.

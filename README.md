@@ -45,8 +45,9 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
   Runtime Broker의 restricted user token 및 kill-on-close Job Object 안에서만 실행한다.
 - 2026-08-02 실제 MCP canary에서 probe 1회, invoke 3회, cancel과 Agent Host crash의
   exact root·descendant orphan 0, credential output leak 0을 통과했다.
-- managed Browser의 실제 탐색·capture와 Host crash orphan 0도 통과했지만, 로그인
-  credential/cookie의 전체 비노출 canary가 남아 있어 AC-09 전체 완료는 보류한다.
+- managed Browser의 실제 탐색·capture와 Host crash orphan 0, package/origin-bound
+  DPAPI cookie의 실제 Chromium 전달을 통과했다. safe DOM, SQLite, artifact, process
+  argv와 DPAPI ciphertext에서 credential 원문 누출은 0건으로 AC-09를 완료했다.
 
 세부 결과는 [AC-09 구현 보고서](docs/agent-cloud/ac09-implementation-report.md)를 참고하세요.
 
