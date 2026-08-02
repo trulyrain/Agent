@@ -32,7 +32,12 @@
 - Playwright focused gate: 14 passed / 10 viewport-specific skipped. Agent Studio와
   Tools & Browser surface를 desktop 1440, tablet 768, mobile 360에서 검증했고
   serious/critical accessibility violation과 horizontal overflow는 0건이다.
-- 실제 Provider 호출과 사용량 telemetry는 이 변경에서 발생하지 않았다.
+- 2026-08-02 격리된 실제 Codex CLI canary에서 `gpt-5.4-mini`로 package-bound
+  Work 모델→Host Tool→모델 왕복을 3회 연속 완료했다. 모델 요청은 총 6회였고
+  CLI가 보고한 사용량은 input 78,954 / output 569 / total 79,523 token이다.
+  구독 기반 CLI의 USD 비용은 별도 측정할 수 없으며 응답의 estimated cost는 0이었다.
+  Tool 결과에 넣은 동적 authorization canary는 redaction 뒤 모델에 전달됐고 임시
+  SQLite/artifact 전체 byte scan에서 원문 누출 0건을 확인했다.
 
 ## 미충족 운영 gate
 
@@ -40,7 +45,7 @@
 |---|---|---|
 | MCP stdio supervisor | 미충족 | 서버 등록 manifest, Windows Job Object, 실제 cancel/Host crash orphan 0 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture 통과, process crash/credential 전체 canary 필요 |
-| model Tool round-trip | 부분 충족 | package-bound Work production composition과 요청별 사용량 정산 충족, Chat composition과 실제 Provider 3회 필요 |
+| model Tool round-trip | 부분 충족 | package-bound Work production composition·실제 Codex 3회·요청별 사용량 정산 충족, Chat composition 필요 |
 | 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
 
 이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
@@ -112,5 +117,10 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   정확히 일치하는 R0/R1, `risk-gated`, ready runtime만 구조화 모델 라운드트립에 들어간다.
 - 각 모델 요청은 Web usage에 별도로 기록하고 durable Attempt에는 합산 token/cost를
   정산한다. 승인 필수/R2/R3/runtime drift는 모델을 호출하기 전에 차단한다.
-- Chat composition과 실제 Provider 모델을 사용한 3회 round-trip은 아직 실행하지
-  않았으므로 AC09-08 전체 완료 판정은 변경하지 않는다.
+- 실제 Codex CLI `gpt-5.4-mini`를 사용한 3회 round-trip은 모두 완료됐다. 각 round는
+  구조화 Tool 요청 1회, Host의 exact allowlist 실행 1회, Tool 결과를 반영한 최종 모델
+  합성 1회로 구성됐으며 총 6개 모델 요청을 요청별 telemetry로 수집했다.
+- 이 canary는 임시 Host DB/workspace와 서버 등록 R0 built-in fixture만 사용했다.
+  실제 MCP stdio process나 Browser credential 경계를 대신하지 않으며, Chat의 동기식
+  read-only Tool composition도 아직 연결하지 않았으므로 AC09-08 전체 완료 판정은
+  계속 보류한다.

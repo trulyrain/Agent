@@ -122,8 +122,11 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   비노출 canary 전에는 운영 완료로 판정하지 않는다. adapter는 명시적 서버 플래그가
   없으면 session 생성을 fail closed한다.
 - package-bound Work Agent의 구조화 Tool call production composition은 연결됐다.
-  result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했지만
-  Chat 동기식 read-only Tool 연결과 실제 Provider 3회 호출 증거는 아직 없다.
+  result artifact/private read, exact allowlist, 병렬 호출과 요청별 usage를 검증했다.
+  2026-08-02 실제 Codex CLI `gpt-5.4-mini` 모델→Host Tool→모델 왕복도 임시
+  Host/workspace에서 3회 연속 통과했다(6 model requests, 79,523 total tokens,
+  authorization canary의 SQLite/artifact 원문 누출 0). Chat 동기식 read-only Tool
+  연결은 아직 없다.
 - 실제 MCP/Browser secret canary의 process/log/argv/SQLite export 전 구간 0건과
   외부 process crash injection.
 
