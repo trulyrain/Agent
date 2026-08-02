@@ -39,6 +39,17 @@ Phase 1 검증 결과는 [acceptance matrix](docs/implementation/terra-phase-1/a
 
 구현 범위와 검증 evidence는 [AC-01 완료 보고서](docs/agent-cloud/ac01-final-report.md)를 참고하세요.
 
+## Managed Tools & Browser Runtime 현황
+
+- 서버 소유 MCP stdio 실행은 protected catalog와 immutable bundle을 검증하고 Windows
+  Runtime Broker의 restricted user token 및 kill-on-close Job Object 안에서만 실행한다.
+- 2026-08-02 실제 MCP canary에서 probe 1회, invoke 3회, cancel과 Agent Host crash의
+  exact root·descendant orphan 0, credential output leak 0을 통과했다.
+- managed Browser의 실제 탐색·capture와 Host crash orphan 0도 통과했지만, 로그인
+  credential/cookie의 전체 비노출 canary가 남아 있어 AC-09 전체 완료는 보류한다.
+
+세부 결과는 [AC-09 구현 보고서](docs/agent-cloud/ac09-implementation-report.md)를 참고하세요.
+
 ## Agent Cloud AC-02A에서 추가된 기반
 
 - Next.js와 분리된 `Ari Agent Host` process와 protocol/schema version 협상을 추가했습니다.

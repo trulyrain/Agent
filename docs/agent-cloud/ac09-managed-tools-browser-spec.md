@@ -115,9 +115,9 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 
 다음 항목은 코드 interface나 synthetic test만으로 완료라고 주장하지 않는다.
 
-- 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision, cancel/crash
-  orphan 0 canary. opt-in production adapter와 native 경계는 구현됐고 관리자 설치
-  뒤 실제 canary 실행이 남았다.
+- 서버 등록 `mcp-stdio` adapter의 실제 Windows Job Object supervision은 관리자 승인
+  설치 뒤 probe 1회, invoke 3회, cancel/Host crash exact root·descendant orphan 0,
+  credential output leak 0을 통과했다.
 - production Browser adapter의 실제 navigation과 screenshot/DOM-safe capture positive
   canary는 통과했다. Host 강제 종료 시 실제 Chromium descendant 3개/orphan 0도
   통과했다. 실제 로그인 credential/cookie 비노출 canary 전에는 운영 완료로
@@ -132,13 +132,13 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
   실제 Codex CLI `gpt-5.4-mini` Chat→Tool→Chat 3회가 통과했고 6 model requests,
   80,545 total tokens, Web store/Host SQLite/artifact authorization canary 원문 누출
   0건을 확인했다. 답변 증거에서 exact Chat ledger를 여는 반응형 UI도 검증했다.
-- 실제 MCP stdio와 Browser login credential secret canary의
-  process/log/argv/SQLite export 전 구간 0건. Browser 외부 Host crash injection은
-  descendant 3개/orphan 0으로 충족했다.
+- MCP stdio credential output leak 0과 Browser 외부 Host crash descendant 3개/orphan
+  0은 충족했다. Browser login credential/cookie의 process/log/argv/SQLite export
+  전 구간 secret canary는 남았다.
 
-따라서 AC09-03/05/08과 UI 자동화 기준선은 충족했지만 AC09-04/06/07/09의 운영
-판정은 부분 충족이다. AC-07 DNS/TLS 실제 원격 canary와 remote bind도 계속 분리해
-보류한다.
+따라서 AC09-03/04/05/06/08과 UI 자동화 기준선은 충족했지만 AC09-07/09의 운영
+판정은 Browser credential gate 때문에 부분 충족이다. AC-07 DNS/TLS 실제 원격
+canary와 remote bind도 계속 분리해 보류한다.
 
 ## 10. MCP stdio 감독 경계 후속 기준선
 
@@ -164,5 +164,6 @@ AC-09 전체 완료는 다음 evidence가 모두 있을 때만 가능하다.
 - 실제 서비스는 `ARI2MCP10`만 MCP launch로 수용하며 restricted user token,
   suspended start, protected `tool-bundles` entrypoint, handle allowlist와
   kill-on-close Job Object를 적용한다. cancel, Host pipe loss, timeout, service stop에서
-  전체 Job을 종료한 후에만 channel을 닫는다. native 빌드는 통과했지만 관리자 설치가
-  승인되지 않아 실제 orphan-0 canary evidence는 아직 없다.
+  전체 Job을 종료한 후에만 channel을 닫는다. 관리자 승인 설치와 실제 canary에서
+  probe/invoke 3회, cancel/Host crash root·descendant orphan 0, credential output leak
+  0과 crash 후 service boundary ready를 확인했다.

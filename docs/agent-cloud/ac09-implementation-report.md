@@ -43,15 +43,21 @@
   read-only Tool만 답변 ID 기반 ledger에 결합했다. 모델 요청은 6회였고 CLI가 보고한
   사용량은 input 79,997 / output 548 / total 80,545 token이며 동적 authorization
   canary의 임시 Web store/Host SQLite/artifact 원문 누출은 0건이다.
+- 같은 날 관리자 승인으로 Runtime Broker 서비스가 Ari Host 사용자 SID에 다시
+  바인딩되었고 일반 사용자 probe가 통과했다. 불변 MCP canary bundle
+  `mcp-stdio-canary-1.0.1-win32-x64`와 exact catalog를 보호 ACL로 설치한 뒤 실제
+  MCP stdio probe 1회와 invoke 3회를 완료했다. cancel과 Agent Host `SIGKILL` 모두
+  exact root/Job descendant orphan 0, credential output leak 0이었고 crash 뒤 service
+  boundary도 정상으로 재확인됐다.
 
 ## 미충족 운영 gate
 
 | 항목 | 상태 | 완료에 필요한 evidence |
 |---|---|---|
-| MCP stdio supervisor | 코드 기준선 충족·운영 검증 대기 | protected catalog/bundle attestation, 별도 `ARI2MCP10`/`AMCP`, Windows Job Object, production composition과 실제 canary를 구현했다. 관리자 설치 승인 뒤 probe/invoke/cancel/Host crash orphan 0 실행 필요 |
+| MCP stdio supervisor | 충족 | protected catalog/bundle attestation, 별도 `ARI2MCP10`/`AMCP`, restricted token·Windows Job Object와 actual probe/invoke 3회, cancel/Host crash root·descendant orphan 0, credential output leak 0 통과 |
 | production Browser adapter | 부분 충족 | 격리 Playwright Chromium 실제 탐색·screenshot·DOM-safe capture와 Host 강제 종료 descendant 3개/orphan 0 통과, credential/cookie 전체 canary 필요 |
 | model Tool round-trip | 충족 | package-bound Work·Chat production composition, 실제 Codex 각 3회, 요청별 사용량과 UI ledger 충족 |
-| 전체 secret canary | 미충족 | process/log/argv/transcript/SQLite export/browser에서 canary 0 |
+| 전체 secret canary | 부분 충족 | MCP credential output leak 0과 기존 Tool SQLite/artifact canary 0은 통과했다. Browser login credential/cookie의 process/log/argv/transcript/SQLite export 전체 canary 필요 |
 
 이 항목들은 외부 package 설치나 실제 Provider/browser runtime을 임의로 활성화하지
 않는 저장소 정책 때문에 자동으로 우회하지 않았다. 따라서 AC-09A~G의 구현 순서는
@@ -92,11 +98,13 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
 - credential은 owned binary frame으로만 Broker에 전달되어 child 환경 구성 직후 모든
   Host/Broker 임시 Buffer가 zeroize된다. stdout/stderr는 bounded frame이며 cancel,
   channel loss, service stop과 timeout은 Job 전체를 종료한다.
-- native `/W4 /WX` 빌드, Agent Host typecheck, 19개 집중 테스트와 ESLint를 통과했다.
-  실제 서비스 교체 및 canary bundle 설치는 시스템 전역 관리자 변경이므로 이 실행에서
-  승인되지 않았다. 따라서 준비된 `test:mcp-stdio:canary`의 실제 probe 1회,
-  invoke 3회, cancel/Host crash exact root·descendant orphan 0 evidence 전에는 운영
-  완료로 판정하지 않는다.
+- native `/W4 /WX` 빌드, Agent Host typecheck, 집중 테스트와 ESLint를 통과했다.
+  관리자 승인 뒤 Runtime Broker를 Ari Host 사용자 SID에 바인딩해 교체하고
+  `mcp-stdio-canary-1.0.1-win32-x64`를 보호 ACL로 설치했다. 실제
+  `test:mcp-stdio:canary`는 probe 1회, invoke 3회, cancel/Host crash exact
+  root·descendant orphan 0, credential output leak 0과 crash 후 service boundary
+  ready를 통과했다. C++ canary stdio는 Windows CRLF 변환을 막도록 binary mode로
+  고정하고 기존 불변 bundle을 덮어쓰지 않고 새 버전으로 게시했다.
 
 ## 후속 진행 기록: Production Browser
 

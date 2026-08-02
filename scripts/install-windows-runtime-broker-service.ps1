@@ -3,6 +3,7 @@ param(
     [string]$BrokerBinary,
     [string]$InstallDirectory = "$env:ProgramFiles\Ari Runtime Broker",
     [string]$WorkspaceRoot = "",
+    [string]$HostSid = "",
     [string]$ResultPath
 )
 
@@ -42,14 +43,23 @@ trap {
     }
     $resultDirectory = Split-Path -Parent $ResultPath
     New-Item -ItemType Directory -Path $resultDirectory -Force -ErrorAction SilentlyContinue | Out-Null
-    [PSCustomObject]@{
+    $failureResult = [PSCustomObject]@{
         schemaVersion = 1
         serviceName = $serviceName
         installed = $false
         runtimeLaunchEnabled = $false
         productionReady = $false
         error = $originalError
-    } | ConvertTo-Json -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -ErrorAction SilentlyContinue
+    }
+    try {
+        [IO.File]::WriteAllText(
+            $ResultPath,
+            ($failureResult | ConvertTo-Json -Compress),
+            [Text.UTF8Encoding]::new($false)
+        )
+    } catch {
+        # The original install failure remains authoritative.
+    }
     [Console]::Error.WriteLine("Runtime Broker installation failed. See: $ResultPath")
     exit 1
 }
@@ -68,7 +78,20 @@ if (-not $resolvedBinary.StartsWith($resolvedProject + [IO.Path]::DirectorySepar
     throw "The Runtime Broker binary must come from this workspace build."
 }
 $expectedHash = (Get-FileHash -LiteralPath $resolvedBinary -Algorithm SHA256).Hash.ToLowerInvariant()
-$hostSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$resolvedHostSidValue = if ([string]::IsNullOrWhiteSpace($HostSid)) {
+    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+} else {
+    $HostSid.Trim()
+}
+if ($resolvedHostSidValue -notmatch '^S-1-5-21-(?:\d+-){3}\d+$') {
+    throw "HostSid must identify the Windows user account that runs Ari Agent Host."
+}
+try {
+    $hostSecurityIdentifier = [Security.Principal.SecurityIdentifier]::new($resolvedHostSidValue)
+} catch {
+    throw "HostSid is not a valid Windows security identifier."
+}
+$hostSid = $hostSecurityIdentifier.Value
 
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
 $installRoot = (Resolve-Path -LiteralPath $InstallDirectory).Path
@@ -155,7 +178,6 @@ $administratorsSid = [Security.Principal.NTAccount]::new("BUILTIN\Administrators
 $systemSid = [Security.Principal.NTAccount]::new("NT AUTHORITY\SYSTEM").Translate([Security.Principal.SecurityIdentifier])
 $localServiceSid = [Security.Principal.NTAccount]::new("NT AUTHORITY\LOCAL SERVICE").Translate([Security.Principal.SecurityIdentifier])
 $brokerServiceSid = [Security.Principal.NTAccount]::new("NT SERVICE\AriRuntimeBroker").Translate([Security.Principal.SecurityIdentifier])
-$hostSecurityIdentifier = [Security.Principal.SecurityIdentifier]::new($hostSid)
 foreach ($entry in @(
     @($administratorsSid, [Security.AccessControl.FileSystemRights]::FullControl),
     @($systemSid, [Security.AccessControl.FileSystemRights]::FullControl),
@@ -185,7 +207,7 @@ $newBinaryPublished = $false
 
 $resultDirectory = Split-Path -Parent $ResultPath
 New-Item -ItemType Directory -Path $resultDirectory -Force | Out-Null
-[PSCustomObject]@{
+$successResult = [PSCustomObject]@{
     schemaVersion = 1
     serviceName = $serviceName
     serviceStatus = (Get-Service -Name $serviceName).Status.ToString()
@@ -200,4 +222,9 @@ New-Item -ItemType Directory -Path $resultDirectory -Force | Out-Null
     )
     runtimeLaunchEnabled = $false
     productionReady = $false
-} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8
+}
+[IO.File]::WriteAllText(
+    $ResultPath,
+    ($successResult | ConvertTo-Json -Compress),
+    [Text.UTF8Encoding]::new($false)
+)

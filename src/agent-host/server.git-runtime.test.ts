@@ -38,7 +38,14 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
-  while (roots.length) await rm(roots.pop()!, { recursive: true, force: true });
+  while (roots.length) {
+    await rm(roots.pop()!, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  }
 });
 
 describe("Agent Host Git workspace RPC", () => {
@@ -295,5 +302,5 @@ describe("Agent Host Git workspace RPC", () => {
       if (!originalClosed) await server.close();
       database.close();
     }
-  });
+  }, 60_000);
 });

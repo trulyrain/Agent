@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
-    [string]$BundleId = "mcp-stdio-canary-1.0.0-win32-x64",
+    [string]$BundleId = "mcp-stdio-canary-1.0.1-win32-x64",
     [string]$SourceRoot,
     [string]$CatalogPath,
+    [string]$HostSid = "",
     [string]$ResultPath
 )
 
@@ -15,6 +16,19 @@ if (-not $ResultPath) { $ResultPath = Join-Path $projectRoot ".ari-build\windows
 
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Administrator elevation is required to install the MCP stdio canary." }
+$resolvedHostSidValue = if ([string]::IsNullOrWhiteSpace($HostSid)) {
+    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+} else {
+    $HostSid.Trim()
+}
+if ($resolvedHostSidValue -notmatch '^S-1-5-21-(?:\d+-){3}\d+$') {
+    throw "HostSid must identify the Windows user account that runs Ari Agent Host."
+}
+try {
+    $hostSecurityIdentifier = [Security.Principal.SecurityIdentifier]::new($resolvedHostSidValue)
+} catch {
+    throw "HostSid is not a valid Windows security identifier."
+}
 $resolvedProject = (Resolve-Path -LiteralPath $projectRoot).Path
 $resolvedSource = (Resolve-Path -LiteralPath $SourceRoot).Path
 $resolvedCatalog = (Resolve-Path -LiteralPath $CatalogPath).Path
@@ -60,13 +74,12 @@ $acl.SetAccessRuleProtection($true, $false)
 $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
 $propagation = [Security.AccessControl.PropagationFlags]::None
 $allow = [Security.AccessControl.AccessControlType]::Allow
-$hostSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $entries = @(
     @([Security.Principal.NTAccount]::new("BUILTIN\Administrators").Translate([Security.Principal.SecurityIdentifier]), [Security.AccessControl.FileSystemRights]::FullControl),
     @([Security.Principal.NTAccount]::new("NT AUTHORITY\SYSTEM").Translate([Security.Principal.SecurityIdentifier]), [Security.AccessControl.FileSystemRights]::FullControl),
     @([Security.Principal.NTAccount]::new("NT AUTHORITY\LOCAL SERVICE").Translate([Security.Principal.SecurityIdentifier]), [Security.AccessControl.FileSystemRights]::ReadAndExecute),
     @([Security.Principal.NTAccount]::new("NT SERVICE\AriRuntimeBroker").Translate([Security.Principal.SecurityIdentifier]), [Security.AccessControl.FileSystemRights]::ReadAndExecute),
-    @($hostSid, [Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    @($hostSecurityIdentifier, [Security.AccessControl.FileSystemRights]::ReadAndExecute)
 )
 foreach ($entry in $entries) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0], $entry[1], $inherit, $propagation, $allow)) }
 Set-Acl -LiteralPath $bundleTarget -AclObject $acl
@@ -74,5 +87,9 @@ Set-Acl -LiteralPath $catalogDirectory -AclObject $acl
 
 $result = [PSCustomObject]@{ schemaVersion = 1; bundleId = $BundleId; manifestHash = $manifest.manifestHash; catalogPath = $catalogTarget; catalogSha256 = $catalogHash; aclHardened = $true; installed = $true; productionReady = $false }
 New-Item -ItemType Directory -Path (Split-Path -Parent $ResultPath) -Force | Out-Null
-$result | ConvertTo-Json -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8
+[IO.File]::WriteAllText(
+    $ResultPath,
+    ($result | ConvertTo-Json -Compress),
+    [Text.UTF8Encoding]::new($false)
+)
 $result | ConvertTo-Json -Compress

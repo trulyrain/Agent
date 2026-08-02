@@ -29,7 +29,19 @@ async function runParent() {
   const context = await createContext(receipt);
   try {
     const probe = await context.adapter.probe({ runtime: context.runtime, credentials: new Map([["credential-slot:api-key", secret]]), signal: new AbortController().signal });
-    assert.equal(probe.ok, true);
+    if (!probe.ok) {
+      try {
+        await context.adapter.invoke(invocationInput(context.runtime, "invocation:mcp:probe-diagnostic", "canary.echo", { diagnostic: true }));
+      } catch (error) {
+        const stage = Number.isInteger(error?.failureStage) ? error.failureStage : "unavailable";
+        const win32 = Number.isInteger(error?.win32Code) ? error.win32Code : "unavailable";
+        const code = typeof error?.code === "string" && /^[a-z_]{1,80}$/u.test(error.code) ? error.code : "unavailable";
+        const kind = typeof error?.name === "string" && /^[A-Za-z]{1,80}(?:Error)?$/u.test(error.name) ? error.name : "Error";
+        const detail = typeof error?.message === "string" && error.message.length <= 200 ? error.message : "unavailable";
+        throw new Error(`MCP probe failed safely (kind=${kind}, code=${code}, brokerStage=${stage}, win32=${win32}, detail=${detail}).`);
+      }
+      throw new Error("MCP probe failed after a successful diagnostic invocation.");
+    }
     let invocationCount = 0;
     for (let round = 1; round <= 3; round += 1) {
       const result = await context.adapter.invoke(invocationInput(context.runtime, `invocation:mcp:positive:${round}`, "canary.echo", { round }));

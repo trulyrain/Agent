@@ -50,6 +50,25 @@ describe("AC-09 Windows Broker MCP production channel", () => {
     expect(broker.cancelObserved).toBe(true);
     expect(broker.exitAckObserved).toBe(true);
   });
+
+  it("surfaces only bounded Broker failure diagnostics and disposes the frame", async () => {
+    const binding = fixtureBinding();
+    const broker = new ScriptedMcpBroker(binding, { stage: 125, win32Code: 5 });
+    const transport = new WindowsBrokerMcpPipeTransport({ open: () => broker, startTimeoutMs: 1_000 });
+
+    await expect(transport.open({
+      command: { commandRef: binding.commandRef, bundleId: binding.bundleId, bundleManifestHash: binding.bundleManifestHash, protocolVersion: "2025-06-18", enabled: true },
+      runtime: {} as never,
+      binding,
+      launchNonce: Buffer.alloc(32, 7),
+      credentials: new Map(),
+      signal: new AbortController().signal,
+    })).rejects.toMatchObject({
+      code: "mcp_channel_rejected",
+      failureStage: 125,
+      win32Code: 5,
+    });
+  });
 });
 
 class ScriptedMcpBroker extends Duplex {
@@ -57,7 +76,10 @@ class ScriptedMcpBroker extends Duplex {
   exitAckObserved = false;
   readonly #binding: WindowsBrokerMcpLaunchBinding;
 
-  constructor(binding: WindowsBrokerMcpLaunchBinding) {
+  constructor(
+    binding: WindowsBrokerMcpLaunchBinding,
+    private readonly failure?: { stage: number; win32Code: number },
+  ) {
     super();
     this.#binding = binding;
   }
@@ -69,6 +91,15 @@ class ScriptedMcpBroker extends Duplex {
       if (chunk.toString("ascii", 0, 4) !== "AMCP") { callback(); return; }
       const kind = chunk.readUInt8(5);
       if (kind === 14) {
+        if (this.failure) {
+          const failure = Buffer.alloc(8);
+          failure.writeUInt32LE(this.failure.stage, 0);
+          failure.writeUInt32LE(this.failure.win32Code, 4);
+          void this.emitFrame("runtime-error", 0, failure);
+          failure.fill(0);
+          callback();
+          return;
+        }
         const start = Buffer.alloc(80);
         start.writeUInt32LE(4242, 0);
         start.fill(9, 16, 48);

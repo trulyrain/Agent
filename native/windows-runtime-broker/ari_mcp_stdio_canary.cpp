@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <fcntl.h>
+#include <io.h>
+
 #include <iostream>
 #include <string>
 
@@ -8,6 +11,11 @@ int wmain(int argc, wchar_t** argv) {
   if (argc == 2 && std::wstring(argv[1]) == L"--child") {
     Sleep(10 * 60 * 1000);
     return 0;
+  }
+  if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+      _setmode(_fileno(stdout), _O_BINARY) == -1 ||
+      _setmode(_fileno(stderr), _O_BINARY) == -1) {
+    return 2;
   }
   std::string line;
   while (std::getline(std::cin, line)) {

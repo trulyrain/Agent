@@ -29,7 +29,9 @@ export class WindowsBrokerMcpChannelError extends Error {
     | "mcp_channel_timeout"
     | "mcp_channel_cancelled"
     | "mcp_channel_rejected"
-    | "mcp_channel_truncated") {
+    | "mcp_channel_truncated",
+    readonly failureStage?: number,
+    readonly win32Code?: number) {
     super("The Windows Runtime Broker MCP channel failed safely.");
     this.name = "WindowsBrokerMcpChannelError";
   }
@@ -166,8 +168,7 @@ class FramedMcpChannel {
     while (true) {
       const frame = await this.next(combined);
       if (frame.kind === "runtime-error") {
-        frame.dispose();
-        throw new WindowsBrokerMcpChannelError("mcp_channel_rejected");
+        throw await runtimeFailure(frame);
       }
       if (frame.kind !== "process-start") {
         frame.dispose();
@@ -212,7 +213,7 @@ class FramedMcpChannel {
       if (frame.kind === "stdout") return frame.consumeAndDispose((payload) => Buffer.from(payload));
       if (frame.kind === "stdout-close") { frame.dispose(); return undefined; }
       if (frame.kind === "stderr" || frame.kind === "stderr-close") { frame.dispose(); continue; }
-      if (frame.kind === "runtime-error") { frame.dispose(); throw new WindowsBrokerMcpChannelError("mcp_channel_rejected"); }
+      if (frame.kind === "runtime-error") throw await runtimeFailure(frame);
       if (frame.kind === "process-exit") {
         frame.dispose();
         await this.ackExit();
@@ -319,6 +320,14 @@ class FramedMcpChannel {
     this.#failure = error;
     for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
   }
+}
+
+async function runtimeFailure(frame: OwnedWindowsBrokerMcpFrame): Promise<WindowsBrokerMcpChannelError> {
+  return frame.consumeAndDispose((payload) => new WindowsBrokerMcpChannelError(
+    "mcp_channel_rejected",
+    payload.readUInt32LE(0),
+    payload.readUInt32LE(4),
+  ));
 }
 
 function write(stream: Duplex, bytes: Uint8Array): Promise<void> {

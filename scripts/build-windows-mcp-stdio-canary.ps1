@@ -4,7 +4,7 @@ param([string]$OutputDirectory)
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 $projectRoot = Split-Path -Parent $PSScriptRoot
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot ".ari-build\managed-tools\mcp-stdio-canary-1.0.0-win32-x64\bin" }
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot ".ari-build\managed-tools\mcp-stdio-canary-1.0.1-win32-x64\bin" }
 $source = Join-Path $projectRoot "native\windows-runtime-broker\ari_mcp_stdio_canary.cpp"
 $output = Join-Path $OutputDirectory "mcp-server.exe"
 $object = Join-Path $OutputDirectory "ari_mcp_stdio_canary.obj"

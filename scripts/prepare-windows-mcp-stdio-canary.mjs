@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const bundleId = "mcp-stdio-canary-1.0.0-win32-x64";
+const bundleId = "mcp-stdio-canary-1.0.1-win32-x64";
 const bundleRoot = path.join(root, ".ari-build", "managed-tools", bundleId);
 const executable = path.join(bundleRoot, "bin", "mcp-server.exe");
 const bytes = await readFile(executable);
@@ -17,7 +17,7 @@ const payload = {
   platform: "win32",
   architecture: "x64",
   packageName: "ari-mcp-stdio-canary",
-  packageVersion: "1.0.0",
+  packageVersion: "1.0.1",
   protocolVersion: "2025-06-18",
   entrypointRelativePath: identity.relativePath,
   files: [identity],

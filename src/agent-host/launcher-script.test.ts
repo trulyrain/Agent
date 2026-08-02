@@ -169,6 +169,50 @@ describe("Agent Cloud launcher contract", () => {
     expect(policySource).toContain("Assert-Administrator");
   });
 
+  it("binds elevated Runtime Broker installs to the explicit Agent Host user SID", async () => {
+    const serviceInstaller = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "install-windows-runtime-broker-service.ps1",
+      ),
+      "utf8",
+    );
+    const mcpInstaller = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "install-windows-mcp-stdio-canary.ps1",
+      ),
+      "utf8",
+    );
+
+    for (const installer of [serviceInstaller, mcpInstaller]) {
+      expect(installer).toContain('[string]$HostSid = ""');
+      expect(installer).toContain("$HostSid.Trim()");
+      expect(installer).toContain(
+        "HostSid must identify the Windows user account that runs Ari Agent Host.",
+      );
+      expect(installer).toContain(
+        "[Security.Principal.SecurityIdentifier]::new($resolvedHostSidValue)",
+      );
+      expect(installer).toContain(
+        "@($hostSecurityIdentifier, [Security.AccessControl.FileSystemRights]::ReadAndExecute)",
+      );
+      expect(installer).toContain("[IO.File]::WriteAllText(");
+      expect(installer).toContain("[Text.UTF8Encoding]::new($false)");
+      expect(installer).not.toContain(
+        "Set-Content -LiteralPath $ResultPath -Encoding utf8",
+      );
+    }
+    expect(serviceInstaller).toContain(
+      "$hostSid = $hostSecurityIdentifier.Value",
+    );
+    expect(serviceInstaller).toContain(
+      "$binaryPath = ('\"{0}\" --service {1}' -f $target, $hostSid)",
+    );
+  });
+
   it("fails closed on UNC, symlink, or junction database path components before startup", () => {
     const assertion = source.indexOf(
       "function Assert-NonReparseDatabasePath",
