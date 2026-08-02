@@ -84,6 +84,9 @@ package/capability registry와 AC-09A unprobed 기준선은 보존해야 한다.
   redaction과 Host shutdown resource close를 확인했다.
 - 강제 browser process crash 후 orphan 0 및 실제 로그인 credential/cookie 전 구간
   canary는 아직 수행하지 않았으므로 AC09-07/09 전체 완료 판정은 보류한다.
+- Browser disconnect 시 adapter가 소유 session/context를 즉시 폐기하고, 다음 실패한
+  navigation/capture는 durable session을 `failed`로 정규화한다. 실제 OS process tree의
+  orphan-0 판정은 여전히 별도 강제-crash canary가 필요하다.
 
 ## 후속 진행 기록: Tool result와 모델 round-trip
 

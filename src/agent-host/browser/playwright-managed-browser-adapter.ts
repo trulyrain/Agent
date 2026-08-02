@@ -108,7 +108,12 @@ export class PlaywrightManagedBrowserAdapter implements ManagedBrowserAdapter {
     this.#launchAttempt = attempt;
     try {
       const browser = await attempt;
-      browser.on("disconnected", () => { if (this.#browser === browser) this.#browser = undefined; });
+      browser.on("disconnected", () => {
+        if (this.#browser === browser) this.#browser = undefined;
+        const sessions = [...this.#sessions.values()];
+        this.#sessions.clear();
+        for (const session of sessions) void session.context.close().catch(() => undefined);
+      });
       this.#browser = browser;
       return browser;
     } finally {

@@ -29,10 +29,20 @@ describe("AC-09 production Playwright Browser adapter", () => {
     expect(route.continue).not.toHaveBeenCalled();
     await adapter.shutdown();
   });
+
+  it("drops owned sessions when the Browser process disconnects", async () => {
+    const fixture = browserFixture();
+    const adapter = new PlaywrightManagedBrowserAdapter({ launch: async () => fixture.browser as never });
+    await adapter.open({ sessionId: "browser:crash", allowedOrigins: ["https://docs.example"], signal: new AbortController().signal });
+    fixture.disconnect();
+    await expect(adapter.navigate({ sessionId: "browser:crash", tabId: "tab:crash", url: "https://docs.example/", signal: new AbortController().signal })).rejects.toThrow(/unavailable/iu);
+    expect(fixture.context.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 function browserFixture() {
   let routeHandler: ((route: never) => Promise<void>) | undefined;
+  let disconnected: (() => void) | undefined;
   const page = {
     goto: vi.fn(async () => undefined),
     url: vi.fn(() => "https://docs.example/page"),
@@ -51,10 +61,10 @@ function browserFixture() {
   const browser = {
     isConnected: vi.fn(() => true),
     newContext: vi.fn(async () => context),
-    on: vi.fn(),
+    on: vi.fn((event, handler) => { if (event === "disconnected") disconnected = handler; }),
     close: vi.fn(async () => undefined),
   };
-  return { browser, context, page, get routeHandler() { return routeHandler as ((route: typeof routeFixture) => Promise<void>) | undefined; } };
+  return { browser, context, page, disconnect: () => disconnected?.(), get routeHandler() { return routeHandler as ((route: typeof routeFixture) => Promise<void>) | undefined; } };
 }
 
 const routeFixture = { request: () => ({ url: () => "https://example.com" }), continue: async () => undefined, abort: async () => undefined };

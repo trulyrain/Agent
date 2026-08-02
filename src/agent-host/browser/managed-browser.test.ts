@@ -50,6 +50,21 @@ describe("AC-09D managed Browser boundary", () => {
     expect(adapter.navigate).not.toHaveBeenCalled();
     expect(engine.recover("2026-08-02T03:01:00.000Z")).toMatchObject([{ state: "interrupted", failureCode: "host_restarted" }]);
   });
+
+  it("fails and closes a durable session when Browser navigation crashes", async () => {
+    const fixture = setup();
+    const adapter: ManagedBrowserAdapter = {
+      open: vi.fn(),
+      navigate: vi.fn(async () => { throw new Error("browser disconnected"); }),
+      capture: vi.fn(),
+      close: vi.fn(),
+    };
+    const engine = new ManagedBrowserEngine({ journal: fixture.journal, adapter });
+    await engine.create(createInput());
+    await expect(engine.navigate({ idempotencyKey: "browser:navigate:crash", sessionId: "browser:fixture", expectedVersion: 1, tabId: "tab:main", url: "https://docs.example/page", timestamp: NOW })).rejects.toThrow(/disconnected/iu);
+    expect(fixture.journal.get("browser:fixture")).toMatchObject({ state: "failed", failureCode: "navigation_failed" });
+    expect(adapter.close).toHaveBeenCalledWith({ sessionId: "browser:fixture" });
+  });
 });
 
 function setup() {
