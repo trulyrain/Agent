@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A durable schedule contract 구현, dispatch/UI 미착수**
+상태: **AC-10A/B durable schedule·request blob 구현, dispatch/UI 미착수**
 작성 기준일: 2026-08-04
 
 ## 목표
@@ -45,7 +45,6 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- schedule request 원문 저장
 - due-time worker와 실제 Provider/Agent 호출
 - missed-run `run-once` 실행
 - notification 또는 OS toast
@@ -65,8 +64,17 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - 동일 create idempotency key replay
 - durable payload에 request 원문 없음
 
+## AC-10B evidence
+
+- 1 MiB 이하 strict UTF-8 request만 허용
+- `blobs/sha256/<prefix>/<digest>` immutable write와 restart read
+- blob reference, expected hash와 byte count를 모두 다시 검증
+- traversal, 변조, 잘못된 UTF-8와 oversized payload 거절
+- 실제 request canary는 blob에만 존재하고 SQLite aggregate/outbox byte scan 누출 0
+- raw request를 오류, event 또는 command payload에 넣지 않음
+
 ## Rollback
 
-AC-10A는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A/B는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`만 사용한다. 코드를 rollback해도 기존 AC-09 경로와
 schema v9에는 영향이 없으며, 인식되지 않는 `assistant-schedule` aggregate는 실행되지 않는다.

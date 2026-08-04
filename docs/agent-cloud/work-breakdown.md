@@ -432,16 +432,19 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 6. AC-10F Scheduled UI와 history
 7. AC-10G restart/DST/clock/budget/secret/accessibility canary
 
-### AC-10A 현재 판정
+### AC-10A/B 현재 판정
 
 2026-08-04 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
 occurrence fence를 구현했다. Schedule state에는 request 원문 대신 content-addressed
 blob reference, SHA-256과 byte count만 둔다. schema migration과 public RPC/UI는 아직
 추가하지 않았다. 집중 테스트는 timezone/DST, idempotent create, stale occurrence,
-one-off completion과 DB 재시작 복구를 통과했다.
+one-off completion과 DB 재시작 복구를 통과했다. AC-10B request store는 1 MiB 이하
+strict UTF-8만 content hash로 immutable 저장하고 read 때 path/hash/count를 다시
+검증한다. traversal·변조·oversized를 거절하고 request canary의 SQLite 누출 0을
+확인했다.
 
-AC-10B 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
+AC-10C 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
 실행된다고 표시하지 않는다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
 
