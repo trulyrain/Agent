@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A~G·AC-09A~G 완료, AC-07 DNS/TLS 실제 원격 canary 보류**
+상태: **AC-08A~G·AC-09A~G 완료, AC-10A Scheduled contract 구현, AC-07 DNS/TLS 실제 원격 canary 보류**
 작성 기준일: 2026-08-02
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -48,6 +48,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-09 Managed Tools & Browser Runtime 규격](./ac09-managed-tools-browser-spec.md): capability-bound runtime, credential/probe, supervised MCP와 managed Browser 후속 계약
 - [AC-09A Managed Tool Runtime Binding 보고서](./ac09a-managed-tool-runtime-report.md): fail-closed Host aggregate/RPC/API와 AC09-01/02 검증 결과
 - [AC-09 Managed Tools & Browser 구현 보고서](./ac09-implementation-report.md): credential/probe/invocation/Browser/UI/orchestrator 구현과 실제 운영 canary evidence
+- [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md): durable Schedule, timezone/DST, dispatch·알림·UI의 단계별 안전 계약
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계

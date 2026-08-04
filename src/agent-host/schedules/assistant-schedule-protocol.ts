@@ -1,0 +1,118 @@
+import { z } from "zod";
+
+const idSchema = z.string().trim().min(2).max(160).regex(/^[a-z0-9][a-z0-9._:-]*$/u);
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const timestampSchema = z.string().datetime();
+const localTimeSchema = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
+const timeZoneSchema = z.string().trim().min(1).max(100).superRefine((value, context) => {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value }).format(0);
+  } catch {
+    context.addIssue({ code: "custom", message: "Schedule timeZone must be a supported IANA zone." });
+  }
+});
+
+export const assistantScheduleTriggerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("once"), at: timestampSchema }).strict(),
+  z.object({
+    kind: z.literal("daily"),
+    localTime: localTimeSchema,
+    timeZone: timeZoneSchema,
+    dstGapPolicy: z.literal("skip").default("skip"),
+    dstOverlapPolicy: z.literal("earlier").default("earlier"),
+  }).strict(),
+  z.object({
+    kind: z.literal("weekly"),
+    daysOfWeek: z.array(z.number().int().min(1).max(7)).min(1).max(7),
+    localTime: localTimeSchema,
+    timeZone: timeZoneSchema,
+    dstGapPolicy: z.literal("skip").default("skip"),
+    dstOverlapPolicy: z.literal("earlier").default("earlier"),
+  }).strict().superRefine((value, context) => {
+    if (new Set(value.daysOfWeek).size !== value.daysOfWeek.length) {
+      context.addIssue({ code: "custom", message: "Weekly schedule days must be unique.", path: ["daysOfWeek"] });
+    }
+  }),
+]);
+
+export type AssistantScheduleTrigger = z.infer<typeof assistantScheduleTriggerSchema>;
+
+export const assistantScheduleRequestSchema = z.object({
+  blobRef: z.string().regex(/^blobs\/sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u),
+  sha256: digestSchema,
+  byteCount: z.number().int().positive().max(1_048_576),
+}).strict();
+
+export const assistantScheduleSchema = z.object({
+  schemaVersion: z.literal(1),
+  scheduleId: idSchema,
+  version: z.number().int().positive().safe(),
+  displayName: z.string().trim().min(1).max(160),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid().optional(),
+  mode: z.literal("work"),
+  request: assistantScheduleRequestSchema,
+  trigger: assistantScheduleTriggerSchema,
+  state: z.enum(["paused", "active", "completed", "archived"]),
+  misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
+  overlapPolicy: z.literal("skip").default("skip"),
+  nextRunAt: timestampSchema.optional(),
+  lastScheduledFor: timestampSchema.optional(),
+  lastDispatchedAt: timestampSchema.optional(),
+  createdAt: timestampSchema,
+  updatedAt: timestampSchema,
+}).strict().superRefine((value, context) => {
+  if (value.state === "active" && !value.nextRunAt) {
+    context.addIssue({ code: "custom", message: "An active schedule requires nextRunAt.", path: ["nextRunAt"] });
+  }
+  if (value.state !== "active" && value.nextRunAt) {
+    context.addIssue({ code: "custom", message: "Only an active schedule may retain nextRunAt.", path: ["nextRunAt"] });
+  }
+  if ((value.lastScheduledFor && !value.lastDispatchedAt) || (!value.lastScheduledFor && value.lastDispatchedAt)) {
+    context.addIssue({ code: "custom", message: "Schedule dispatch timestamps must be recorded together." });
+  }
+});
+
+export type AssistantSchedule = z.infer<typeof assistantScheduleSchema>;
+
+export const assistantScheduleCreateParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  scheduleId: idSchema,
+  displayName: z.string().trim().min(1).max(160),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid().optional(),
+  request: assistantScheduleRequestSchema,
+  trigger: assistantScheduleTriggerSchema,
+  misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
+  timestamp: timestampSchema,
+}).strict();
+
+export type AssistantScheduleCreateParams = z.input<typeof assistantScheduleCreateParamsSchema>;
+
+export const assistantScheduleUpdateParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  scheduleId: idSchema,
+  expectedVersion: z.number().int().positive().safe(),
+  displayName: z.string().trim().min(1).max(160),
+  request: assistantScheduleRequestSchema,
+  trigger: assistantScheduleTriggerSchema,
+  misfirePolicy: z.enum(["skip", "run-once"]),
+  timestamp: timestampSchema,
+}).strict();
+
+export type AssistantScheduleUpdateParams = z.infer<typeof assistantScheduleUpdateParamsSchema>;
+
+export const assistantScheduleTransitionParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  scheduleId: idSchema,
+  expectedVersion: z.number().int().positive().safe(),
+  timestamp: timestampSchema,
+}).strict();
+
+export type AssistantScheduleTransitionParams = z.infer<typeof assistantScheduleTransitionParamsSchema>;
+
+export const assistantScheduleDispatchParamsSchema = assistantScheduleTransitionParamsSchema.extend({
+  scheduledFor: timestampSchema,
+}).strict();
+
+export type AssistantScheduleDispatchParams = z.infer<typeof assistantScheduleDispatchParamsSchema>;

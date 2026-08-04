@@ -417,6 +417,34 @@ ciphertext leak 0 canary를 통과했다. 이에 따라 AC-09 전체를 완료 �
 세부 evidence는 [AC-09 Managed Tools & Browser Runtime 구현 보고서](./ac09-implementation-report.md)와
 [실행 규격](./ac09-managed-tools-browser-spec.md)을 따른다.
 
+## AC-10 — Scheduled Assistant
+
+목표: 기존 Agent Host의 SQLite lease·queue·outbox를 사용해 one-off·반복 Work를
+timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·예산을 사용자가 통제한다.
+
+작업 순서:
+
+1. AC-10A versioned Schedule aggregate와 recurrence
+2. AC-10B content-addressed request blob
+3. AC-10C scheduler lease/epoch 기반 due dispatch와 missed-run
+4. AC-10D Project/Agent/policy/budget-bound Work composition
+5. AC-10E notification ledger와 quiet hours
+6. AC-10F Scheduled UI와 history
+7. AC-10G restart/DST/clock/budget/secret/accessibility canary
+
+### AC-10A 현재 판정
+
+2026-08-04 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
+recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
+occurrence fence를 구현했다. Schedule state에는 request 원문 대신 content-addressed
+blob reference, SHA-256과 byte count만 둔다. schema migration과 public RPC/UI는 아직
+추가하지 않았다. 집중 테스트는 timezone/DST, idempotent create, stale occurrence,
+one-off completion과 DB 재시작 복구를 통과했다.
+
+AC-10B 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
+실행된다고 표시하지 않는다. 세부 계약은
+[AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
+
 ## 첫 구현 묶음
 
 Phase 1이 닫힌 직후에는 다음 순서만 수행한다.

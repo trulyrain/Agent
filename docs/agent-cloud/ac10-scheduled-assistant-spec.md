@@ -1,0 +1,72 @@
+# AC-10 Scheduled Assistant 실행 규격
+
+상태: **AC-10A durable schedule contract 구현, dispatch/UI 미착수**
+작성 기준일: 2026-08-04
+
+## 목표
+
+Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에 중복 없이 시작하고,
+사용자가 next/last run, pause/resume, 이력, 승인과 예산 상태를 통제하게 한다.
+
+## 단계
+
+1. **AC-10A Schedule contract**: versioned Host aggregate, recurrence, timezone/DST,
+   pause/resume/archive와 exact occurrence fence
+2. **AC-10B Request blob**: 업무 지시 원문을 content-addressed Host blob에 저장하고
+   aggregate/RPC/outbox에는 hash/count/reference만 유지
+3. **AC-10C Durable dispatch**: next occurrence를 기존 scheduler lease/epoch와
+   `queue_jobs`에 원자적으로 결합하고 duplicate/missed-run/overlap을 차단
+4. **AC-10D Work composition**: schedule snapshot을 기존 Project/Thread/Agent team,
+   permission, Provider/model revision과 예산 정책에 결합
+5. **AC-10E Notification ledger**: 완료·실패·승인 필요 event의 민감정보 없는 inbox,
+   quiet hours와 browser/desktop delivery
+6. **AC-10F Scheduled UI**: create/edit/pause/resume/archive/history, next/last run과
+   timezone 표시를 desktop/tablet/360px에서 제공
+7. **AC-10G 운영 gate**: restart/takeover, DST, clock jump, long-offline, budget,
+   secret/accessibility canary
+
+앞 단계가 실패하면 뒤 단계를 활성화하거나 완료로 표시하지 않는다.
+
+## AC-10A 계약
+
+- Schedule은 `assistant-schedule` aggregate이며 Agent Host가 sole writer다.
+- 새 Schedule은 항상 `paused`로 생성한다. 명시적 activate가 미래 occurrence를
+  계산한 뒤에만 `active`가 된다.
+- 실행 원문은 aggregate에 저장하지 않는다. `blobRef + SHA-256 + byteCount`만 저장한다.
+- Schedule은 정확한 Project와 선택적 Thread, `work` 모드에만 결합한다. Chat 응답을
+  백그라운드에서 조용히 생성하는 경로는 제공하지 않는다.
+- recurrence는 one-off, daily, weekly를 지원한다. IANA timezone을 검증하며 DST gap은
+  해당 occurrence를 건너뛰고 overlap은 이른 instant 하나만 선택한다.
+- `nextRunAt`과 `expectedVersion`이 모두 일치해야 dispatch occurrence를 기록한다.
+- pause는 `nextRunAt`을 제거한다. one-off dispatch는 `completed`, 반복 dispatch는 다음
+  occurrence가 있는 `active`로 전이한다. 삭제는 비파괴 `archived`다.
+- mutation은 durable idempotency key와 state/outbox transaction을 사용한다.
+
+## 아직 활성화하지 않는 기능
+
+- Web API와 Scheduled UI
+- schedule request 원문 저장
+- due-time worker와 실제 Provider/Agent 호출
+- missed-run `run-once` 실행
+- notification 또는 OS toast
+- 예산 예약과 background approval
+
+따라서 AC-10A aggregate가 존재한다는 사실만으로 예약 업무가 실행된다고 표시하지 않는다.
+
+## AC-10A evidence
+
+- one-off/daily/weekly의 strictly-after 계산
+- `Asia/Seoul` 지역 시간 변환
+- `America/New_York` spring gap skip과 fall overlap earlier 선택
+- 잘못된 IANA timezone과 중복 weekday 거절
+- paused create → active → exact dispatch → next occurrence → pause
+- DB close/reopen 뒤 동일 aggregate 복구
+- one-off completed, stale version과 잘못된 occurrence 거절
+- 동일 create idempotency key replay
+- durable payload에 request 원문 없음
+
+## Rollback
+
+AC-10A는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+`durable_commands`, `outbox_events`만 사용한다. 코드를 rollback해도 기존 AC-09 경로와
+schema v9에는 영향이 없으며, 인식되지 않는 `assistant-schedule` aggregate는 실행되지 않는다.
