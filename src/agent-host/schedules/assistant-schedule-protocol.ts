@@ -59,6 +59,9 @@ export const assistantScheduleSchema = z.object({
   nextRunAt: timestampSchema.optional(),
   lastScheduledFor: timestampSchema.optional(),
   lastDispatchedAt: timestampSchema.optional(),
+  lastEvaluatedFor: timestampSchema.optional(),
+  lastOutcome: z.enum(["dispatched", "misfire-skipped", "overlap-skipped"]).optional(),
+  lastJobId: idSchema.optional(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((value, context) => {
@@ -116,3 +119,32 @@ export const assistantScheduleDispatchParamsSchema = assistantScheduleTransition
 }).strict();
 
 export type AssistantScheduleDispatchParams = z.infer<typeof assistantScheduleDispatchParamsSchema>;
+
+export const assistantScheduleDueDispatchParamsSchema = z.object({
+  schedulerLeaseName: idSchema,
+  ownerId: idSchema,
+  schedulerEpoch: z.number().int().positive().safe(),
+  now: timestampSchema,
+  limit: z.number().int().min(1).max(100).default(25),
+  misfireGraceMs: z.number().int().min(0).max(24 * 60 * 60 * 1_000).default(5 * 60 * 1_000),
+}).strict();
+
+export type AssistantScheduleDueDispatchParams = z.input<
+  typeof assistantScheduleDueDispatchParamsSchema
+>;
+
+export const assistantScheduleDispatchJobSchema = z.object({
+  schemaVersion: z.literal(1),
+  scheduleId: idSchema,
+  scheduleVersion: z.number().int().positive().safe(),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid().optional(),
+  mode: z.literal("work"),
+  request: assistantScheduleRequestSchema,
+  scheduledFor: timestampSchema,
+  enqueuedAt: timestampSchema,
+}).strict();
+
+export type AssistantScheduleDispatchJob = z.infer<
+  typeof assistantScheduleDispatchJobSchema
+>;

@@ -317,6 +317,60 @@ describe("AgentHostService Runtime terminal consumer RPC", () => {
 });
 
 describe("AgentHostService scheduler lease-loss containment", () => {
+  it("queues a due assistant schedule from the Host heartbeat after lease recovery", async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-agent-host-service-schedule-"),
+    );
+    const database = new AgentHostDatabase(path.join(directory, "host.db"));
+    const resource: (typeof resources)[number] = { database, directory };
+    resources.push(resource);
+    let nowMs = Date.parse("2026-08-04T00:30:00.000Z");
+    const service = new AgentHostService(database, {
+      hostId: "host-schedule",
+      schedulerLeaseTtlMs: 1_000,
+      runtimeDirectory: path.join(directory, "runtime"),
+      now: () => nowMs,
+    });
+    resource.stop = () => service.stop();
+    await service.start();
+    const request = {
+      blobRef: `blobs/sha256/aa/${"a".repeat(64)}`,
+      sha256: "a".repeat(64),
+      byteCount: 128,
+    };
+    const created = service.assistantSchedules.create({
+      idempotencyKey: "schedule:service:create",
+      scheduleId: "schedule:service-heartbeat",
+      displayName: "Service heartbeat schedule",
+      projectId: "11111111-1111-4111-8111-111111111111",
+      request,
+      trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+      misfirePolicy: "run-once",
+      timestamp: new Date(nowMs).toISOString(),
+    });
+    service.assistantSchedules.activate({
+      idempotencyKey: "schedule:service:activate",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      timestamp: new Date(nowMs).toISOString(),
+    });
+
+    nowMs = Date.parse("2026-08-05T00:00:02.000Z");
+    await vi.waitFor(() => {
+      expect(service.assistantSchedules.get(created.schedule.scheduleId)).toMatchObject({
+        version: 3,
+        lastOutcome: "dispatched",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+      });
+    }, { timeout: 3_000, interval: 50 });
+    const scheduled = service.assistantSchedules.get(created.schedule.scheduleId)!;
+    expect(database.getJob(scheduled.lastJobId!)).toMatchObject({
+      jobType: "assistant.schedule.dispatch",
+      state: "queued",
+      attemptCount: 0,
+    });
+  });
+
   it("does not advertise readiness from a database-held lease without the in-memory fence", async () => {
     const directory = await mkdtemp(
       path.join(os.tmpdir(), "ari-agent-host-service-health-fence-"),

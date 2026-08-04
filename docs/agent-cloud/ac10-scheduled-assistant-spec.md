@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A/B durable schedule·request blob 구현, dispatch/UI 미착수**
+상태: **AC-10A~C durable schedule·request blob·due queue 구현, Work composition/UI 미착수**
 작성 기준일: 2026-08-04
 
 ## 목표
@@ -42,15 +42,29 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   occurrence가 있는 `active`로 전이한다. 삭제는 비파괴 `archived`다.
 - mutation은 durable idempotency key와 state/outbox transaction을 사용한다.
 
+## AC-10C durable dispatch 계약
+
+- Host heartbeat만 현재 scheduler lease/epoch를 사용해 due Schedule을 스캔한다.
+- exact occurrence의 expected Schedule version, state/outbox와 queue job은 하나의
+  SQLite immediate transaction에서 변경된다.
+- job ID는 `scheduleId + scheduledFor`의 SHA-256에서 결정되며 같은 occurrence의
+  replay와 takeover가 두 번째 queue job을 만들지 못한다.
+- queue payload에는 Project/Thread와 request의 blob reference/hash/count만 있으며
+  업무 지시 원문, credential, workspace 절대경로는 없다.
+- 기본 5분 grace 뒤 `skip`은 다음 미래 occurrence로 전진하고, `run-once`는 밀린
+  occurrence 하나만 queue한 뒤 backlog를 건너뛴다.
+- 이전 occurrence job이 queued/running이면 `overlapPolicy=skip`이 새 job을 만들지
+  않고 다음 미래 occurrence로 전진한다.
+- 이 job을 실제 Run으로 composition하고 완료시키는 consumer는 AC-10D에서만 추가한다.
+
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- due-time worker와 실제 Provider/Agent 호출
-- missed-run `run-once` 실행
+- queue job의 실제 Work/Provider/Agent composition
 - notification 또는 OS toast
 - 예산 예약과 background approval
 
-따라서 AC-10A aggregate가 존재한다는 사실만으로 예약 업무가 실행된다고 표시하지 않는다.
+따라서 AC-10C queue job이 존재한다는 사실만으로 예약 업무가 실행됐다고 표시하지 않는다.
 
 ## AC-10A evidence
 
@@ -73,8 +87,19 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - 실제 request canary는 blob에만 존재하고 SQLite aggregate/outbox byte scan 누출 0
 - raw request를 오류, event 또는 command payload에 넣지 않음
 
+## AC-10C evidence
+
+- state/outbox/durable command/queue의 두 failure point 원자 rollback
+- exact occurrence queue 1건과 동일 tick replay 0건
+- 만료된 owner epoch 거절과 takeover owner의 queue 1건
+- Host heartbeat가 lease recovery 뒤 due Schedule을 queue함
+- long-offline `skip`과 `run-once`가 과거 backlog를 반복 생성하지 않음
+- 이전 queued job이 남은 다음 occurrence에서 overlap job 0건
+- Schedule 집중 테스트 13건과 Service 포함 집중 테스트 26건 통과
+
 ## Rollback
 
-AC-10A/B는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
-`durable_commands`, `outbox_events`만 사용한다. 코드를 rollback해도 기존 AC-09 경로와
-schema v9에는 영향이 없으며, 인식되지 않는 `assistant-schedule` aggregate는 실행되지 않는다.
+AC-10A~C는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+`durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
+기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
+`assistant.schedule.dispatch` job은 generic worker가 claim하지 않는다.

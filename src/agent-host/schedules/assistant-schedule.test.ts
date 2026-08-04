@@ -102,3 +102,225 @@ describe("AC-10A assistant schedule journal", () => {
     database.close();
   });
 });
+
+describe("AC-10C durable due dispatch", () => {
+  it("atomically advances an exact occurrence and queues one reference-only Work job", async () => {
+    const { database, journal } = await activeDailySchedule("schedule:dispatch-exact");
+    const now = "2026-08-05T00:00:02.000Z";
+    const lease = database.acquireLease("scheduler", "host-a", 60_000, Date.parse(now));
+
+    const dispatched = journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      now,
+    });
+
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      outcome: "dispatched",
+      replayed: false,
+      schedule: {
+        state: "active",
+        version: 3,
+        lastEvaluatedFor: "2026-08-05T00:00:00.000Z",
+        lastOutcome: "dispatched",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+      },
+      job: {
+        jobType: "assistant.schedule.dispatch",
+        state: "queued",
+        recoveryPolicy: "retry",
+      },
+    });
+    expect(journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      now,
+    })).toEqual([]);
+    expect(JSON.stringify(dispatched)).not.toContain("scheduled request canary");
+    expect(dispatched[0].job?.payload).toMatchObject({
+      schemaVersion: 1,
+      scheduleId: "schedule:dispatch-exact",
+      scheduleVersion: 3,
+      mode: "work",
+      request: REQUEST,
+    });
+    database.close();
+  });
+
+  it("applies missed-run skip and run-once without replaying an offline backlog", async () => {
+    const skipped = await activeDailySchedule("schedule:misfire-skip", "skip");
+    const runOnce = await activeDailySchedule("schedule:misfire-once", "run-once");
+    const now = "2026-08-05T02:00:00.000Z";
+    const skippedLease = skipped.database.acquireLease("scheduler", "host-skip", 60_000, Date.parse(now));
+    const onceLease = runOnce.database.acquireLease("scheduler", "host-once", 60_000, Date.parse(now));
+
+    const skippedResult = skipped.journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-skip",
+      schedulerEpoch: skippedLease.epoch!,
+      now,
+      misfireGraceMs: 60_000,
+    });
+    expect(skippedResult[0]).toMatchObject({
+      outcome: "misfire-skipped",
+      schedule: {
+        lastOutcome: "misfire-skipped",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+      },
+    });
+    expect(skippedResult[0]).not.toHaveProperty("job");
+
+    const runOnceResult = runOnce.journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-once",
+      schedulerEpoch: onceLease.epoch!,
+      now,
+      misfireGraceMs: 60_000,
+    });
+    expect(runOnceResult[0]).toMatchObject({
+      outcome: "dispatched",
+      schedule: {
+        lastScheduledFor: "2026-08-05T00:00:00.000Z",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+      },
+      job: { state: "queued" },
+    });
+    expect(runOnce.journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-once",
+      schedulerEpoch: onceLease.epoch!,
+      now,
+      misfireGraceMs: 60_000,
+    })).toEqual([]);
+    skipped.database.close();
+    runOnce.database.close();
+  });
+
+  it("skips overlap while the prior occurrence remains queued", async () => {
+    const { database, journal } = await activeDailySchedule("schedule:overlap");
+    const firstNow = "2026-08-05T00:00:02.000Z";
+    const lease = database.acquireLease("scheduler", "host-a", 24 * 60 * 60 * 1_000, Date.parse(firstNow));
+    const first = journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      now: firstNow,
+    });
+    const priorJobId = first[0].job!.jobId;
+
+    const second = journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      now: "2026-08-06T00:00:01.000Z",
+    });
+    expect(second[0]).toMatchObject({
+      outcome: "overlap-skipped",
+      schedule: {
+        lastJobId: priorJobId,
+        lastOutcome: "overlap-skipped",
+        nextRunAt: "2026-08-07T00:00:00.000Z",
+      },
+    });
+    expect(second[0]).not.toHaveProperty("job");
+    expect(database.getJob(priorJobId)).toMatchObject({ state: "queued" });
+    database.close();
+  });
+
+  it("fences a stale scheduler and creates no duplicate after takeover", async () => {
+    const { database, journal } = await activeDailySchedule("schedule:takeover");
+    const dueMs = Date.parse("2026-08-05T00:00:02.000Z");
+    const first = database.acquireLease("scheduler", "host-a", 1_000, dueMs - 2_000);
+    const takeover = database.acquireLease("scheduler", "host-b", 60_000, dueMs);
+    expect(takeover).toMatchObject({ acquired: true, epoch: first.epoch! + 1 });
+    expect(() => journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: first.epoch!,
+      now: "2026-08-05T00:00:02.000Z",
+    })).toThrow(/lease fence/iu);
+
+    const dispatched = journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-b",
+      schedulerEpoch: takeover.epoch!,
+      now: "2026-08-05T00:00:02.000Z",
+    });
+    expect(dispatched).toHaveLength(1);
+    expect(journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-b",
+      schedulerEpoch: takeover.epoch!,
+      now: "2026-08-05T00:00:02.000Z",
+    })).toEqual([]);
+    expect(database.getJob(dispatched[0].job!.jobId)).toMatchObject({ attemptCount: 0 });
+    database.close();
+  });
+
+  it("rolls schedule, outbox, durable command and queue back together", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-atomic-"));
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+    const lease = database.acquireLease("scheduler", "host-a", 60_000, 1_000);
+    for (const failPoint of ["after-transition", "after-queue"] as const) {
+      const suffix = failPoint.replace("after-", "");
+      expect(() => database.transitionStateWithQueueJob({
+        schedulerLeaseName: "scheduler",
+        ownerId: "host-a",
+        schedulerEpoch: lease.epoch!,
+        nowMs: 1_000,
+        transition: {
+          aggregateType: "assistant-schedule",
+          aggregateId: `schedule:atomic-${suffix}`,
+          expectedVersion: 0,
+          nextState: "active",
+          statePayload: { canary: suffix },
+          eventType: "assistant.schedule.dispatched",
+          eventPayload: {},
+          idempotencyKey: `schedule:atomic:${suffix}`,
+          commandPayload: { suffix, jobId: `job:atomic-${suffix}` },
+        },
+        queueJob: {
+          jobId: `job:atomic-${suffix}`,
+          jobType: "assistant.schedule.dispatch",
+          payload: { suffix },
+        },
+        failPoint,
+      })).toThrow(/Injected failure/iu);
+      expect(database.aggregateState("assistant-schedule", `schedule:atomic-${suffix}`)).toBeUndefined();
+      expect(database.getJob(`job:atomic-${suffix}`)).toBeUndefined();
+    }
+    expect(database.listOutbox()).toEqual([]);
+    database.close();
+  });
+});
+
+async function activeDailySchedule(
+  scheduleId: string,
+  misfirePolicy: "skip" | "run-once" = "run-once",
+) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-due-"));
+  directories.push(directory);
+  const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+  const journal = new AssistantScheduleJournal(database);
+  const created = journal.create({
+    idempotencyKey: `schedule:create:${scheduleId.split(":").at(-1)}`,
+    scheduleId,
+    displayName: "Scheduled report",
+    projectId: PROJECT_ID,
+    request: REQUEST,
+    trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+    misfirePolicy,
+    timestamp: "2026-08-04T00:30:00.000Z",
+  });
+  journal.activate({
+    idempotencyKey: `schedule:activate:${scheduleId.split(":").at(-1)}`,
+    scheduleId,
+    expectedVersion: created.schedule.version,
+    timestamp: "2026-08-04T00:30:00.000Z",
+  });
+  return { database, journal };
+}

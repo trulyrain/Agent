@@ -432,7 +432,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 6. AC-10F Scheduled UI와 history
 7. AC-10G restart/DST/clock/budget/secret/accessibility canary
 
-### AC-10A/B 현재 판정
+### AC-10A~C 현재 판정
 
 2026-08-04 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -444,7 +444,14 @@ strict UTF-8만 content hash로 immutable 저장하고 read 때 path/hash/count�
 검증한다. traversal·변조·oversized를 거절하고 request canary의 SQLite 누출 0을
 확인했다.
 
-AC-10C 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
+AC-10C는 Host heartbeat가 현재 scheduler lease/epoch를 transaction 안에서 다시
+검증한 뒤 exact occurrence의 Schedule state/outbox와
+`assistant.schedule.dispatch` queue job을 함께 기록한다. 동일 occurrence job ID와
+expected version이 재시작/takeover 중복을 차단하며, 5분 grace 이후 `skip`과
+`run-once`, 이전 job이 queued/running인 overlap skip을 검증했다. 실제 Work 생성은
+AC-10D 범위이므로 queue job은 아직 실행하지 않는다.
+
+AC-10D 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
 실행된다고 표시하지 않는다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
 

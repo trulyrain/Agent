@@ -1,14 +1,18 @@
 import type { AgentHostDatabase } from "../database";
+import { sha256 } from "../canonical";
 import { AgentHostConflictError, AgentHostIntegrityError } from "../errors";
 import {
   assistantScheduleCreateParamsSchema,
+  assistantScheduleDispatchJobSchema,
   assistantScheduleDispatchParamsSchema,
+  assistantScheduleDueDispatchParamsSchema,
   assistantScheduleSchema,
   assistantScheduleTransitionParamsSchema,
   assistantScheduleUpdateParamsSchema,
   type AssistantSchedule,
   type AssistantScheduleCreateParams,
   type AssistantScheduleDispatchParams,
+  type AssistantScheduleDueDispatchParams,
   type AssistantScheduleTransitionParams,
   type AssistantScheduleUpdateParams,
 } from "./assistant-schedule-protocol";
@@ -132,6 +136,121 @@ export class AssistantScheduleJournal {
       scheduledFor: input.scheduledFor,
       nextRunAt: nextRunAt ?? "none",
     });
+  }
+
+  dispatchDue(raw: AssistantScheduleDueDispatchParams) {
+    const input = assistantScheduleDueDispatchParamsSchema.parse(raw);
+    const nowMs = Date.parse(input.now);
+    const due = this.list()
+      .filter((schedule) =>
+        schedule.state === "active" &&
+        schedule.nextRunAt !== undefined &&
+        Date.parse(schedule.nextRunAt) <= nowMs)
+      .sort((left, right) =>
+        left.nextRunAt!.localeCompare(right.nextRunAt!) ||
+        left.scheduleId.localeCompare(right.scheduleId))
+      .slice(0, input.limit);
+
+    return due.map((schedule) => this.dispatchDueSchedule(schedule, {
+      ...input,
+      nowMs,
+    }));
+  }
+
+  private dispatchDueSchedule(
+    current: AssistantSchedule,
+    input: ReturnType<typeof assistantScheduleDueDispatchParamsSchema.parse> & { nowMs: number },
+  ) {
+    const scheduledFor = current.nextRunAt!;
+    const missed = input.nowMs - Date.parse(scheduledFor) > input.misfireGraceMs;
+    const priorJob = current.lastJobId
+      ? this.database.getJob(current.lastJobId)
+      : undefined;
+    const overlap =
+      current.overlapPolicy === "skip" &&
+      priorJob !== undefined &&
+      (priorJob.state === "queued" || priorJob.state === "running");
+    const skipOutcome = overlap
+      ? "overlap-skipped" as const
+      : missed && current.misfirePolicy === "skip"
+        ? "misfire-skipped" as const
+        : undefined;
+    const nextFence = missed || overlap ? input.now : scheduledFor;
+    const nextRunAt = nextScheduleOccurrence(current.trigger, nextFence);
+    const jobId = `assistant-schedule:${sha256(`${current.scheduleId}\0${scheduledFor}`)}`;
+    const schedule = assistantScheduleSchema.parse({
+      ...current,
+      version: current.version + 1,
+      state: nextRunAt ? "active" : "completed",
+      nextRunAt,
+      lastEvaluatedFor: scheduledFor,
+      lastOutcome: skipOutcome ?? "dispatched",
+      ...(!skipOutcome
+        ? {
+            lastScheduledFor: scheduledFor,
+            lastDispatchedAt: input.now,
+            lastJobId: jobId,
+          }
+        : {}),
+      updatedAt: input.now,
+    });
+    const job = !skipOutcome
+      ? assistantScheduleDispatchJobSchema.parse({
+          schemaVersion: 1,
+          scheduleId: current.scheduleId,
+          scheduleVersion: schedule.version,
+          projectId: current.projectId,
+          ...(current.threadId ? { threadId: current.threadId } : {}),
+          mode: "work",
+          request: current.request,
+          scheduledFor,
+          enqueuedAt: input.now,
+        })
+      : undefined;
+    const action = skipOutcome ?? "dispatched";
+    const commandPayload = {
+      action,
+      schedule,
+      ...(job ? { jobId, job } : {}),
+    };
+    const result = this.database.transitionStateWithQueueJob({
+      schedulerLeaseName: input.schedulerLeaseName,
+      ownerId: input.ownerId,
+      schedulerEpoch: input.schedulerEpoch,
+      nowMs: input.nowMs,
+      transition: {
+        aggregateType: TYPE,
+        aggregateId: current.scheduleId,
+        expectedVersion: current.version,
+        nextState: schedule.state,
+        statePayload: schedule,
+        eventType: `assistant.schedule.${action}`,
+        eventPayload: {
+          scheduledFor,
+          nextRunAt: nextRunAt ?? "none",
+          ...(job ? { jobId } : {}),
+        },
+        idempotencyKey: `schedule:due:${sha256(`${current.scheduleId}\0${scheduledFor}`).slice(0, 32)}`,
+        commandPayload,
+      },
+      ...(job
+        ? {
+            queueJob: {
+              jobId,
+              jobType: "assistant.schedule.dispatch",
+              payload: job,
+              recoveryPolicy: "retry" as const,
+              availableAtMs: input.nowMs,
+            },
+          }
+        : {}),
+    });
+    return {
+      schedule: this.get(current.scheduleId)!,
+      outcome: skipOutcome ?? "dispatched" as const,
+      ...(result.job ? { job: result.job } : {}),
+      replayed: result.transition.replayed,
+    };
   }
 
   private require(scheduleId: string, expectedVersion: number, ...states: AssistantSchedule["state"][]) {

@@ -954,6 +954,28 @@ export interface StateTransitionResult {
   replayed: boolean;
 }
 
+export interface FencedStateTransitionInput {
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  nowMs: number;
+  transition: StateTransitionInput;
+  queueJob?: {
+    jobId: string;
+    jobType: string;
+    payload: unknown;
+    recoveryPolicy?: QueueJobRecord["recoveryPolicy"];
+    availableAtMs?: number;
+  };
+  /** Test-only failure points used to prove the combined transaction rolls back. */
+  failPoint?: "after-transition" | "after-queue";
+}
+
+export interface FencedStateTransitionResult {
+  transition: StateTransitionResult;
+  job?: QueueJobRecord;
+}
+
 export interface OutboxEventRecord {
   sequence: number;
   eventId: string;
@@ -4437,6 +4459,40 @@ export class AgentHostDatabase {
         )
         .run(canonicalJson({ ...result, replayed: false }), now, commandKey);
       return result;
+    }).immediate();
+  }
+
+  transitionStateWithQueueJob(
+    input: FencedStateTransitionInput,
+  ): FencedStateTransitionResult {
+    assertRuntimeIdentifier(
+      input.schedulerLeaseName,
+      "Scheduler lease name",
+    );
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    assertNonnegativeInteger(input.nowMs, "Scheduler timestamp");
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        input.nowMs,
+      );
+      const transition = this.transitionState(input.transition);
+      if (input.failPoint === "after-transition") {
+        throw new Error("Injected failure after fenced state transition.");
+      }
+      const job = input.queueJob
+        ? this.enqueueJob(input.queueJob)
+        : undefined;
+      if (input.failPoint === "after-queue") {
+        throw new Error("Injected failure after fenced queue insertion.");
+      }
+      return {
+        transition,
+        ...(job ? { job } : {}),
+      };
     }).immediate();
   }
 

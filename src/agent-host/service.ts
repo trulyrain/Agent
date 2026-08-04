@@ -178,6 +178,7 @@ import {
 } from "./forge/forge-host-protocol";
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
+import { AssistantScheduleJournal } from "./schedules/assistant-schedule-journal";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -218,6 +219,7 @@ export interface AgentHostServiceOptions {
   managedBrowserAdapter?: ManagedBrowserAdapter;
   managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
+  assistantScheduleMisfireGraceMs?: number;
   now?: () => number;
 }
 
@@ -276,10 +278,12 @@ export class AgentHostService {
   readonly managedBrowserJournal: ManagedBrowserJournal;
   readonly managedBrowser: ManagedBrowserEngine;
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
+  readonly assistantSchedules: AssistantScheduleJournal;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
   private readonly now: () => number;
+  private readonly assistantScheduleMisfireGraceMs: number;
   private readonly runtimeStaging?: RuntimeStageCoordinator;
   private heartbeat?: NodeJS.Timeout;
   private leaseEpoch?: number;
@@ -297,6 +301,19 @@ export class AgentHostService {
     this.leaseName = options.schedulerLeaseName ?? "scheduler";
     this.leaseTtlMs = options.schedulerLeaseTtlMs ?? 15_000;
     this.now = options.now ?? Date.now;
+    this.assistantScheduleMisfireGraceMs =
+      options.assistantScheduleMisfireGraceMs ?? 5 * 60 * 1_000;
+    if (
+      !Number.isSafeInteger(this.assistantScheduleMisfireGraceMs) ||
+      this.assistantScheduleMisfireGraceMs < 0 ||
+      this.assistantScheduleMisfireGraceMs > 24 * 60 * 60 * 1_000
+    ) {
+      throw new AgentHostError(
+        "invalid_configuration",
+        "The assistant schedule misfire grace must be between zero and 24 hours.",
+        500,
+      );
+    }
     this.runtimeStaging = options.runtimeStaging;
     this.startedAt = new Date(this.now()).toISOString();
     if (
@@ -373,6 +390,7 @@ export class AgentHostService {
       artifacts: options.managedBrowserArtifactDirectory ? new ManagedBrowserArtifactStore(options.managedBrowserArtifactDirectory) : undefined,
     });
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
+    this.assistantSchedules = new AssistantScheduleJournal(database);
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
@@ -429,6 +447,7 @@ export class AgentHostService {
           nowMs: readyNow,
         });
         this.leaseEpoch = startEpoch;
+        this.dispatchDueSchedules(startEpoch, readyNow);
         await this.terminal?.recover();
       } catch (error) {
         this.database.releaseLease(
@@ -1392,6 +1411,17 @@ export class AgentHostService {
       ownerId: this.hostId,
       epoch: currentEpoch,
       nowMs: now,
+    });
+    this.dispatchDueSchedules(currentEpoch, now);
+  }
+
+  private dispatchDueSchedules(epoch: number, nowMs: number): void {
+    this.assistantSchedules.dispatchDue({
+      schedulerLeaseName: this.leaseName,
+      ownerId: this.hostId,
+      schedulerEpoch: epoch,
+      now: new Date(nowMs).toISOString(),
+      misfireGraceMs: this.assistantScheduleMisfireGraceMs,
     });
   }
 

@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A~G·AC-09A~G 완료, AC-10A/B Schedule contract·request blob 구현, AC-07 DNS/TLS 실제 원격 canary 보류**
+상태: **AC-08A~G·AC-09A~G 완료, AC-10A~C durable Schedule·request blob·due queue 구현, AC-07 DNS/TLS 실제 원격 canary 보류**
 작성 기준일: 2026-08-02
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
