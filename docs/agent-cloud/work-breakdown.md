@@ -432,7 +432,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 6. AC-10F Scheduled UI와 history
 7. AC-10G restart/DST/clock/budget/secret/accessibility canary
 
-### AC-10A~C 현재 판정
+### AC-10A~D 현재 판정
 
 2026-08-04 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -448,11 +448,20 @@ AC-10C는 Host heartbeat가 현재 scheduler lease/epoch를 transaction 안에�
 검증한 뒤 exact occurrence의 Schedule state/outbox와
 `assistant.schedule.dispatch` queue job을 함께 기록한다. 동일 occurrence job ID와
 expected version이 재시작/takeover 중복을 차단하며, 5분 grace 이후 `skip`과
-`run-once`, 이전 job이 queued/running인 overlap skip을 검증했다. 실제 Work 생성은
-AC-10D 범위이므로 queue job은 아직 실행하지 않는다.
+`run-once`, 이전 job이 queued/running인 overlap skip을 검증했다. 이 단계만으로는
+Work Run을 생성하지 않는다.
 
-AC-10D 이후가 완료되기 전에는 Scheduled control을 활성화하거나 예약 Work가 실제
-실행된다고 표시하지 않는다. 세부 계약은
+AC-10D의 Host composer는 schedule job만 job-type fence로 claim하고, 평가 통과한
+exact Agent package digest/definition revision을 다시 검증한다. 예약 시 고정된
+Provider/model/runtime revision, permission policy hash, routing policy와 예산을 원문
+없는 queue snapshot에 유지한 채 deterministic Run ID로 orchestration Run·Plan을
+생성하고 승인한다. crash 전후 command replay는 기존 durable orchestration
+idempotency를 재사용한다. 다른 runtime queue는 claim하지 않으며 package drift나
+composition 누락은 Run 생성 전에 fail closed한다. 생성된 ready task를 실제
+Provider executor가 background에서 가져가는 handoff는 다음 묶음으로 남아 있다.
+
+AC-10D executor handoff 이후가 완료되기 전에는 Scheduled control을 활성화하거나
+예약 Work가 실제 실행된다고 표시하지 않는다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
 
 ## 첫 구현 묶음

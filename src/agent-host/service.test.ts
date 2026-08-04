@@ -366,8 +366,8 @@ describe("AgentHostService scheduler lease-loss containment", () => {
     const scheduled = service.assistantSchedules.get(created.schedule.scheduleId)!;
     expect(database.getJob(scheduled.lastJobId!)).toMatchObject({
       jobType: "assistant.schedule.dispatch",
-      state: "queued",
-      attemptCount: 0,
+      state: "failed",
+      attemptCount: 1,
     });
   });
 

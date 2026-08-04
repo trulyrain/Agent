@@ -179,6 +179,7 @@ import {
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
 import { AssistantScheduleJournal } from "./schedules/assistant-schedule-journal";
+import { AssistantScheduleWorkComposer } from "./schedules/assistant-schedule-work-composer";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -279,6 +280,7 @@ export class AgentHostService {
   readonly managedBrowser: ManagedBrowserEngine;
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   readonly assistantSchedules: AssistantScheduleJournal;
+  readonly assistantScheduleWorkComposer: AssistantScheduleWorkComposer;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
@@ -391,6 +393,7 @@ export class AgentHostService {
     });
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.assistantSchedules = new AssistantScheduleJournal(database);
+    this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
@@ -1422,6 +1425,12 @@ export class AgentHostService {
       schedulerEpoch: epoch,
       now: new Date(nowMs).toISOString(),
       misfireGraceMs: this.assistantScheduleMisfireGraceMs,
+    });
+    this.assistantScheduleWorkComposer.composeDue({
+      schedulerLeaseName: this.leaseName,
+      ownerId: this.hostId,
+      schedulerEpoch: epoch,
+      nowMs,
     });
   }
 

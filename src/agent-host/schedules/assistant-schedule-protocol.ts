@@ -12,6 +12,48 @@ const timeZoneSchema = z.string().trim().min(1).max(100).superRefine((value, con
   }
 });
 
+const reasoningEffortSchema = z.enum([
+  "auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+]);
+
+export const assistantScheduleAgentBindingSchema = z.object({
+  role: idSchema,
+  agentDefinitionId: idSchema,
+  agentDefinitionRevision: z.number().int().positive().safe(),
+  packageId: idSchema,
+  packageCatalogVersion: z.number().int().positive().safe(),
+  packageDigestSha256: digestSchema,
+  providerConnectionId: idSchema,
+  providerConnectionRevision: z.number().int().positive().safe(),
+  modelProfileId: idSchema,
+  modelProfileRevision: z.number().int().positive().safe(),
+  runtimeProfileId: idSchema.optional(),
+  runtimeProfileRevision: z.number().int().positive().safe().optional(),
+  reasoningEffort: reasoningEffortSchema,
+  permissionPolicyId: idSchema,
+  permissionPolicyHash: digestSchema,
+}).strict().superRefine((value, context) => {
+  if ((value.runtimeProfileId === undefined) !== (value.runtimeProfileRevision === undefined)) {
+    context.addIssue({ code: "custom", message: "Runtime profile ID and revision must be captured together." });
+  }
+});
+
+export const assistantScheduleCompositionSchema = z.object({
+  schemaVersion: z.literal(1),
+  snapshotId: idSchema,
+  policySnapshotHash: digestSchema,
+  routingPolicy: z.enum(["economy", "balanced", "quality", "fast"]),
+  budgetLimitMicrousd: z.number().int().nonnegative().safe().optional(),
+  assignments: z.array(assistantScheduleAgentBindingSchema).min(1).max(30),
+  capturedAt: timestampSchema,
+}).strict().superRefine((value, context) => {
+  if (new Set(value.assignments.map((item) => item.role)).size !== value.assignments.length) {
+    context.addIssue({ code: "custom", message: "Scheduled Agent roles must be unique.", path: ["assignments"] });
+  }
+});
+
+export type AssistantScheduleComposition = z.infer<typeof assistantScheduleCompositionSchema>;
+
 export const assistantScheduleTriggerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("once"), at: timestampSchema }).strict(),
   z.object({
@@ -52,6 +94,7 @@ export const assistantScheduleSchema = z.object({
   threadId: z.string().uuid().optional(),
   mode: z.literal("work"),
   request: assistantScheduleRequestSchema,
+  composition: assistantScheduleCompositionSchema.optional(),
   trigger: assistantScheduleTriggerSchema,
   state: z.enum(["paused", "active", "completed", "archived"]),
   misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
@@ -85,6 +128,7 @@ export const assistantScheduleCreateParamsSchema = z.object({
   projectId: z.string().uuid(),
   threadId: z.string().uuid().optional(),
   request: assistantScheduleRequestSchema,
+  composition: assistantScheduleCompositionSchema.optional(),
   trigger: assistantScheduleTriggerSchema,
   misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
   timestamp: timestampSchema,
@@ -98,6 +142,7 @@ export const assistantScheduleUpdateParamsSchema = z.object({
   expectedVersion: z.number().int().positive().safe(),
   displayName: z.string().trim().min(1).max(160),
   request: assistantScheduleRequestSchema,
+  composition: assistantScheduleCompositionSchema.optional(),
   trigger: assistantScheduleTriggerSchema,
   misfirePolicy: z.enum(["skip", "run-once"]),
   timestamp: timestampSchema,
@@ -141,6 +186,7 @@ export const assistantScheduleDispatchJobSchema = z.object({
   threadId: z.string().uuid().optional(),
   mode: z.literal("work"),
   request: assistantScheduleRequestSchema,
+  composition: assistantScheduleCompositionSchema.optional(),
   scheduledFor: timestampSchema,
   enqueuedAt: timestampSchema,
 }).strict();

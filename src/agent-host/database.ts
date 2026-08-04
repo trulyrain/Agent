@@ -2573,6 +2573,70 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  claimJobsByType(input: {
+    jobType: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    limit?: number;
+    jobLeaseMs?: number;
+    nowMs?: number;
+  }): QueueJobRecord[] {
+    assertRuntimeIdentifier(input.jobType, "Queue job type");
+    const nowMs = input.nowMs ?? Date.now();
+    const limit = Math.max(1, Math.min(100, Math.trunc(input.limit ?? 1)));
+    const leaseMs = input.jobLeaseMs ?? 30_000;
+    assertPositiveDuration(leaseMs);
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      const rows = this.database
+        .prepare(
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms, lease_owner_id, lease_epoch,
+                  lease_expires_at_ms, attempt_count, created_at, updated_at
+           FROM queue_jobs
+           WHERE state = 'queued' AND job_type = ? AND available_at_ms <= ?
+           ORDER BY available_at_ms ASC, created_at ASC, job_id ASC
+           LIMIT ?`,
+        )
+        .all(input.jobType, nowMs, limit) as QueueJobRow[];
+      const expiresAtMs = nowMs + leaseMs;
+      const now = new Date(nowMs).toISOString();
+      const update = this.database.prepare(
+        `UPDATE queue_jobs
+         SET state = 'running', lease_owner_id = ?, lease_epoch = ?,
+             lease_expires_at_ms = ?, attempt_count = attempt_count + 1,
+             updated_at = ?
+         WHERE job_id = ? AND state = 'queued' AND job_type = ?`,
+      );
+      return rows.flatMap((row) =>
+        update.run(
+          input.ownerId,
+          input.epoch,
+          expiresAtMs,
+          now,
+          row.job_id,
+          input.jobType,
+        ).changes === 1
+          ? [queueJob({
+              ...row,
+              state: "running",
+              lease_owner_id: input.ownerId,
+              lease_epoch: input.epoch,
+              lease_expires_at_ms: expiresAtMs,
+              attempt_count: row.attempt_count + 1,
+              updated_at: now,
+            })]
+          : [],
+      );
+    }).immediate();
+  }
+
   claimJob(input: {
     jobId: string;
     schedulerLeaseName: string;

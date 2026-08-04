@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~C durable schedule·request blob·due queue 구현, Work composition/UI 미착수**
+상태: **AC-10A~C 및 AC-10D durable Work composition 구현, background executor handoff/UI 미착수**
 작성 기준일: 2026-08-04
 
 ## 목표
@@ -57,10 +57,25 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   않고 다음 미래 occurrence로 전진한다.
 - 이 job을 실제 Run으로 composition하고 완료시키는 consumer는 AC-10D에서만 추가한다.
 
+## AC-10D durable Work composition 계약
+
+- `assistant.schedule.dispatch` 전용 claim만 사용하며 Runtime/Tool 등 다른 queue job을
+  가져오지 않는다.
+- Schedule은 역할별 Agent definition/package catalog revision과 digest,
+  Provider/model/runtime revision, reasoning, permission policy ID/hash를 snapshot한다.
+- composer는 package digest가 catalog에 남아 있고 evaluation-passed이며 exact Agent
+  definition revision과 일치하는지 Run 생성 전에 재검증한다.
+- deterministic Run ID와 idempotency key로 orchestration Run, Plan, approval을 만들고
+  Project/Thread, request hash, policy hash와 budget을 고정한다.
+- package 누락·미평가·변조 및 composition 없는 legacy Schedule은 Run 생성 전에
+  fail closed한다. raw request와 credential은 composition이나 Run에 들어가지 않는다.
+- 현재 결과는 `queued` Run과 ready specialist task다. ready task를 실제 Provider
+  executor에 넘기는 background handoff 전에는 사용자에게 실행 중으로 표시하지 않는다.
+
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- queue job의 실제 Work/Provider/Agent composition
+- queued Run ready task의 실제 Provider/Agent executor handoff
 - notification 또는 OS toast
 - 예산 예약과 background approval
 
@@ -97,9 +112,18 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - 이전 queued job이 남은 다음 occurrence에서 overlap job 0건
 - Schedule 집중 테스트 13건과 Service 포함 집중 테스트 26건 통과
 
+## AC-10D composition evidence
+
+- 평가 통과 package 두 개를 역할별 exact digest/revision으로 재검증
+- request/policy/budget-bound deterministic Run과 approved Plan, ready→main dependency 생성
+- 같은 queue job 재호출에서 두 번째 Run/Plan 0건
+- 미등록 package는 queue failed, orchestration Run 0건
+- schedule 전용 claim 중 unrelated Runtime queue state/attempt 변화 0건
+- AC-10A~D 집중 테스트 28건 통과
+
 ## Rollback
 
-AC-10A~C는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~D는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
 `assistant.schedule.dispatch` job은 generic worker가 claim하지 않는다.

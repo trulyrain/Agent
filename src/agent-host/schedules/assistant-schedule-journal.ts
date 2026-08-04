@@ -50,6 +50,7 @@ export class AssistantScheduleJournal {
       threadId: input.threadId,
       mode: "work",
       request: input.request,
+      ...(input.composition ? { composition: input.composition } : {}),
       trigger: input.trigger,
       state: "paused",
       misfirePolicy: input.misfirePolicy,
@@ -68,6 +69,11 @@ export class AssistantScheduleJournal {
       version: current.version + 1,
       displayName: input.displayName,
       request: input.request,
+      ...(input.composition
+        ? { composition: input.composition }
+        : current.composition
+          ? { composition: current.composition }
+          : {}),
       trigger: input.trigger,
       misfirePolicy: input.misfirePolicy,
       updatedAt: input.timestamp,
@@ -203,6 +209,7 @@ export class AssistantScheduleJournal {
           ...(current.threadId ? { threadId: current.threadId } : {}),
           mode: "work",
           request: current.request,
+          ...(current.composition ? { composition: current.composition } : {}),
           scheduledFor,
           enqueuedAt: input.now,
         })
