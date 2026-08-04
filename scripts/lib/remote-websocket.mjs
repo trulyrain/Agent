@@ -10,8 +10,20 @@ export function attachRemoteWebSocket(server, options) {
   const pollIntervalMs = options.pollIntervalMs ?? 1_000;
   const invalidateIntervalMs = options.invalidateIntervalMs ?? 2_000;
 
-  server.on("upgrade", async (request, socket) => {
-    if (new URL(request.url ?? "/", options.baseUrl).pathname !== "/api/remote/realtime") {
+  server.on("upgrade", async (request, socket, head) => {
+    const pathname = new URL(request.url ?? "/", options.baseUrl).pathname;
+    if (pathname !== "/api/remote/realtime") {
+      if (
+        typeof options.fallbackUpgrade === "function" &&
+        pathname === options.fallbackUpgradePath
+      ) {
+        try {
+          await options.fallbackUpgrade(request, socket, head);
+        } catch {
+          rejectUpgrade(socket, 500);
+        }
+        return;
+      }
       rejectUpgrade(socket, 404);
       return;
     }

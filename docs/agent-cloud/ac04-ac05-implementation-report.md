@@ -1,8 +1,8 @@
 # AC-04 / AC-05 구현 보고서
 
-상태: **실제 mixed-provider Work의 Codex Coder 산출물·Luna 검증·GitHub branch push·Draft PR #2 완료, GitHub parity를 현재 AC05-06 대상으로 사용**
+상태: **실제 mixed-provider Work의 GitHub Draft PR #2와 GitLab branch push·Draft MR #1 replay 완료, full GitLab first Run은 보류**
 
-기준일: 2026-07-29
+기준일: 2026-07-29 (GitLab HTTPS 선행조건 재검증: 2026-08-04)
 
 ## 판정
 
@@ -15,9 +15,19 @@ Work Run의 Host commit을 별도 exact R2 승인으로 GitHub에 push하고, �
 분리된 exact R2 승인으로 Draft PR #2를 생성했다. 다음 외부 조건은 아직
 완료하지 않았다.
 
-- 실제 GitLab/GitHub credential의 auth/expiry/revoke canary
-- GitLab draft MR을 포함하는 원래 AC05-06 first Run. 현재 GitLab 서버가
-  HTTP-only이므로 보안 정책을 낮추지 않고 후속 HTTPS 전환 시점까지 제외
+- 실제 GitLab/GitHub credential의 expiry/revoke canary
+- GitLab draft MR을 포함하는 원래 AC05-06 full first Run. 2026-08-04에는
+  self-managed GitLab의 HTTPS sign-in, 공개 project API/Git read, 사용자 token의
+  DPAPI 등록과 authenticated probe를 확인했다. 별도 exact R2 승인으로
+  `ari/gitlab-forge-canary-20260804` branch를 push하고
+  [Draft MR #1](https://gitlab.all4land.com:15780/jinu/jinu-test/-/merge_requests/1)을
+  생성했으며 두 action의 동일 idempotency replay가 같은 action/version과 외부
+  객체로 수렴했다. 다만 Research→Coder→Verifier→Main 전체 Run과 결합한
+  GitLab first Run은 아직 미검증이다.
+- GitLab API가 반환하는 `web_url`은 legacy HTTP public origin을 가리켰다.
+  Ari는 이 값을 사용하지 않고 등록된 exact HTTPS origin으로 MR 링크를
+  구성하며 해당 canonical HTTPS MR URL의 200 응답을 확인했다. GitLab 서버의
+  `external_url` 정리는 별도 운영 항목이다.
 - 실제 GitHub mutation 직후 Host를 강제 종료하는 외부 failure injection.
   동일 경계의 synthetic remote crash/restart와 실제 GitHub idempotent replay는
   각각 통과했지만 둘을 한 외부 canary에서 결합하지 않았다.
@@ -272,8 +282,12 @@ Main/Research/Verifier와 Coder의 Codex model binding은 확인됐지만 다음
 모든 선택 모델의 현재 Registry usage source도 `unavailable`이므로 이
 preflight에서는 token과 cost를 측정하거나 추정하지 않는다.
 
-2026-07-28에는 사용자의 결정에 따라 HTTP-only GitLab을 현재 acceptance에서
-제외하고 GitHub HTTPS parity를 기본 운영 target으로 전환했다. Project
+2026-07-28에는 사용자의 결정에 따라 당시 HTTP-only GitLab을 acceptance에서
+제외하고 GitHub HTTPS parity를 기본 운영 target으로 전환했다. 2026-08-04
+GitLab HTTPS origin과 공개 read 경로가 다시 열렸고, 같은 날 access token의
+DPAPI 등록, authenticated probe, 실제 branch push·Draft MR과 replay도
+통과했다. full multi-Agent GitLab first Run 전까지 GitHub parity 판정은
+기본 운영 기준으로 유지한다. Project
 `4e4c18ca-c4c2-4f36-b544-94fa22c8c0da`의 managed/source binding과 기존
 ready GitHub connection을 확인했고, Coder는 기존 v2를 보존한 v3에서
 Codex `gpt-5.6-terra`와 `git-worktree` 권한으로 활성화했다. 이후

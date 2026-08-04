@@ -20,6 +20,9 @@ const app = next({
 });
 await app.prepare();
 const handler = app.getRequestHandler();
+const nextDevelopmentUpgrade = options.dev
+  ? app.getUpgradeHandler()
+  : undefined;
 const listener = (request, response) => {
   delete request.headers.forwarded;
   delete request.headers["x-forwarded-for"];
@@ -37,6 +40,12 @@ const realtime = attachRemoteWebSocket(server, {
   baseUrl: bind.origin,
   publicOrigin: bind.origin,
   isClientAllowed: bind.isClientAllowed,
+  ...(nextDevelopmentUpgrade
+    ? {
+        fallbackUpgradePath: "/_next/webpack-hmr",
+        fallbackUpgrade: nextDevelopmentUpgrade,
+      }
+    : {}),
 });
 
 const shutdown = () => {

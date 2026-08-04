@@ -98,6 +98,40 @@ describe("AC-07C4 authenticated remote WebSocket", () => {
     await waitFor(() => realtime.connectionCount() === 0);
   });
 
+  it("delegates only the exact configured development upgrade path", async () => {
+    const server = http.createServer((_request, response) => response.end("ok"));
+    servers.push(server);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    let delegated = 0;
+    attachRemoteWebSocket(server, {
+      baseUrl,
+      fallbackUpgradePath: "/_next/webpack-hmr",
+      fallbackUpgrade: async (request, socket, head) => {
+        delegated += 1;
+        expect(request.url).toBe("/_next/webpack-hmr?id=development-client");
+        expect(head).toBeInstanceOf(Buffer);
+        socket.end(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n\r\n",
+        );
+      },
+    });
+
+    const hmr = await rawUpgrade(
+      address.port,
+      "/_next/webpack-hmr?id=development-client",
+    );
+    expect(hmr).toContain("101 Switching Protocols");
+    expect(delegated).toBe(1);
+
+    const unrelated = await rawUpgrade(address.port, "/not-next-hmr");
+    expect(unrelated).toContain("404 Not Found");
+    expect(delegated).toBe(1);
+  });
+
   it("encodes bounded server frames without exposing transport state", () => {
     const frame = encodeWebSocketFrame(0x01, JSON.stringify({ type: "invalidate" }));
     expect(frame[0]).toBe(0x81);
@@ -114,4 +148,24 @@ async function waitFor(predicate) {
     if (Date.now() > expires) throw new Error("Timed out waiting for WebSocket state.");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+async function rawUpgrade(port, pathname) {
+  const socket = net.createConnection({ host: "127.0.0.1", port });
+  const chunks = [];
+  socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+  await new Promise((resolve) => socket.once("connect", resolve));
+  socket.write(
+    `GET ${pathname} HTTP/1.1\r\n` +
+      `Host: 127.0.0.1:${port}\r\n` +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      "Sec-WebSocket-Version: 13\r\n" +
+      `Sec-WebSocket-Key: ${Buffer.alloc(16, 0x33).toString("base64")}\r\n\r\n`,
+  );
+  await new Promise((resolve, reject) => {
+    socket.once("end", resolve);
+    socket.once("error", reject);
+  });
+  return Buffer.concat(chunks).toString("utf8");
 }

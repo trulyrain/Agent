@@ -153,8 +153,11 @@ remote, push와 PR 상태 변경은 0건이다.
 Settings 첫 화면은 이 운영 전 조건 중 Coder exact binding,
 system-managed+read-only source workspace, ready Forge credential을
 3개 readiness 항목으로 표시하고 각각의 실제 설정 화면으로 이동한다.
-현재 운영 target은 기존 GitHub HTTPS 연결이며, HTTP-only GitLab은 TLS
-정책을 낮추지 않고 HTTPS 전환 때까지 acceptance에서 제외한다.
+현재 운영 target은 기존 GitHub HTTPS 연결이다. 2026-08-04 self-managed
+GitLab의 HTTPS/public read, token DPAPI 등록, authenticated probe와 exact R2
+branch push·Draft MR #1 replay는 통과했다. 다만 full multi-Agent GitLab
+first Run과 credential expiry/revoke canary 전까지 production acceptance는
+보류한다.
 2026-07-29 재부팅 복구 canary에서는 stale RuntimeSession을 자동 재실행하지
 않고 controller/orphan 0으로 정규화한 뒤, 실제 All4land Research,
 Codex Terra Coder, Luna verifier 두 단계와 Sol synthesizer를 거친 Run
@@ -180,8 +183,11 @@ credential/path RPC 노출 0으로 통과했다. Forge Web은 push와 Draft 변�
 
 현재 개인 배포의 GitHub parity 기준에서는 AC04-06 approved write와
 AC05-06의 Research→Coder→Verifier→Main→push→Draft PR 흐름이 실제
-remote state로 통과했다. 다만 HTTP-only GitLab을 낮은 TLS 정책으로
-우회하지 않았고, 실제 GitHub mutation 직후 Host를 강제 종료하는 외부
+remote state로 통과했다. 2026-08-04 GitLab canary에서도 configured HTTPS
+origin과 DPAPI token을 사용해 branch SHA 일치, Draft MR #1, push/MR 각각의
+동일 action/version replay와 source branch MR 1건을 확인했다. 다만 full
+multi-Agent GitLab first Run은 아직 수행하지 않았고, 실제 GitHub 또는 GitLab
+mutation 직후 Host를 강제 종료하는 외부
 failure injection은 synthetic remote crash/restart 및 실제 GitHub replay와
 분리되어 있다. 따라서 AC-04와 AC-05 전체 production acceptance는 아직
 완료로 표시하지 않는다. 상세 evidence와 운영 전 절차는
