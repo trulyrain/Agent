@@ -79,6 +79,12 @@ import {
   managedBrowserNavigateParamsSchema,
 } from "./browser/managed-browser-protocol";
 import {
+  assistantScheduleExecutionAckParamsSchema,
+  assistantScheduleExecutionClaimParamsSchema,
+  assistantScheduleExecutionDeferParamsSchema,
+  assistantScheduleExecutionRenewParamsSchema,
+} from "./schedules/assistant-schedule-protocol";
+import {
   managedToolCredentialGetParamsSchema,
   managedToolCredentialRecordParamsSchema,
 } from "./tools/managed-tool-credential-protocol";
@@ -1221,6 +1227,10 @@ export const rpcMethodSchema = z.enum([
   "agent.template.get",
   "agent.template.upsertTeam",
   "agent.template.upsertProject",
+  "assistant.schedule.execution.claim",
+  "assistant.schedule.execution.renew",
+  "assistant.schedule.execution.ack",
+  "assistant.schedule.execution.defer",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -1479,6 +1489,14 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return teamTemplateUpsertParamsSchema;
     case "agent.template.upsertProject":
       return projectTemplateUpsertParamsSchema;
+    case "assistant.schedule.execution.claim":
+      return assistantScheduleExecutionClaimParamsSchema;
+    case "assistant.schedule.execution.renew":
+      return assistantScheduleExecutionRenewParamsSchema;
+    case "assistant.schedule.execution.ack":
+      return assistantScheduleExecutionAckParamsSchema;
+    case "assistant.schedule.execution.defer":
+      return assistantScheduleExecutionDeferParamsSchema;
     case "outbox.ack":
       return outboxAckParamsSchema;
     case "runtime.outbox.listTerminal":

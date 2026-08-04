@@ -5,8 +5,10 @@ import { AgentPackageCatalogJournal } from "../custom-agent/package-catalog-jour
 import { OrchestrationHostRuntime } from "../orchestration/orchestration-host-runtime";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "../orchestration/orchestration-protocol-v1";
 import {
+  ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
   assistantScheduleDispatchJobSchema,
   type AssistantScheduleComposition,
+  type AssistantScheduleExecutionJob,
 } from "./assistant-schedule-protocol";
 
 const JOB_TYPE = "assistant.schedule.dispatch";
@@ -24,6 +26,7 @@ export interface AssistantScheduleWorkCompositionResult {
   jobId: string;
   state: "completed" | "failed" | "retrying";
   runId?: string;
+  executionJobId?: string;
 }
 
 export class AssistantScheduleWorkComposer {
@@ -61,10 +64,14 @@ export class AssistantScheduleWorkComposer {
           "The scheduled Work composition snapshot is unavailable.",
         );
       }
+      if (!dispatch.threadId) {
+        throw new AgentHostConflictError(
+          "Scheduled Work execution requires an exact Work thread binding.",
+        );
+      }
       this.verifyComposition(dispatch.composition);
       const runId = `scheduled-run:${sha256(job.jobId).slice(0, 48)}`;
-      const threadId = dispatch.threadId ??
-        `scheduled-thread:${sha256(`${dispatch.projectId}\0${dispatch.scheduleId}`).slice(0, 48)}`;
+      const threadId = dispatch.threadId;
       const timestamp = new Date(input.nowMs).toISOString();
       this.orchestration.command({
         kind: "run.create",
@@ -97,6 +104,29 @@ export class AssistantScheduleWorkComposer {
         planRevision: 1,
         timestamp,
       }, `scheduled:plan:approve:${sha256(job.jobId).slice(0, 32)}`);
+      const executionJobId =
+        `schedule-execution:${sha256(job.jobId).slice(0, 48)}`;
+      const execution: AssistantScheduleExecutionJob = {
+        schemaVersion: 1,
+        sourceJobId: job.jobId,
+        runId,
+        scheduleId: dispatch.scheduleId,
+        scheduleVersion: dispatch.scheduleVersion,
+        projectId: dispatch.projectId,
+        threadId,
+        mode: "work",
+        request: dispatch.request,
+        composition: dispatch.composition,
+        scheduledFor: dispatch.scheduledFor,
+        composedAt: timestamp,
+      };
+      this.database.enqueueJob({
+        jobId: executionJobId,
+        jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+        payload: execution,
+        recoveryPolicy: "retry",
+        availableAtMs: input.nowMs,
+      });
       if (!this.database.completeJob({
         jobId: job.jobId,
         schedulerLeaseName: input.schedulerLeaseName,
@@ -108,7 +138,12 @@ export class AssistantScheduleWorkComposer {
           "The scheduled Work queue claim changed before completion.",
         );
       }
-      return { jobId: job.jobId, state: "completed", runId };
+      return {
+        jobId: job.jobId,
+        state: "completed",
+        runId,
+        executionJobId,
+      };
     } catch (error) {
       const terminal =
         error instanceof AgentHostConflictError ||

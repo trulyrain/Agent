@@ -2745,6 +2745,144 @@ export class AgentHostDatabase {
     return this.finishJob({ ...input, nextState: "completed" });
   }
 
+  renewClaimedJob(input: {
+    jobId: string;
+    jobType: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    attemptCount: number;
+    jobLeaseMs: number;
+    nowMs?: number;
+  }): QueueJobRecord | undefined {
+    assertRuntimeIdentifier(input.jobType, "Queue job type");
+    assertPositiveInteger(input.attemptCount, "Queue job attempt count");
+    assertPositiveDuration(input.jobLeaseMs);
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      const expiresAtMs = nowMs + input.jobLeaseMs;
+      const now = new Date(nowMs).toISOString();
+      const renewed = this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET lease_expires_at_ms = ?, updated_at = ?
+           WHERE job_id = ? AND job_type = ? AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ?
+             AND attempt_count = ? AND lease_expires_at_ms > ?`,
+        )
+        .run(
+          expiresAtMs,
+          now,
+          input.jobId,
+          input.jobType,
+          input.ownerId,
+          input.epoch,
+          input.attemptCount,
+          nowMs,
+        );
+      if (renewed.changes !== 1) return undefined;
+      const row = this.database
+        .prepare(
+          `SELECT job_id, job_type, payload_json, state, recovery_policy,
+                  available_at_ms, lease_owner_id, lease_epoch,
+                  lease_expires_at_ms, attempt_count, created_at, updated_at
+           FROM queue_jobs WHERE job_id = ?`,
+        )
+        .get(input.jobId) as QueueJobRow;
+      return queueJob(row);
+    }).immediate();
+  }
+
+  completeClaimedJob(input: {
+    jobId: string;
+    jobType: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    attemptCount: number;
+    nowMs?: number;
+  }): boolean {
+    assertRuntimeIdentifier(input.jobType, "Queue job type");
+    assertPositiveInteger(input.attemptCount, "Queue job attempt count");
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      return this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = 'completed', lease_owner_id = NULL,
+               lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
+           WHERE job_id = ? AND job_type = ? AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ?
+             AND attempt_count = ? AND lease_expires_at_ms > ?`,
+        )
+        .run(
+          new Date(nowMs).toISOString(),
+          input.jobId,
+          input.jobType,
+          input.ownerId,
+          input.epoch,
+          input.attemptCount,
+          nowMs,
+        ).changes === 1;
+    }).immediate();
+  }
+
+  deferClaimedJob(input: {
+    jobId: string;
+    jobType: string;
+    schedulerLeaseName: string;
+    ownerId: string;
+    epoch: number;
+    attemptCount: number;
+    retryDelayMs: number;
+    nowMs?: number;
+  }): boolean {
+    assertRuntimeIdentifier(input.jobType, "Queue job type");
+    assertPositiveInteger(input.attemptCount, "Queue job attempt count");
+    assertPositiveDuration(input.retryDelayMs);
+    const nowMs = input.nowMs ?? Date.now();
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.epoch,
+        nowMs,
+      );
+      return this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = 'queued', available_at_ms = ?, lease_owner_id = NULL,
+               lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
+           WHERE job_id = ? AND job_type = ? AND state = 'running'
+             AND recovery_policy = 'retry' AND lease_owner_id = ?
+             AND lease_epoch = ? AND attempt_count = ?
+             AND lease_expires_at_ms > ?`,
+        )
+        .run(
+          nowMs + input.retryDelayMs,
+          new Date(nowMs).toISOString(),
+          input.jobId,
+          input.jobType,
+          input.ownerId,
+          input.epoch,
+          input.attemptCount,
+          nowMs,
+        ).changes === 1;
+    }).immediate();
+  }
+
   failJob(input: {
     jobId: string;
     schedulerLeaseName: string;

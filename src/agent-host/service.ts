@@ -180,6 +180,20 @@ import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
 import { AssistantScheduleJournal } from "./schedules/assistant-schedule-journal";
 import { AssistantScheduleWorkComposer } from "./schedules/assistant-schedule-work-composer";
+import { AssistantScheduleRequestStore } from "./schedules/assistant-schedule-request-store";
+import {
+  ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+  assistantScheduleExecutionAckParamsSchema,
+  assistantScheduleExecutionAckResultSchema,
+  assistantScheduleExecutionClaimParamsSchema,
+  assistantScheduleExecutionClaimResultSchema,
+  assistantScheduleExecutionDeferParamsSchema,
+  assistantScheduleExecutionDeferResultSchema,
+  assistantScheduleExecutionJobSchema,
+  assistantScheduleExecutionRenewParamsSchema,
+  assistantScheduleExecutionRenewResultSchema,
+  type AssistantScheduleExecutionRequestParams,
+} from "./schedules/assistant-schedule-protocol";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -221,6 +235,7 @@ export interface AgentHostServiceOptions {
   managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
   assistantScheduleMisfireGraceMs?: number;
+  assistantScheduleRequestDirectory?: string;
   now?: () => number;
 }
 
@@ -281,6 +296,7 @@ export class AgentHostService {
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   readonly assistantSchedules: AssistantScheduleJournal;
   readonly assistantScheduleWorkComposer: AssistantScheduleWorkComposer;
+  private readonly assistantScheduleRequests?: AssistantScheduleRequestStore;
   private readonly processId: number;
   private readonly leaseName: string;
   private readonly leaseTtlMs: number;
@@ -394,6 +410,9 @@ export class AgentHostService {
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.assistantSchedules = new AssistantScheduleJournal(database);
     this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
+    this.assistantScheduleRequests = options.assistantScheduleRequestDirectory
+      ? new AssistantScheduleRequestStore(options.assistantScheduleRequestDirectory)
+      : undefined;
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
@@ -756,6 +775,110 @@ export class AgentHostService {
             nowMs: this.now(),
           }),
         );
+      }
+      case "assistant.schedule.execution.claim": {
+        const input = assistantScheduleExecutionClaimParamsSchema.parse(
+          request.params,
+        );
+        const fence = this.requiredSchedulerFence();
+        const nowMs = this.now();
+        const executions = this.database.claimJobsByType({
+          jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: fence,
+          limit: input.limit,
+          jobLeaseMs: input.leaseMs,
+          nowMs,
+        }).map((job) => ({
+          jobId: job.jobId,
+          attemptCount: job.attemptCount,
+          claimExpiresAt: job.leaseExpiresAt!,
+          execution: assistantScheduleExecutionJobSchema.parse(job.payload),
+        }));
+        return assistantScheduleExecutionClaimResultSchema.parse({
+          consumerId: input.consumerId,
+          executions,
+        });
+      }
+      case "assistant.schedule.execution.renew": {
+        const input = assistantScheduleExecutionRenewParamsSchema.parse(
+          request.params,
+        );
+        const fence = this.requiredSchedulerFence();
+        const renewed = this.database.renewClaimedJob({
+          jobId: input.jobId,
+          jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: fence,
+          attemptCount: input.attemptCount,
+          jobLeaseMs: input.leaseMs,
+          nowMs: this.now(),
+        });
+        if (!renewed?.leaseExpiresAt) {
+          throw new AgentHostError(
+            "schedule_execution_claim_changed",
+            "The scheduled execution claim is no longer current.",
+            409,
+          );
+        }
+        return assistantScheduleExecutionRenewResultSchema.parse({
+          renewed: true,
+          claimExpiresAt: renewed.leaseExpiresAt,
+        });
+      }
+      case "assistant.schedule.execution.ack": {
+        const input = assistantScheduleExecutionAckParamsSchema.parse(
+          request.params,
+        );
+        const acknowledged = this.database.completeClaimedJob({
+          jobId: input.jobId,
+          jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: this.requiredSchedulerFence(),
+          attemptCount: input.attemptCount,
+          nowMs: this.now(),
+        });
+        if (!acknowledged) {
+          throw new AgentHostError(
+            "schedule_execution_claim_changed",
+            "The scheduled execution claim is no longer current.",
+            409,
+          );
+        }
+        return assistantScheduleExecutionAckResultSchema.parse({
+          acknowledged: true,
+        });
+      }
+      case "assistant.schedule.execution.defer": {
+        const input = assistantScheduleExecutionDeferParamsSchema.parse(
+          request.params,
+        );
+        const nowMs = this.now();
+        const deferred = this.database.deferClaimedJob({
+          jobId: input.jobId,
+          jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: this.requiredSchedulerFence(),
+          attemptCount: input.attemptCount,
+          retryDelayMs: input.retryDelayMs,
+          nowMs,
+        });
+        if (!deferred) {
+          throw new AgentHostError(
+            "schedule_execution_claim_changed",
+            "The scheduled execution claim is no longer current.",
+            409,
+          );
+        }
+        return assistantScheduleExecutionDeferResultSchema.parse({
+          deferred: true,
+          nextAttemptAt: new Date(nowMs + input.retryDelayMs).toISOString(),
+          failureCode: input.failureCode,
+        });
       }
       case "migration.dryRun": {
         const input = migrationSourceSchema.parse(request.params);
@@ -1238,6 +1361,44 @@ export class AgentHostService {
     }
   }
 
+  async readScheduledExecutionRequest(
+    input: AssistantScheduleExecutionRequestParams,
+  ): Promise<Buffer> {
+    const requestStore = this.assistantScheduleRequests;
+    if (!requestStore) {
+      throw new AgentHostError(
+        "schedule_request_store_unavailable",
+        "The scheduled request store is not configured.",
+        503,
+      );
+    }
+    const epoch = this.requiredSchedulerFence();
+    const nowMs = this.now();
+    const job = this.database.getJob(input.jobId);
+    if (
+      !job ||
+      job.jobType !== ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE ||
+      job.state !== "running" ||
+      job.leaseOwnerId !== this.hostId ||
+      job.leaseEpoch !== epoch ||
+      job.attemptCount !== input.attemptCount ||
+      !job.leaseExpiresAt ||
+      Date.parse(job.leaseExpiresAt) <= nowMs
+    ) {
+      throw new AgentHostError(
+        "schedule_execution_claim_changed",
+        "The scheduled execution claim is no longer current.",
+        409,
+      );
+    }
+    const execution = assistantScheduleExecutionJobSchema.parse(job.payload);
+    return requestStore.get(
+      execution.request.blobRef,
+      execution.request.sha256,
+      execution.request.byteCount,
+    );
+  }
+
   private requiredTerminalRuntime(): TerminalRuntimePort {
     if (!this.terminal) {
       throw new AgentHostError(
@@ -1463,6 +1624,21 @@ export class AgentHostService {
         503,
       );
     }
+  }
+
+  private requiredSchedulerFence(): number {
+    this.assertSchedulerRpcAvailable();
+    if (
+      this.leaseEpoch === undefined ||
+      this.lostLeaseEpoch !== undefined
+    ) {
+      throw new AgentHostError(
+        "scheduler_unavailable",
+        "The scheduler lease is unavailable for scheduled execution.",
+        503,
+      );
+    }
+    return this.leaseEpoch;
   }
 }
 

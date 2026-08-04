@@ -1,6 +1,6 @@
 # Ari 검증 파이프라인 최적화
 
-기준일: 2026-08-01
+기준일: 2026-08-04
 
 ## 목적
 
@@ -25,6 +25,9 @@ lint와 Next production build를 제거한다. `npm run check`는 최종 게이�
   다시 검사한다.
 - `test:e2e:fast`는 준비된 production build만 사용한다. build marker보다 source,
   E2E, package 또는 config가 새로우면 실행 전에 거절한다.
+- Windows의 SQLite migration/restart test가 4-worker에서 디스크 잠금과 30초
+  false timeout을 만들 수 있어 Vitest 기본 gate를 2-worker/60초로 안정화했다.
+  test file이나 acceptance 범위는 줄이지 않는다.
 
 ## 측정 결과
 
@@ -49,6 +52,11 @@ AC-07C UI 3 viewport는 기존 config에서 production build를 포함해 176.7�
 걸렸다. 분리 후 prepare build는 124.4초이고 동일 build를 사용하는 빠른 E2E는
 shell wall 60.8초, Playwright 자체 26.6초였다. UI 시나리오 반복 실행에서는 약
 66% 단축됐다.
+
+AC-10D 기준 전체 suite는 2-worker/60초에서 200개 test file 중 199개 통과·1개
+의도된 skip, 1,371개 통과·3개 skip으로 완료됐다. 동일 변경을 4-worker/30초로
+실행했을 때 발생한 SQLite migration/restart 4건 timeout은 해당 파일을 직렬로
+재실행한 56건 모두 통과해 기능 회귀가 아닌 자원 경합으로 확인했다.
 
 ## 사용법
 

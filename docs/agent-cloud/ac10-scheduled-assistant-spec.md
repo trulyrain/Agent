@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~C 및 AC-10D durable Work composition 구현, background executor handoff/UI 미착수**
+상태: **AC-10A~C, AC-10D durable composition 및 Host→Web handoff 경계 구현, 실제 WorkOrchestrator 실행/UI 미착수**
 작성 기준일: 2026-08-04
 
 ## 목표
@@ -69,13 +69,27 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   Project/Thread, request hash, policy hash와 budget을 고정한다.
 - package 누락·미평가·변조 및 composition 없는 legacy Schedule은 Run 생성 전에
   fail closed한다. raw request와 credential은 composition이나 Run에 들어가지 않는다.
-- 현재 결과는 `queued` Run과 ready specialist task다. ready task를 실제 Provider
-  executor에 넘기는 background handoff 전에는 사용자에게 실행 중으로 표시하지 않는다.
+- 현재 결과는 `queued` Run과 ready specialist task, exact-attempt Web worker claim까지다.
+  worker callback을 실제 Provider executor에 결합하기 전에는 사용자에게 실행 중으로
+  표시하지 않는다.
+
+### AC-10D Host→Web execution handoff
+
+- composer는 승인된 Run과 함께 deterministic `assistant.schedule.execute` job을 만들고,
+  원래 dispatch job은 execution job이 durable하게 존재한 뒤에만 완료한다.
+- Web gateway consumer는 schedule execution job type만 claim한다. claim/renew/ack/defer는
+  Host scheduler lease와 exact queue attempt로 fenced되며 stale ack는 `409`다.
+- 업무 원문은 RPC/queue/outbox에 넣지 않는다. authenticated loopback 전용 byte endpoint가
+  현재 claim의 blob reference/hash/count를 다시 검증한 뒤에만 전달한다.
+- gateway worker는 실행 중 lease를 갱신하고 성공 시 exact ack, 일시 실패 시 bounded defer하며
+  request buffer를 모든 경로에서 zeroize한다. 예외 원문은 durable failure code에 넣지 않는다.
+- 이 묶음은 실행 callback 계약까지만 연결했다. callback을 기존 `WorkOrchestrator`의 exact
+  Agent/model/policy snapshot 실행에 결합하기 전에는 실제 Provider 호출을 시작하지 않는다.
 
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- queued Run ready task의 실제 Provider/Agent executor handoff
+- queued Run ready task의 실제 Provider/Agent `WorkOrchestrator` callback
 - notification 또는 OS toast
 - 예산 예약과 background approval
 
@@ -120,6 +134,14 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - 미등록 package는 queue failed, orchestration Run 0건
 - schedule 전용 claim 중 unrelated Runtime queue state/attempt 변화 0건
 - AC-10A~D 집중 테스트 28건 통과
+
+## AC-10D handoff evidence
+
+- execution job 전용 claim이 unrelated Runtime job을 소비하지 않음
+- exact attempt가 다른 renew/ack/defer와 replay ack를 `409`로 거절
+- protected byte endpoint가 active claim과 blob hash/count를 모두 재검증
+- gateway worker 동시 wake에서 handler 1회, 성공 exact ack 1회
+- handler 실패 시 exception detail 없는 bounded defer와 request buffer zeroize
 
 ## Rollback
 

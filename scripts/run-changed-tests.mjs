@@ -46,15 +46,15 @@ if (
     (file) => fullSuiteInputs.has(file) || !existsSync(path.join(root, file)),
   )
 ) {
-  runVitest(["run", "--maxWorkers=4", "--testTimeout=30000"]);
+  runVitest(["run", "--maxWorkers=2", "--testTimeout=60000"]);
 } else if (relevant.length > 100) {
-  runVitest(["run", "--maxWorkers=4", "--testTimeout=30000"]);
+  runVitest(["run", "--maxWorkers=2", "--testTimeout=60000"]);
 } else {
   runVitest([
     "related",
     "--run",
-    "--maxWorkers=4",
-    "--testTimeout=30000",
+    "--maxWorkers=2",
+    "--testTimeout=60000",
     ...relevant.map((file) => path.resolve(root, file)),
   ]);
 }

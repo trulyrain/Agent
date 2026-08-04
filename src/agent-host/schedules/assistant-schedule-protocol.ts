@@ -194,3 +194,111 @@ export const assistantScheduleDispatchJobSchema = z.object({
 export type AssistantScheduleDispatchJob = z.infer<
   typeof assistantScheduleDispatchJobSchema
 >;
+
+export const ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE =
+  "assistant.schedule.execute" as const;
+export const ASSISTANT_SCHEDULE_EXECUTION_CONSUMER_ID =
+  "ari-web-scheduled-work-v1" as const;
+export const ASSISTANT_SCHEDULE_REQUEST_ENDPOINT =
+  "/internal/assistant-schedule/request" as const;
+export const ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE =
+  "application/vnd.ari.assistant-schedule-request+utf8" as const;
+
+export const assistantScheduleExecutionJobSchema = z.object({
+  schemaVersion: z.literal(1),
+  sourceJobId: idSchema,
+  runId: idSchema,
+  scheduleId: idSchema,
+  scheduleVersion: z.number().int().positive().safe(),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid(),
+  mode: z.literal("work"),
+  request: assistantScheduleRequestSchema,
+  composition: assistantScheduleCompositionSchema,
+  scheduledFor: timestampSchema,
+  composedAt: timestampSchema,
+}).strict();
+
+export type AssistantScheduleExecutionJob = z.infer<
+  typeof assistantScheduleExecutionJobSchema
+>;
+
+export const assistantScheduleExecutionClaimParamsSchema = z.object({
+  consumerId: z.literal(ASSISTANT_SCHEDULE_EXECUTION_CONSUMER_ID),
+  limit: z.number().int().min(1).max(10).default(1),
+  leaseMs: z.number().int().min(30_000).max(15 * 60_000).default(5 * 60_000),
+}).strict();
+
+export type AssistantScheduleExecutionClaimParams = z.input<
+  typeof assistantScheduleExecutionClaimParamsSchema
+>;
+
+export const assistantScheduleExecutionClaimSchema = z.object({
+  jobId: idSchema,
+  attemptCount: z.number().int().positive().safe(),
+  claimExpiresAt: timestampSchema,
+  execution: assistantScheduleExecutionJobSchema,
+}).strict();
+
+export const assistantScheduleExecutionClaimResultSchema = z.object({
+  consumerId: z.literal(ASSISTANT_SCHEDULE_EXECUTION_CONSUMER_ID),
+  executions: z.array(assistantScheduleExecutionClaimSchema).max(10),
+}).strict();
+
+export type AssistantScheduleExecutionClaimResult = z.infer<
+  typeof assistantScheduleExecutionClaimResultSchema
+>;
+
+const assistantScheduleExecutionClaimTupleSchema = z.object({
+  consumerId: z.literal(ASSISTANT_SCHEDULE_EXECUTION_CONSUMER_ID),
+  jobId: idSchema,
+  attemptCount: z.number().int().positive().safe(),
+}).strict();
+
+export const assistantScheduleExecutionRenewParamsSchema =
+  assistantScheduleExecutionClaimTupleSchema.extend({
+    leaseMs: z.number().int().min(30_000).max(15 * 60_000),
+  }).strict();
+
+export type AssistantScheduleExecutionRenewParams = z.infer<
+  typeof assistantScheduleExecutionRenewParamsSchema
+>;
+
+export const assistantScheduleExecutionRenewResultSchema = z.object({
+  renewed: z.literal(true),
+  claimExpiresAt: timestampSchema,
+}).strict();
+
+export const assistantScheduleExecutionAckParamsSchema =
+  assistantScheduleExecutionClaimTupleSchema;
+
+export type AssistantScheduleExecutionAckParams = z.infer<
+  typeof assistantScheduleExecutionAckParamsSchema
+>;
+
+export const assistantScheduleExecutionAckResultSchema = z.object({
+  acknowledged: z.literal(true),
+}).strict();
+
+export const assistantScheduleExecutionRequestParamsSchema =
+  assistantScheduleExecutionClaimTupleSchema;
+
+export type AssistantScheduleExecutionRequestParams = z.infer<
+  typeof assistantScheduleExecutionRequestParamsSchema
+>;
+
+export const assistantScheduleExecutionDeferParamsSchema =
+  assistantScheduleExecutionClaimTupleSchema.extend({
+    retryDelayMs: z.number().int().min(1_000).max(60 * 60_000),
+    failureCode: idSchema,
+  }).strict();
+
+export type AssistantScheduleExecutionDeferParams = z.infer<
+  typeof assistantScheduleExecutionDeferParamsSchema
+>;
+
+export const assistantScheduleExecutionDeferResultSchema = z.object({
+  deferred: z.literal(true),
+  nextAttemptAt: timestampSchema,
+  failureCode: idSchema,
+}).strict();

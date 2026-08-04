@@ -129,6 +129,10 @@ async function main(): Promise<void> {
     ...(managedBrowserAdapter ? { managedBrowserAdapter } : {}),
     ...(managedBrowserAdapter ? { managedBrowserCredentialResolver: new WindowsDpapiManagedBrowserCredentialResolver(credentialResolver) } : {}),
     managedBrowserArtifactDirectory: path.join(path.dirname(databasePath), "artifacts", "browser"),
+    assistantScheduleRequestDirectory: path.join(
+      path.dirname(databasePath),
+      "assistant-schedules",
+    ),
     requestLauncherShutdown: async () => {
       const shutdown = launcherShutdown;
       if (!shutdown) {

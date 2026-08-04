@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
@@ -242,6 +242,24 @@ import {
 } from "@/agent-host/orchestration/orchestration-host-protocol";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@/agent-host/orchestration/orchestration-protocol-v1";
 import {
+  assistantScheduleExecutionAckParamsSchema,
+  assistantScheduleExecutionAckResultSchema,
+  assistantScheduleExecutionClaimParamsSchema,
+  assistantScheduleExecutionClaimResultSchema,
+  assistantScheduleExecutionDeferParamsSchema,
+  assistantScheduleExecutionDeferResultSchema,
+  assistantScheduleExecutionRenewParamsSchema,
+  assistantScheduleExecutionRenewResultSchema,
+  ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE,
+  ASSISTANT_SCHEDULE_REQUEST_ENDPOINT,
+  assistantScheduleExecutionRequestParamsSchema,
+  type AssistantScheduleExecutionAckParams,
+  type AssistantScheduleExecutionClaimParams,
+  type AssistantScheduleExecutionDeferParams,
+  type AssistantScheduleExecutionRenewParams,
+  type AssistantScheduleExecutionRequestParams,
+} from "@/agent-host/schedules/assistant-schedule-protocol";
+import {
   forgeActionExecuteParamsSchema,
   forgeActionExecuteResultSchema,
   forgeActionGetParamsSchema,
@@ -408,6 +426,14 @@ const internalTerminalStageDiscardResponseSchema = z.discriminatedUnion("ok", [
     })
     .strict(),
 ]);
+const internalPrivateFailureSchema = z.object({
+  schemaVersion: z.literal(1),
+  ok: z.literal(false),
+  error: z.object({
+    code: z.string().trim().min(1).max(160),
+    message: z.string().trim().min(1).max(1_000),
+  }).strict(),
+}).strict();
 
 export class AgentHostClientError extends Error {
   constructor(
@@ -732,6 +758,140 @@ export class AgentHostClient {
     const input = parseClientInput(projectTemplateUpsertParamsSchema, params);
     const result = await this.rpc<unknown>("agent.template.upsertProject", input, input.idempotencyKey);
     return parseHostResult(templateRegistryMutationResultSchema, result);
+  }
+
+  async claimScheduledExecutions(
+    params: AssistantScheduleExecutionClaimParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleExecutionClaimParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "assistant.schedule.execution.claim",
+      input,
+    );
+    return parseHostResult(
+      assistantScheduleExecutionClaimResultSchema,
+      result,
+    );
+  }
+
+  async renewScheduledExecution(
+    params: AssistantScheduleExecutionRenewParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleExecutionRenewParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "assistant.schedule.execution.renew",
+      input,
+    );
+    return parseHostResult(
+      assistantScheduleExecutionRenewResultSchema,
+      result,
+    );
+  }
+
+  async acknowledgeScheduledExecution(
+    params: AssistantScheduleExecutionAckParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleExecutionAckParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "assistant.schedule.execution.ack",
+      input,
+    );
+    return parseHostResult(
+      assistantScheduleExecutionAckResultSchema,
+      result,
+    );
+  }
+
+  async readScheduledExecutionRequest(
+    params: AssistantScheduleExecutionRequestParams & {
+      expectedSha256: string;
+      expectedByteCount: number;
+    },
+  ): Promise<Buffer> {
+    const {
+      expectedSha256,
+      expectedByteCount,
+      ...claim
+    } = params;
+    const input = parseClientInput(
+      assistantScheduleExecutionRequestParamsSchema,
+      claim,
+    );
+    const response = await this.request(ASSISTANT_SCHEDULE_REQUEST_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) {
+      const failure = internalPrivateFailureSchema.safeParse(
+        await readInternalJsonResponse(response, "scheduled request"),
+      );
+      if (!failure.success) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned an invalid scheduled request error.",
+          response.status,
+        );
+      }
+      throw new AgentHostClientError(
+        failure.data.error.code,
+        failure.data.error.message,
+        response.status,
+      );
+    }
+    if (
+      response.headers.get("content-type") !==
+      ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE
+    ) {
+      throw new AgentHostClientError(
+        "protocol_error",
+        "Agent Host returned an invalid scheduled request content type.",
+        502,
+      );
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const matches =
+      bytes.byteLength === expectedByteCount &&
+      createHash("sha256").update(bytes).digest("hex") ===
+        expectedSha256;
+    if (!matches) {
+      bytes.fill(0);
+      throw new AgentHostClientError(
+        "integrity_error",
+        "The scheduled request bytes did not match the claimed reference.",
+        502,
+      );
+    }
+    return bytes;
+  }
+
+  async deferScheduledExecution(
+    params: AssistantScheduleExecutionDeferParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleExecutionDeferParamsSchema,
+      params,
+    );
+    const result = await this.rpc<unknown>(
+      "assistant.schedule.execution.defer",
+      input,
+    );
+    return parseHostResult(
+      assistantScheduleExecutionDeferResultSchema,
+      result,
+    );
   }
 
   /**

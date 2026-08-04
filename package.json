@@ -32,7 +32,7 @@
     "lint": "eslint . --cache --cache-location .cache/eslint --cache-strategy content",
     "lint:full": "eslint . --no-cache",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --maxWorkers=4 --testTimeout=30000",
+    "test": "vitest run --maxWorkers=2 --testTimeout=60000",
     "test:changed": "node scripts/run-changed-tests.mjs",
     "test:changed:force": "node scripts/run-changed-tests.mjs --force",
     "test:watch": "vitest",

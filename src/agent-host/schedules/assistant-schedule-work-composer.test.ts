@@ -8,6 +8,10 @@ import { AgentHostDatabase } from "../database";
 import { AgentPackageCatalogJournal } from "../custom-agent/package-catalog-journal";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import { AssistantScheduleWorkComposer } from "./assistant-schedule-work-composer";
+import {
+  ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+  assistantScheduleExecutionJobSchema,
+} from "./assistant-schedule-protocol";
 
 const directories: string[] = [];
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
@@ -74,6 +78,22 @@ describe("AC-10D scheduled Work composition", () => {
     expect(snapshot?.dependencies).toHaveLength(1);
     expect(snapshot?.tasks.map((task) => (task as { state: string }).state).sort())
       .toEqual(["blocked", "ready"]);
+    const executionJob = database.getJob(result[0].executionJobId!);
+    expect(executionJob).toMatchObject({
+      jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+      state: "queued",
+      attemptCount: 0,
+    });
+    expect(assistantScheduleExecutionJobSchema.parse(executionJob?.payload))
+      .toMatchObject({
+        sourceJobId: job.jobId,
+        runId: result[0].runId,
+        projectId: PROJECT_ID,
+        threadId: THREAD_ID,
+        request: REQUEST,
+        composition,
+      });
+    expect(JSON.stringify(executionJob)).not.toContain("scheduled request canary");
     expect(database.getJob("unrelated:runtime-job")).toMatchObject({
       state: "queued",
       attemptCount: 0,

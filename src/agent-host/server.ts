@@ -64,10 +64,16 @@ import {
   GIT_PUSH_STAGE_MAX_BYTES,
   gitPushStageResultSchema,
 } from "./forge/git-push-stage";
+import {
+  ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE,
+  ASSISTANT_SCHEDULE_REQUEST_ENDPOINT,
+  assistantScheduleExecutionRequestParamsSchema,
+} from "./schedules/assistant-schedule-protocol";
 
 const MAX_RPC_BODY_BYTES = 52 * 1024 * 1024;
 const MAX_RUNTIME_STAGE_CONTROL_BODY_BYTES = 4 * 1024;
 const MAX_TERMINAL_STAGE_CONTROL_BODY_BYTES = 8 * 1024;
+const MAX_ASSISTANT_SCHEDULE_REQUEST_CONTROL_BYTES = 4 * 1024;
 const RUNTIME_STAGE_RECEIVE_TIMEOUT_MS = 10_000;
 const MAX_EPHEMERAL_PORT_ATTEMPTS = 32;
 const FETCH_BLOCKED_PORTS = new Set([
@@ -103,6 +109,7 @@ export interface AgentHostServerOptions {
   managedBrowserAdapter?: ManagedBrowserAdapter;
   managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
+  assistantScheduleRequestDirectory?: string;
   requestLauncherShutdown?: () => Promise<void>;
 }
 
@@ -182,6 +189,8 @@ export class AgentHostServer {
       managedBrowserAdapter: options.managedBrowserAdapter,
       managedBrowserCredentialResolver: options.managedBrowserCredentialResolver,
       managedBrowserArtifactDirectory: options.managedBrowserArtifactDirectory,
+      assistantScheduleRequestDirectory:
+        options.assistantScheduleRequestDirectory,
     });
     this.terminalWorkspaceClaims =
       options.terminalWorkspaceClaims ??
@@ -442,6 +451,23 @@ export class AgentHostServer {
       }
       return this.stageForgeGitPush(request, response);
     }
+    if (
+      request.method === "POST" &&
+      request.url === ASSISTANT_SCHEDULE_REQUEST_ENDPOINT
+    ) {
+      if (!authorized(request.headers.authorization, this.token)) {
+        closeAfterResponse(request, response);
+        return internalFailure(
+          response,
+          new AgentHostError(
+            "unauthorized",
+            "The scheduled request read is not authorized.",
+            401,
+          ),
+        );
+      }
+      return this.readAssistantScheduleRequest(request, response);
+    }
     if (request.method !== "POST" || request.url !== "/rpc") {
       closeAfterResponse(request, response);
       return json(response, 404, { error: "Not found." });
@@ -624,6 +650,53 @@ export class AgentHostServer {
         result: staged,
       });
     } catch (error) {
+      closeAfterResponse(request, response);
+      return internalFailure(response, error);
+    }
+  }
+
+  private async readAssistantScheduleRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (request.headers["content-type"] !== "application/json") {
+      closeAfterResponse(request, response);
+      return internalFailure(
+        response,
+        new AgentHostError(
+          "schedule_request_content_type_invalid",
+          "The scheduled request control content type is invalid.",
+          415,
+        ),
+      );
+    }
+    let bytes: Buffer | undefined;
+    try {
+      const input = assistantScheduleExecutionRequestParamsSchema.parse(
+        await readJsonBody(
+          request,
+          MAX_ASSISTANT_SCHEDULE_REQUEST_CONTROL_BYTES,
+        ),
+      );
+      bytes = await this.service.readScheduledExecutionRequest(input);
+      response.statusCode = 200;
+      response.setHeader("Content-Type", ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE);
+      response.setHeader("Content-Length", String(bytes.byteLength));
+      response.setHeader("Cache-Control", "no-store");
+      const owned = bytes;
+      await new Promise<void>((resolve, reject) => {
+        const clear = () => owned.fill(0);
+        response.once("close", clear);
+        response.end(owned, () => {
+          response.off("close", clear);
+          clear();
+          resolve();
+        });
+        response.once("error", reject);
+      });
+      bytes = undefined;
+    } catch (error) {
+      bytes?.fill(0);
       closeAfterResponse(request, response);
       return internalFailure(response, error);
     }

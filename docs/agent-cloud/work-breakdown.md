@@ -457,8 +457,10 @@ Provider/model/runtime revision, permission policy hash, routing policy와 예�
 없는 queue snapshot에 유지한 채 deterministic Run ID로 orchestration Run·Plan을
 생성하고 승인한다. crash 전후 command replay는 기존 durable orchestration
 idempotency를 재사용한다. 다른 runtime queue는 claim하지 않으며 package drift나
-composition 누락은 Run 생성 전에 fail closed한다. 생성된 ready task를 실제
-Provider executor가 background에서 가져가는 handoff는 다음 묶음으로 남아 있다.
+composition 누락은 Run 생성 전에 fail closed한다. 이어서 deterministic
+`assistant.schedule.execute` job과 authenticated loopback byte handoff, exact-attempt
+claim/renew/ack/defer 및 request buffer zeroize worker까지 구현했다. worker callback을
+기존 `WorkOrchestrator`의 exact snapshot 실행에 결합하는 단계는 다음 묶음으로 남아 있다.
 
 AC-10D executor handoff 이후가 완료되기 전에는 Scheduled control을 활성화하거나
 예약 Work가 실제 실행된다고 표시하지 않는다. 세부 계약은
