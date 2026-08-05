@@ -1,7 +1,7 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A~G·AC-09A~G 완료, AC-10A~C 및 AC-10D composition/Host→Web handoff 경계 구현, 실제 WorkOrchestrator callback·AC-07 원격 canary 보류**
-작성 기준일: 2026-08-02
+상태: **AC-08A~G·AC-09A~G 완료, AC-10A~C 및 AC-10D loopback/mock executor 구현, 운영 결합 canary·AC-10E~G·AC-07 원격 canary 보류**
+작성 기준일: 2026-08-05
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
 ## 결론

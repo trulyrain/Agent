@@ -1,7 +1,7 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~C, AC-10D durable composition 및 Host→Web handoff 경계 구현, 실제 WorkOrchestrator 실행/UI 미착수**
-작성 기준일: 2026-08-04
+상태: **AC-10A~C 및 AC-10D loopback/mock Provider executor 구현, 운영 결합 canary·AC-10E~G 보류**
+작성 기준일: 2026-08-05
 
 ## 목표
 
@@ -68,10 +68,15 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - deterministic Run ID와 idempotency key로 orchestration Run, Plan, approval을 만들고
   Project/Thread, request hash, policy hash와 budget을 고정한다.
 - package 누락·미평가·변조 및 composition 없는 legacy Schedule은 Run 생성 전에
-  fail closed한다. raw request와 credential은 composition이나 Run에 들어가지 않는다.
-- 현재 결과는 `queued` Run과 ready specialist task, exact-attempt Web worker claim까지다.
-  worker callback을 실제 Provider executor에 결합하기 전에는 사용자에게 실행 중으로
-  표시하지 않는다.
+  fail closed한다. Host aggregate, Run/Plan, queue/outbox/RPC에는 raw request와
+  credential을 넣지 않는다. 실행 시 Web 대화 호환 projection에는 사용자 Message와
+  `WorkRun.objective`로 원문이 저장되므로 Host SQLite 원문 누출 0과 Web Store 보존
+  범위를 혼동하지 않는다.
+- canonical 역할 계약은 `main` 1개, `verifier` 1개와
+  `researcher|coder|analyst` 중 최소 1개다. legacy `research`와 임의 역할은 fail closed한다.
+- v1은 Host graph의 sensitivity가 `internal`로 고정되어 있다. `public` 및
+  `confidential` Project는 graph mismatch로 실행하지 않으며 composition v2에서
+  sensitivity snapshot을 도입하기 전까지 지원한다고 표시하지 않는다.
 
 ### AC-10D Host→Web execution handoff
 
@@ -83,17 +88,44 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   현재 claim의 blob reference/hash/count를 다시 검증한 뒤에만 전달한다.
 - gateway worker는 실행 중 lease를 갱신하고 성공 시 exact ack, 일시 실패 시 bounded defer하며
   request buffer를 모든 경로에서 zeroize한다. 예외 원문은 durable failure code에 넣지 않는다.
-- 이 묶음은 실행 callback 계약까지만 연결했다. callback을 기존 `WorkOrchestrator`의 exact
-  Agent/model/policy snapshot 실행에 결합하기 전에는 실제 Provider 호출을 시작하지 않는다.
+- Web callback은 Host Run/Plan graph를 exact 검증한 뒤 모든 frozen Agent definition/package,
+  Provider 또는 Runtime owner profile, model/runtime revision, reasoning과 permission aggregate를
+  첫 Provider 호출 전에 일괄 재검증한다. package catalog revision이나 current Agent/model이
+  달라지면 자동 대체하지 않고 재바인딩이 필요한 stale execution으로 fail closed한다.
+- revision/policy/package drift는 Host terminal failure로 닫지만, exact binding이 유지된
+  상태의 adapter readiness 실패나 open circuit은 queue attempt를 bounded defer한다.
+  일시 장애가 복구되면 동일 composition으로 다시 검증하며 장애 중에는 Web projection과
+  Provider 호출을 만들지 않는다.
+- Host와 Web Store는 하나의 전역 transaction이 아니다. Web Store 안에서는 사용자 Message,
+  Run, specialist Task와 초기 Event를 한 atomic mutation으로 projection하며, 이미 존재하는
+  projection은 commitment가 모두 같은 exact replay만 허용한다.
+- `executePrecomposedScheduledWork`는 Host Run/Plan을 재생성하거나 다시 승인하지 않고
+  specialist → verifier → Main synthesis를 고정된 선택으로 실행한다. terminal replay는
+  Provider를 다시 호출하지 않는다. 실행 소유권을 잃은 비종료 projection은 `interrupted`로
+  닫고 자동 재실행하지 않는다. 사용자 취소는 별도 `cancelled` 의미를 유지한다.
+- 성공·실패 종료 시 Web Run, 선택적 assistant Message와 terminal Event를 하나의 Store
+  mutation으로 먼저 봉인한 뒤 Host를 정산한다. Host 정산 실패는 queue를 defer하고,
+  다음 claim은 봉인된 결과로 Host만 재정산해 Provider를 다시 호출하지 않는다.
+  Web/Host terminal 상태가 의도된 mapping과 다르면 ack하지 않는다.
+- 같은 mutation에서 남은 active specialist Task를 실패=`skipped`, 취소=`cancelled`,
+  소유권 중단=`interrupted`로 닫고 전체 Task terminal hash를 Run/Message/Event commitment에
+  포함한다. terminal redelivery는 결과·assistant·Event·Task commitment를 모두 재검증한다.
+  명시적 사용자 취소는 먼저 `cancelRequestedAt`을 저장하고 scheduled terminal을 봉인한
+  뒤 Host를 취소하므로 취소와 재시작 중단이 뒤바뀌지 않는다.
+- Next Node startup instrumentation이 첫 browser/API 요청과 무관하게 AriRuntime을
+  초기화하고 worker를 시작한다. browser 요청 0 운영 subprocess canary는 AC-10G에 남긴다.
 
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- queued Run ready task의 실제 Provider/Agent `WorkOrchestrator` callback
 - notification 또는 OS toast
 - 예산 예약과 background approval
+- Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
+  → ack를 한 번에 검증하는 결합 canary
+- `public`/`confidential` Project sensitivity snapshot과 migration
 
-따라서 AC-10C queue job이 존재한다는 사실만으로 예약 업무가 실행됐다고 표시하지 않는다.
+따라서 loopback Demo Provider 테스트만으로 Scheduled control을 사용자에게 활성화하거나
+운영 Provider 예약 업무가 검증됐다고 표시하지 않는다.
 
 ## AC-10A evidence
 
@@ -142,6 +174,20 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - protected byte endpoint가 active claim과 blob hash/count를 모두 재검증
 - gateway worker 동시 wake에서 handler 1회, 성공 exact ack 1회
 - handler 실패 시 exception detail 없는 bounded defer와 request buffer zeroize
+- Host precomposed Run/Plan exact graph 검증과 canonical policy commitment 검증
+- 역할별 frozen Registry/package binding을 모두 선검증한 뒤에만 Provider 호출
+- Web Store Message/Run/Task/Event atomic projection과 changed commitment replay 거절
+- precomposed specialist → verifier → Main synthesis Demo Provider 실행
+- 같은 terminal execution replay에서 Provider 재호출 0
+- stale model revision에서 Web projection과 Provider 호출 0
+- readiness false/adapter exception에서 Host terminal 처리 없이 defer, 복구 후 동일 실행
+- Web terminal atomic commit 뒤 Host 정산 2회 실패와 retry에서 assistant 중복 0,
+  Provider 재호출 0
+- Web completed/Host failed mismatch에서 ack 거절
+- terminal result/Task 변조와 marker 없는 비정상 terminal replay ack 거절
+- 사용자 취소 Store-first terminal과 active Task 원자 종료, ACK-loss replay
+- worker ownership 중단은 `interrupted`, 명시적 사용자 취소는 `cancelled`
+- Next startup hook의 Node 초기화, Edge 제외와 오류 전파
 
 ## Rollback
 

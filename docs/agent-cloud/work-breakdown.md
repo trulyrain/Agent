@@ -434,7 +434,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 
 ### AC-10A~D 현재 판정
 
-2026-08-04 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
+2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
 occurrence fence를 구현했다. Schedule state에는 request 원문 대신 content-addressed
 blob reference, SHA-256과 byte count만 둔다. schema migration과 public RPC/UI는 아직
@@ -460,10 +460,23 @@ idempotency를 재사용한다. 다른 runtime queue는 claim하지 않으며 pa
 composition 누락은 Run 생성 전에 fail closed한다. 이어서 deterministic
 `assistant.schedule.execute` job과 authenticated loopback byte handoff, exact-attempt
 claim/renew/ack/defer 및 request buffer zeroize worker까지 구현했다. worker callback을
-기존 `WorkOrchestrator`의 exact snapshot 실행에 결합하는 단계는 다음 묶음으로 남아 있다.
+기존 `WorkOrchestrator`의 precomposed 실행 경로에 결합했고, 모든 frozen
+Agent/package/owner/model/runtime/reasoning/permission을 첫 Provider 호출 전에 검증한다.
+Web Store의 Message/Run/Task/Event atomic projection, specialist → verifier → Main synthesis
+Demo Provider 실행과 terminal replay Provider 재호출 0을 검증했다. lease·종료로 실행
+소유권을 잃으면 `interrupted`로 닫고 자동 재실행하지 않으며 사용자 취소는 `cancelled`다.
+Node startup hook이 첫 API 요청 전에 worker를 시작한다. exact binding의 일시 readiness
+장애는 Host terminal로 오판하지 않고 defer하며, Web terminal Run/assistant/Event를 한
+mutation으로 먼저 봉인한 뒤 Host를 정산한다. Host 정산 retry와 Web/Host 상태 mismatch에서
+Provider 재호출 0 및 잘못된 ack 0을 검증했다.
+terminal commitment는 남은 Task 상태 hash까지 포함하며 ACK-loss replay에서 결과,
+assistant, Event와 Task 변조를 모두 거절한다. 사용자 취소 의도는 Host 호출 전에
+Store에 기록하고 scheduled terminal/Task를 원자적으로 닫는다.
 
-AC-10D executor handoff 이후가 완료되기 전에는 Scheduled control을 활성화하거나
-예약 Work가 실제 실행된다고 표시하지 않는다. 세부 계약은
+남은 AC-10D 운영 gate는 Host due dispatch부터 Web claim/renew, immutable package instruction
+load, 실제 Provider 실행과 exact ack까지의 결합 canary다. v1은 `internal` Project만 허용한다.
+이 gate와 AC-10E~G가 완료되기 전에는 Scheduled control을 활성화하거나 운영 예약 Work가
+검증됐다고 표시하지 않는다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
 
 ## 첫 구현 묶음

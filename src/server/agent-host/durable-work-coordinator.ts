@@ -16,8 +16,8 @@ import type {
 import type { RouteRequest, RoutingDecision, RoutingPolicy } from "@/server/router";
 import type { AgentHostClient } from "./client";
 import {
-  DURABLE_SYNTHESIS_TASK_ID,
-  DURABLE_VERIFICATION_TASK_ID,
+  durableTaskId,
+  durableWorkTaskGraph,
 } from "./durable-work-contract";
 import { managedToolPolicyHash } from "./managed-tool-policy";
 
@@ -28,18 +28,59 @@ interface SnapshotTask {
   state: string;
   current_attempt_number: number;
   task_version: number;
+  role: string;
+  title_hash: string;
+  required_capabilities_json: string;
+  privacy_class: string;
+  completion_authority: string;
+  max_attempts: number;
 }
 
 interface SnapshotRun {
   run_id: string;
+  project_id: string;
+  thread_id: string;
+  request_hash: string;
+  policy_snapshot_hash: string;
+  state: string;
+  current_plan_revision: number;
   budget_limit_microusd: number | null;
   budget_reserved_microusd: number;
   budget_settled_microusd: number;
 }
 
+interface SnapshotPlan {
+  run_id: string;
+  revision: number;
+  plan_hash: string;
+  proposed_by_agent_id: string;
+  state: string;
+}
+
+interface SnapshotDependency {
+  run_id: string;
+  plan_revision: number;
+  task_id: string;
+  depends_on_task_id: string;
+}
+
 interface OrchestrationSnapshot {
   run: SnapshotRun;
+  plans: SnapshotPlan[];
   tasks: SnapshotTask[];
+  dependencies: SnapshotDependency[];
+}
+
+export interface PrecomposedDurableWorkValidationInput {
+  runId: string;
+  projectId: string;
+  threadId: string;
+  requestHash: string;
+  policySnapshotHash: string;
+  budgetLimitMicrousd?: number;
+  sensitivity: Sensitivity;
+  plan: WorkPlan;
+  proposedByAgentId: string;
 }
 
 export interface DurableRunCreationInput {
@@ -109,19 +150,15 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
     );
   }
 
+  async durableRunState(runId: string): Promise<string> {
+    return parseSnapshot(
+      await this.host.orchestrationSnapshot(runId),
+      runId,
+    ).run.state;
+  }
+
   async proposePlan(input: DurablePlanInput): Promise<void> {
     const timestamp = new Date().toISOString();
-    const mapped = new Map(
-      input.plan.tasks.map((task) => [task.id, durableTaskId(input.run.id, task.id)]),
-    );
-    const verificationTaskId = durableTaskId(
-      input.run.id,
-      DURABLE_VERIFICATION_TASK_ID,
-    );
-    const synthesisTaskId = durableTaskId(
-      input.run.id,
-      DURABLE_SYNTHESIS_TASK_ID,
-    );
     await this.command(
       {
         kind: "plan.propose",
@@ -134,42 +171,12 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
             "agent",
           ),
           summary: input.plan.summary,
-          tasks: [
-            ...input.plan.tasks.map((task) => ({
-              taskId: mapped.get(task.id)!,
-              title: task.title,
-              role: safeId(task.role, "role"),
-              dependsOn: task.dependsOn.map((dependency) => mapped.get(dependency)!),
-              requiredCapabilities: requiredCapabilities(task),
-              privacyClass: privacyClass(input.run.sensitivity),
-              completionAuthority: "specialist" as const,
-              maxAttempts: boundedMaxAttempts(input.attemptLimits?.[task.id]),
-            })),
-            {
-              taskId: verificationTaskId,
-              title: "Verify specialist evidence",
-              role: "verifier",
-              dependsOn: [...mapped.values()],
-              requiredCapabilities: ["json"],
-              privacyClass: privacyClass(input.run.sensitivity),
-              completionAuthority: "specialist",
-              maxAttempts: boundedMaxAttempts(
-                input.attemptLimits?.[DURABLE_VERIFICATION_TASK_ID],
-              ),
-            },
-            {
-              taskId: synthesisTaskId,
-              title: "Synthesize final response",
-              role: "synthesizer",
-              dependsOn: [verificationTaskId],
-              requiredCapabilities: ["text"],
-              privacyClass: privacyClass(input.run.sensitivity),
-              completionAuthority: "specialist",
-              maxAttempts: boundedMaxAttempts(
-                input.attemptLimits?.[DURABLE_SYNTHESIS_TASK_ID],
-              ),
-            },
-          ],
+          tasks: durableWorkTaskGraph({
+            runId: input.run.id,
+            plan: input.plan,
+            sensitivity: input.run.sensitivity,
+            attemptLimits: input.attemptLimits,
+          }),
         },
         timestamp,
       },
@@ -187,6 +194,80 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
       },
       `plan-approve:${runId}:1`,
     );
+  }
+
+  /** Verifies, but never mutates, a Host-composed scheduled Run/Plan. */
+  async validatePrecomposedRun(
+    input: PrecomposedDurableWorkValidationInput,
+  ): Promise<void> {
+    const snapshot = parseSnapshot(
+      await this.host.orchestrationSnapshot(input.runId),
+      input.runId,
+    );
+    const expectedTasks = durableWorkTaskGraph({
+      runId: input.runId,
+      plan: input.plan,
+      sensitivity: input.sensitivity,
+    });
+    const expectedPlan = {
+      protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+      runId: input.runId,
+      revision: 1,
+      proposedByAgentId: input.proposedByAgentId,
+      summary: input.plan.summary,
+      tasks: expectedTasks,
+    };
+    const expectedDependencies = expectedTasks
+      .flatMap((task) => task.dependsOn.map((dependency) =>
+        `${task.taskId}\u0000${dependency}`))
+      .sort();
+    const actualDependencies = snapshot.dependencies
+      .map((dependency) =>
+        `${dependency.task_id}\u0000${dependency.depends_on_task_id}`)
+      .sort();
+    const tasksMatch = snapshot.tasks.length === expectedTasks.length &&
+      expectedTasks.every((expected) => {
+        const actual = snapshot.tasks.find((task) =>
+          task.plan_revision === 1 && task.task_id === expected.taskId);
+        const expectedState = expected.dependsOn.length ? "blocked" : "ready";
+        return Boolean(
+          actual &&
+          actual.role === expected.role &&
+          actual.title_hash === payloadHash(expected.title) &&
+          actual.required_capabilities_json ===
+            JSON.stringify([...expected.requiredCapabilities].sort()) &&
+          actual.privacy_class === expected.privacyClass &&
+          actual.completion_authority === expected.completionAuthority &&
+          actual.max_attempts === expected.maxAttempts &&
+          actual.current_attempt_number === 0 &&
+          actual.state === expectedState,
+        );
+      });
+    const plan = snapshot.plans[0];
+    if (
+      snapshot.run.project_id !== input.projectId ||
+      snapshot.run.thread_id !== input.threadId ||
+      snapshot.run.request_hash !== input.requestHash ||
+      snapshot.run.policy_snapshot_hash !== input.policySnapshotHash ||
+      snapshot.run.state !== "queued" ||
+      snapshot.run.current_plan_revision !== 1 ||
+      snapshot.run.budget_limit_microusd !==
+        (input.budgetLimitMicrousd ?? null) ||
+      snapshot.plans.length !== 1 ||
+      !plan ||
+      plan.revision !== 1 ||
+      plan.state !== "approved" ||
+      plan.proposed_by_agent_id !== input.proposedByAgentId ||
+      plan.plan_hash !== payloadHash(expectedPlan) ||
+      !tasksMatch ||
+      actualDependencies.length !== expectedDependencies.length ||
+      actualDependencies.some((value, index) =>
+        value !== expectedDependencies[index])
+    ) {
+      throw new Error(
+        "The Host-composed scheduled Work graph does not match its frozen execution snapshot.",
+      );
+    }
   }
 
   async openClarification(input: DurableClarificationInput): Promise<void> {
@@ -510,10 +591,6 @@ export class AgentHostDurableWorkCoordinator implements DurableAttemptLifecycle 
   }
 }
 
-function durableTaskId(runId: string, planTaskId: string): string {
-  return safeDerivedId("task", `${runId}\u0000${planTaskId}`);
-}
-
 function safeDerivedId(prefix: string, value: string): string {
   return `${prefix}:${sha256(value).slice(0, 48)}`;
 }
@@ -585,9 +662,6 @@ function positiveInteger(value: unknown): number | undefined {
     : undefined;
 }
 
-function boundedMaxAttempts(value: number | undefined): number {
-  return Math.min(10, Math.max(1, positiveInteger(value) ?? 2));
-}
 
 function parseSnapshot(value: unknown, runId: string): OrchestrationSnapshot {
   if (!value || typeof value !== "object") {
@@ -630,17 +704,96 @@ function parseSnapshot(value: unknown, runId: string): OrchestrationSnapshot {
       state: record.state,
       current_attempt_number: record.current_attempt_number,
       task_version: record.task_version,
+      role: typeof record.role === "string" ? record.role : "",
+      title_hash: typeof record.title_hash === "string" ? record.title_hash : "",
+      required_capabilities_json:
+        typeof record.required_capabilities_json === "string"
+          ? record.required_capabilities_json
+          : "",
+      privacy_class:
+        typeof record.privacy_class === "string" ? record.privacy_class : "",
+      completion_authority:
+        typeof record.completion_authority === "string"
+          ? record.completion_authority
+          : "",
+      max_attempts: isPositiveInteger(record.max_attempts)
+        ? record.max_attempts
+        : 0,
     };
   });
+  const parsedPlans = Array.isArray(root.plans)
+    ? root.plans.map((item): SnapshotPlan => {
+        if (!item || typeof item !== "object") {
+          throw new Error("Agent Host returned an invalid orchestration plan.");
+        }
+        const record = item as Record<string, unknown>;
+        if (
+          record.run_id !== runId ||
+          !isPositiveInteger(record.revision) ||
+          typeof record.plan_hash !== "string" ||
+          typeof record.proposed_by_agent_id !== "string" ||
+          typeof record.state !== "string"
+        ) {
+          throw new Error("Agent Host returned an invalid orchestration plan.");
+        }
+        return {
+          run_id: runId,
+          revision: record.revision,
+          plan_hash: record.plan_hash,
+          proposed_by_agent_id: record.proposed_by_agent_id,
+          state: record.state,
+        };
+      })
+    : [];
+  const parsedDependencies = Array.isArray(root.dependencies)
+    ? root.dependencies.map((item): SnapshotDependency => {
+        if (!item || typeof item !== "object") {
+          throw new Error("Agent Host returned an invalid task dependency.");
+        }
+        const record = item as Record<string, unknown>;
+        if (
+          record.run_id !== runId ||
+          !isPositiveInteger(record.plan_revision) ||
+          typeof record.task_id !== "string" ||
+          typeof record.depends_on_task_id !== "string"
+        ) {
+          throw new Error("Agent Host returned an invalid task dependency.");
+        }
+        return {
+          run_id: runId,
+          plan_revision: record.plan_revision,
+          task_id: record.task_id,
+          depends_on_task_id: record.depends_on_task_id,
+        };
+      })
+    : [];
   return {
     run: {
       run_id: runId,
+      project_id:
+        typeof runRecord.project_id === "string" ? runRecord.project_id : "",
+      thread_id:
+        typeof runRecord.thread_id === "string" ? runRecord.thread_id : "",
+      request_hash:
+        typeof runRecord.request_hash === "string" ? runRecord.request_hash : "",
+      policy_snapshot_hash:
+        typeof runRecord.policy_snapshot_hash === "string"
+          ? runRecord.policy_snapshot_hash
+          : "",
+      state: typeof runRecord.state === "string" ? runRecord.state : "",
+      current_plan_revision: isNonnegativeInteger(
+        runRecord.current_plan_revision,
+      )
+        ? runRecord.current_plan_revision
+        : 0,
       budget_limit_microusd:
         runRecord.budget_limit_microusd as number | null,
       budget_reserved_microusd: runRecord.budget_reserved_microusd,
       budget_settled_microusd: runRecord.budget_settled_microusd,
     },
+    plans: parsedPlans,
     tasks: parsedTasks,
+    dependencies: parsedDependencies,
   };
 }
 

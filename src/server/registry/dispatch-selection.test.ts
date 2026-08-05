@@ -10,6 +10,8 @@ import { AriJsonStore } from "../store";
 import { RegistryService } from "./service";
 import { LocalWorkspaceBackend } from "../workspaces/backend";
 import { requireAgentHostClient } from "../agent-host/client";
+import type { AgentHostClient } from "../agent-host/client";
+import { scheduledBindingPermissionPolicyHash } from "../agent-host/scheduled-binding-policy";
 
 const directories: string[] = [];
 
@@ -22,6 +24,143 @@ afterEach(async () => {
 });
 
 describe("registered model dispatch selection", () => {
+  it("resolves every frozen scheduled binding field and rejects drift", async () => {
+    vi.stubEnv("ARI_DEMO_MODE", "true");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-scheduled-binding-"));
+    directories.push(directory);
+    const store = new AriJsonStore({
+      dataDir: directory,
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await store.initialize();
+    const service = new RegistryService(store);
+    const digest = "7".repeat(64);
+    const agent = await service.createPackagedAgent({
+      displayName: "Scheduled Research Agent",
+      roles: ["researcher"],
+      enabled: true,
+      allowedRuntimeIds: [],
+      allowedModelIds: [],
+      selectionMode: "auto",
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "policy-routed",
+      defaultReasoning: "auto",
+      toolAllowlist: [],
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 1,
+    }, {
+      packageId: "ari.scheduled.research",
+      version: "1.0.0",
+      digestSha256: digest,
+      publisherId: "publisher:local",
+      instructionsRef: `blobs/sha256/77/${digest}`,
+      instructionsHash: digest,
+    });
+    let status: "published" | "retired" = "published";
+    const version = () => ({
+      schemaVersion: 1 as const,
+      packageId: "ari.scheduled.research",
+      version: "1.0.0",
+      digestSha256: digest,
+      publisherId: "publisher:local",
+      sourceKind: "local-folder" as const,
+      agentDefinitionId: agent.id,
+      agentDefinitionRevision: agent.revision,
+      instructionsSha256: digest,
+      instructionsBlobRef: `blobs/sha256/77/${digest}`,
+      declaredRisk: "R0" as const,
+      workspaceAccess: "read" as const,
+      requestedTools: [],
+      requestedRuntimeCapabilities: ["chat"],
+      evaluation: {
+        status: "passed" as const,
+        evaluationId: "evaluation:scheduled",
+        resultDigestSha256: "8".repeat(64),
+        evaluatedAt: "2026-08-05T00:00:00.000Z",
+      },
+      approvalId: "11111111-1111-4111-8111-111111111111",
+      publishedAt: "2026-08-05T00:00:00.000Z",
+      status,
+    });
+    const catalog = () => ({
+      schemaVersion: 1 as const,
+      packageId: "ari.scheduled.research",
+      catalogVersion: 3,
+      defaultDigestSha256: status === "published" ? digest : undefined,
+      updatedAt: "2026-08-05T00:00:00.000Z",
+      versions: [version()],
+    });
+    const host = {
+      listAgentPackages: async () => ({ catalogs: [catalog()] }),
+      getAgentPackage: async () => ({ catalog: catalog() }),
+      claimScheduledExecutions: async () => ({
+        consumerId: "ari-web-scheduled-work-v1",
+        executions: [],
+      }),
+      orchestrationCommand: async () => ({}),
+      orchestrationSnapshot: async () => ({}),
+    } as unknown as AgentHostClient;
+    const runtime = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([new DemoProvider({ enabled: true })]),
+      secrets: new MemorySecretStore(),
+      agentHostClient: host,
+    });
+    await runtime.initialize();
+    const selected = await runtime.resolveAgentModelSelection("researcher", {
+      mode: "work",
+      sensitivity: "public",
+    });
+    expect(selected?.packageBinding?.digestSha256).toBe(digest);
+    const binding = {
+      role: "researcher",
+      agentDefinitionId: selected!.agentDefinitionId,
+      agentDefinitionRevision: selected!.agentDefinitionRevision,
+      packageId: selected!.packageBinding!.packageId,
+      packageCatalogVersion: 3,
+      packageDigestSha256: selected!.packageBinding!.digestSha256,
+      providerConnectionId: selected!.ownerProfileId,
+      providerConnectionRevision: selected!.ownerProfileRevision,
+      modelProfileId: selected!.modelProfileId,
+      modelProfileRevision: selected!.modelProfileRevision,
+      ...(selected!.runtimeProfileId
+        ? {
+            runtimeProfileId: selected!.runtimeProfileId,
+            runtimeProfileRevision: selected!.runtimeProfileRevision!,
+          }
+        : {}),
+      reasoningEffort: selected!.reasoningEffort,
+      permissionPolicyId: selected!.permissionPolicyId,
+      permissionPolicyHash: scheduledBindingPermissionPolicyHash({
+        ...selected!,
+        packageBinding: selected!.packageBinding!,
+      }),
+    };
+
+    await expect(runtime.resolveScheduledAgentBinding(binding, {
+      sensitivity: "public",
+    })).resolves.toMatchObject({
+      agentDefinitionId: agent.id,
+      modelProfileId: selected!.modelProfileId,
+      fallbackPolicy: "none",
+    });
+    await expect(runtime.resolveScheduledAgentBinding({
+      ...binding,
+      modelProfileRevision: binding.modelProfileRevision + 1,
+    }, { sensitivity: "public" })).rejects.toThrow(/stale or unavailable/u);
+    await expect(runtime.resolveScheduledAgentBinding({
+      ...binding,
+      permissionPolicyHash: "f".repeat(64),
+    }, { sensitivity: "public" })).rejects.toThrow(/stale or unavailable/u);
+    status = "retired";
+    await expect(runtime.resolveScheduledAgentBinding(binding, {
+      sensitivity: "public",
+    })).rejects.toThrow(/stale or unavailable/u);
+  });
+
   it("fails package-backed Agents closed until the Host proves the exact default", async () => {
     vi.stubEnv("ARI_DEMO_MODE", "true");
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-package-dispatch-"));

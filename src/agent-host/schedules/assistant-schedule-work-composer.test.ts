@@ -6,8 +6,15 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentHostDatabase } from "../database";
 import { AgentPackageCatalogJournal } from "../custom-agent/package-catalog-journal";
+import {
+  DURABLE_SYNTHESIS_TASK_ID,
+  DURABLE_VERIFICATION_TASK_ID,
+  durableTaskId,
+} from "../orchestration/durable-work-graph";
+import { scheduledWorkPlanTaskId } from "../orchestration/scheduled-work-contract";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import { AssistantScheduleWorkComposer } from "./assistant-schedule-work-composer";
+import { assistantSchedulePolicySnapshotHash } from "./assistant-schedule-policy";
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
   assistantScheduleExecutionJobSchema,
@@ -31,6 +38,7 @@ describe("AC-10D scheduled Work composition", () => {
   it("pins evaluated Agent/model/policy/budget snapshots into one approved durable Run", async () => {
     const { database, schedules, composer } = await fixture();
     const research = publishPackage(database, "ari.research", "agent:research", "b".repeat(64));
+    const verifier = publishPackage(database, "ari.verifier", "agent:verifier", "e".repeat(64));
     const main = publishPackage(database, "ari.main", "agent:main", "c".repeat(64));
     const composition = {
       schemaVersion: 1 as const,
@@ -39,7 +47,8 @@ describe("AC-10D scheduled Work composition", () => {
       routingPolicy: "balanced" as const,
       budgetLimitMicrousd: 50_000,
       assignments: [
-        binding("research", research),
+        binding("researcher", research),
+        binding("verifier", verifier),
         binding("main", main),
       ],
       capturedAt: "2026-08-04T00:30:00.000Z",
@@ -74,10 +83,37 @@ describe("AC-10D scheduled Work composition", () => {
       state: "queued",
     });
     expect(snapshot?.plans).toHaveLength(1);
-    expect(snapshot?.tasks).toHaveLength(2);
-    expect(snapshot?.dependencies).toHaveLength(1);
+    expect(snapshot?.tasks).toHaveLength(3);
+    expect(snapshot?.dependencies).toHaveLength(2);
+    const specialistTaskId = durableTaskId(
+      result[0].runId!,
+      scheduledWorkPlanTaskId("researcher"),
+    );
+    const verificationTaskId = durableTaskId(
+      result[0].runId!,
+      DURABLE_VERIFICATION_TASK_ID,
+    );
+    const synthesisTaskId = durableTaskId(
+      result[0].runId!,
+      DURABLE_SYNTHESIS_TASK_ID,
+    );
+    expect(snapshot?.tasks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ task_id: specialistTaskId, role: "researcher" }),
+      expect.objectContaining({ task_id: verificationTaskId, role: "verifier" }),
+      expect.objectContaining({ task_id: synthesisTaskId, role: "synthesizer" }),
+    ]));
+    expect(snapshot?.dependencies).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        task_id: verificationTaskId,
+        depends_on_task_id: specialistTaskId,
+      }),
+      expect.objectContaining({
+        task_id: synthesisTaskId,
+        depends_on_task_id: verificationTaskId,
+      }),
+    ]));
     expect(snapshot?.tasks.map((task) => (task as { state: string }).state).sort())
-      .toEqual(["blocked", "ready"]);
+      .toEqual(["blocked", "blocked", "ready"]);
     const executionJob = database.getJob(result[0].executionJobId!);
     expect(executionJob).toMatchObject({
       jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
@@ -110,19 +146,34 @@ describe("AC-10D scheduled Work composition", () => {
 
   it("fails closed before Run creation when a pinned package is not evaluation-passed", async () => {
     const { database, schedules, composer } = await fixture();
-    const invalid = {
-      packageId: "ari.invalid",
-      catalogVersion: 1,
-      digest: "e".repeat(64),
-      agentDefinitionId: "agent:invalid",
-      agentDefinitionRevision: 1,
-    };
+    const invalid = publishCandidate(
+      database,
+      "ari.invalid",
+      "agent:invalid",
+      "4".repeat(64),
+    );
+    const verifier = publishPackage(
+      database,
+      "ari.verifier.invalid-case",
+      "agent:verifier-invalid-case",
+      "5".repeat(64),
+    );
+    const main = publishPackage(
+      database,
+      "ari.main.invalid-case",
+      "agent:main-invalid-case",
+      "6".repeat(64),
+    );
     const job = queueOccurrence(database, schedules, {
       schemaVersion: 1,
       snapshotId: "snapshot:scheduled:invalid",
       policySnapshotHash: "f".repeat(64),
       routingPolicy: "quality",
-      assignments: [binding("main", invalid)],
+      assignments: [
+        binding("researcher", invalid),
+        binding("verifier", verifier),
+        binding("main", main),
+      ],
       capturedAt: "2026-08-04T00:30:00.000Z",
     });
     const lease = database.currentLease("scheduler", Date.parse("2026-08-05T00:00:02.000Z"));
@@ -134,6 +185,103 @@ describe("AC-10D scheduled Work composition", () => {
       nowMs: Date.parse("2026-08-05T00:00:02.000Z"),
     })).toEqual([{ jobId: job.jobId, state: "failed" }]);
     expect(database.getJob(job.jobId)).toMatchObject({ state: "failed" });
+    expect(database.orchestrationJournalV8().threadHistory(THREAD_ID)).toEqual([]);
+    database.close();
+  });
+
+  it("rejects legacy role aliases before creating a durable Run", async () => {
+    const { database, schedules, composer } = await fixture();
+    const research = publishPackage(database, "ari.legacy.research", "agent:legacy-research", "1".repeat(64));
+    const verifier = publishPackage(database, "ari.legacy.verifier", "agent:legacy-verifier", "2".repeat(64));
+    const main = publishPackage(database, "ari.legacy.main", "agent:legacy-main", "3".repeat(64));
+    const job = queueOccurrence(database, schedules, {
+      schemaVersion: 1,
+      snapshotId: "snapshot:scheduled:legacy-role",
+      policySnapshotHash: "7".repeat(64),
+      routingPolicy: "balanced",
+      assignments: [
+        binding("research", research),
+        binding("verifier", verifier),
+        binding("main", main),
+      ],
+      capturedAt: "2026-08-04T00:30:00.000Z",
+    });
+    const lease = database.currentLease("scheduler", Date.parse("2026-08-05T00:00:02.000Z"));
+
+    expect(composer.composeDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      nowMs: Date.parse("2026-08-05T00:00:02.000Z"),
+    })).toEqual([{ jobId: job.jobId, state: "failed" }]);
+    expect(database.orchestrationJournalV8().threadHistory(THREAD_ID)).toEqual([]);
+    database.close();
+  });
+
+  it("rejects a stale catalog revision even when the pinned digest remains published", async () => {
+    const { database, schedules, composer } = await fixture();
+    const research = publishPackage(database, "ari.stale.research", "agent:stale-research", "a".repeat(64));
+    const verifier = publishPackage(database, "ari.stale.verifier", "agent:stale-verifier", "b".repeat(64));
+    const main = publishPackage(database, "ari.stale.main", "agent:stale-main", "c".repeat(64));
+    publishCandidateVersion(database, research.packageId, "agent:stale-research-next", "d".repeat(64), research.catalogVersion);
+    const job = queueOccurrence(database, schedules, {
+      schemaVersion: 1,
+      snapshotId: "snapshot:scheduled:stale-catalog",
+      policySnapshotHash: "e".repeat(64),
+      routingPolicy: "balanced",
+      assignments: [
+        binding("researcher", research),
+        binding("verifier", verifier),
+        binding("main", main),
+      ],
+      capturedAt: "2026-08-04T00:30:00.000Z",
+    });
+    const lease = database.currentLease("scheduler", Date.parse("2026-08-05T00:00:02.000Z"));
+
+    expect(composer.composeDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      nowMs: Date.parse("2026-08-05T00:00:02.000Z"),
+    })).toEqual([{ jobId: job.jobId, state: "failed" }]);
+    expect(database.orchestrationJournalV8().threadHistory(THREAD_ID)).toEqual([]);
+    database.close();
+  });
+
+  it("rejects an evaluation-passed package after that exact digest is retired", async () => {
+    const { database, schedules, composer } = await fixture();
+    const original = publishPackage(database, "ari.retired.research", "agent:retired-research", "0".repeat(64));
+    const retired = {
+      ...original,
+      catalogVersion: promoteReplacement(
+        database,
+        original,
+        "agent:replacement-research",
+        "1".repeat(64),
+      ),
+    };
+    const verifier = publishPackage(database, "ari.retired.verifier", "agent:retired-verifier", "2".repeat(64));
+    const main = publishPackage(database, "ari.retired.main", "agent:retired-main", "3".repeat(64));
+    const job = queueOccurrence(database, schedules, {
+      schemaVersion: 1,
+      snapshotId: "snapshot:scheduled:retired-package",
+      policySnapshotHash: "4".repeat(64),
+      routingPolicy: "balanced",
+      assignments: [
+        binding("researcher", retired),
+        binding("verifier", verifier),
+        binding("main", main),
+      ],
+      capturedAt: "2026-08-04T00:30:00.000Z",
+    });
+    const lease = database.currentLease("scheduler", Date.parse("2026-08-05T00:00:02.000Z"));
+
+    expect(composer.composeDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-a",
+      schedulerEpoch: lease.epoch!,
+      nowMs: Date.parse("2026-08-05T00:00:02.000Z"),
+    })).toEqual([{ jobId: job.jobId, state: "failed" }]);
     expect(database.orchestrationJournalV8().threadHistory(THREAD_ID)).toEqual([]);
     database.close();
   });
@@ -208,6 +356,90 @@ function publishPackage(
   };
 }
 
+function publishCandidate(
+  database: AgentHostDatabase,
+  packageId: string,
+  agentDefinitionId: string,
+  digest: string,
+) {
+  publishCandidateVersion(database, packageId, agentDefinitionId, digest, 0);
+  return {
+    packageId,
+    catalogVersion: 1,
+    digest,
+    agentDefinitionId,
+    agentDefinitionRevision: 1,
+  };
+}
+
+function publishCandidateVersion(
+  database: AgentHostDatabase,
+  packageId: string,
+  agentDefinitionId: string,
+  digest: string,
+  expectedCatalogVersion: number,
+) {
+  const packages = new AgentPackageCatalogJournal(database);
+  packages.publish({
+    idempotencyKey: `package:publish:${packageId}:${digest.slice(0, 8)}`,
+    expectedCatalogVersion,
+    package: {
+      schemaVersion: 1,
+      packageId,
+      version: expectedCatalogVersion === 0 ? "1.0.0" : "2.0.0",
+      digestSha256: digest,
+      publisherId: "publisher:local",
+      sourceKind: "local-folder",
+      agentDefinitionId,
+      agentDefinitionRevision: 1,
+      instructionsSha256: digest,
+      instructionsBlobRef: `blobs/sha256/${digest.slice(0, 2)}/${digest}`,
+      declaredRisk: "R1",
+      workspaceAccess: "read",
+      requestedTools: [],
+      requestedRuntimeCapabilities: ["chat"],
+      approvalId: randomUUID(),
+      publishedAt: "2026-08-04T00:10:00.000Z",
+    },
+  });
+}
+
+function promoteReplacement(
+  database: AgentHostDatabase,
+  original: ReturnType<typeof publishPackage>,
+  agentDefinitionId: string,
+  digest: string,
+): number {
+  publishCandidateVersion(
+    database,
+    original.packageId,
+    agentDefinitionId,
+    digest,
+    original.catalogVersion,
+  );
+  const packages = new AgentPackageCatalogJournal(database);
+  packages.recordEvaluation({
+    idempotencyKey: `package:evaluate:${original.packageId}:${digest.slice(0, 8)}`,
+    packageId: original.packageId,
+    digestSha256: digest,
+    expectedCatalogVersion: original.catalogVersion + 1,
+    evaluation: {
+      status: "passed",
+      evaluationId: `evaluation:${original.packageId}:replacement`,
+      resultDigestSha256: "f".repeat(64),
+      evaluatedAt: "2026-08-04T00:15:00.000Z",
+    },
+  });
+  return packages.setDefault({
+    idempotencyKey: `package:promote:${original.packageId}:${digest.slice(0, 8)}`,
+    packageId: original.packageId,
+    digestSha256: digest,
+    expectedCatalogVersion: original.catalogVersion + 2,
+    action: "promote",
+    approvalId: randomUUID(),
+  }).catalog.catalogVersion;
+}
+
 function binding(
   role: string,
   agent: {
@@ -240,6 +472,8 @@ function queueOccurrence(
   schedules: AssistantScheduleJournal,
   composition: Parameters<AssistantScheduleJournal["create"]>[0]["composition"],
 ) {
+  composition!.policySnapshotHash =
+    assistantSchedulePolicySnapshotHash(composition!);
   const created = schedules.create({
     idempotencyKey: `schedule:create:${composition!.snapshotId}`,
     scheduleId: `schedule:${composition!.snapshotId.replaceAll(":", "-")}`,

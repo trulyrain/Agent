@@ -6,7 +6,12 @@ import type {
   ProviderId,
 } from "./providers";
 
-export type RoutingPolicy = "economy" | "balanced" | "quality" | "local-only";
+export type RoutingPolicy =
+  | "economy"
+  | "balanced"
+  | "quality"
+  | "fast"
+  | "local-only";
 
 export interface RouteRequest {
   role: Role;
@@ -59,6 +64,7 @@ const POLICY_COST_PENALTY: Record<RoutingPolicy, number> = {
   economy: 18,
   balanced: 8,
   quality: 2,
+  fast: 8,
   "local-only": 8,
 };
 
@@ -245,6 +251,7 @@ function estimateDescriptorCost(
 function routingPolicy(value: string | undefined): RoutingPolicy {
   return value === "economy" ||
     value === "quality" ||
+    value === "fast" ||
     value === "local-only" ||
     value === "balanced"
     ? value

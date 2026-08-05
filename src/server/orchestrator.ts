@@ -40,6 +40,8 @@ import { redactText } from "./security";
 import {
   StoreConflictError,
   type AriJsonStore,
+  type FinalizeScheduledWorkProjectionInput,
+  type FinalizeScheduledWorkProjectionResult,
   type ReserveWorkClarificationAnswerInput,
   type SettleChatResponseInput,
 } from "./store";
@@ -215,6 +217,18 @@ export interface DurableAttemptLifecycle {
 }
 
 export interface DurableWorkCoordinator extends DurableAttemptLifecycle {
+  durableRunState?(runId: string): Awaitable<string>;
+  validatePrecomposedRun?(input: {
+    runId: string;
+    projectId: string;
+    threadId: string;
+    requestHash: string;
+    policySnapshotHash: string;
+    budgetLimitMicrousd?: number;
+    sensitivity: Sensitivity;
+    plan: WorkPlan;
+    proposedByAgentId: string;
+  }): Awaitable<void>;
   createRun(input: {
     run: WorkRun;
     budgetUsd?: number;
@@ -278,6 +292,9 @@ export interface OrchestratorOptions {
   loadAgentInstructions?: (
     selection: WorkAgentModelSelection,
   ) => Awaitable<string | undefined>;
+  finalizeScheduledWorkProjection?: (
+    input: FinalizeScheduledWorkProjectionInput,
+  ) => Awaitable<FinalizeScheduledWorkProjectionResult>;
   durableWorkCoordinator?: DurableWorkCoordinator;
 }
 
@@ -411,6 +428,23 @@ export interface ApproveWorkResult {
   response?: ModelResponse;
 }
 
+export interface ExecutePrecomposedScheduledWorkInput {
+  run: WorkRun;
+  sourceJobId: string;
+  projectionHash: string;
+  storedTasks: readonly RunTask[];
+  taskAgentSelections: ReadonlyMap<string, WorkAgentModelSelection>;
+  verifierAgentSelection: WorkAgentModelSelection;
+  mainAgentSelection: WorkAgentModelSelection;
+  policy: RoutingPolicy;
+  budgetUsd?: number;
+  signal?: AbortSignal;
+}
+
+/** Infrastructure ownership/lease loss is not a user cancellation. */
+export const WORK_EXECUTION_INTERRUPTED_ABORT_REASON =
+  "ari:work-execution-interrupted";
+
 interface RuntimeWorkOptions {
   preferredProvider?: ProviderId;
   preferredModel?: string;
@@ -432,6 +466,10 @@ interface RuntimeWork {
   agentSelections: Map<string, WorkAgentModelSelection>;
   verifierSelection?: WorkAgentModelSelection;
   durableRegistered: boolean;
+  scheduledProjection?: {
+    sourceJobId: string;
+    projectionHash: string;
+  };
 }
 
 interface VerificationOutcome {
@@ -499,6 +537,8 @@ export class AriOrchestrator {
   private readonly activeExecutions = new Map<string, Promise<ApproveWorkResult>>();
   private readonly loadWorktreeEvidence?: OrchestratorOptions["loadWorktreeEvidence"];
   private readonly loadAgentInstructions?: OrchestratorOptions["loadAgentInstructions"];
+  private readonly finalizeScheduledWorkProjection?:
+    OrchestratorOptions["finalizeScheduledWorkProjection"];
 
   constructor(options: OrchestratorOptions = {}) {
     this.gateway = options.gateway ?? createProviderGateway();
@@ -509,6 +549,8 @@ export class AriOrchestrator {
     this.executeManagedToolRoundTrip = options.executeManagedToolRoundTrip;
     this.loadWorktreeEvidence = options.loadWorktreeEvidence;
     this.loadAgentInstructions = options.loadAgentInstructions;
+    this.finalizeScheduledWorkProjection =
+      options.finalizeScheduledWorkProjection;
     this.durableWorkCoordinator = options.durableWorkCoordinator;
     this.maxParallel = positiveInteger(
       options.maxParallel ?? Number(process.env.ARI_MAX_PARALLEL_AGENTS),
@@ -1090,6 +1132,108 @@ export class AriOrchestrator {
     }
   }
 
+  /**
+   * Executes a Run/Plan that the authoritative Agent Host already created and
+   * approved. This path deliberately skips planning and all durable
+   * create/propose/approve commands.
+   */
+  async executePrecomposedScheduledWork(
+    input: ExecutePrecomposedScheduledWorkInput,
+  ): Promise<ApproveWorkResult> {
+    const active = this.activeExecutions.get(input.run.id);
+    if (active) return active;
+    const execution = this.executePrecomposedScheduledWorkOnce(input);
+    this.activeExecutions.set(input.run.id, execution);
+    try {
+      return await execution;
+    } finally {
+      if (this.activeExecutions.get(input.run.id) === execution) {
+        this.activeExecutions.delete(input.run.id);
+      }
+    }
+  }
+
+  private async executePrecomposedScheduledWorkOnce(
+    input: ExecutePrecomposedScheduledWorkInput,
+  ): Promise<ApproveWorkResult> {
+    if (!this.durableWorkCoordinator) {
+      throw new Error("Scheduled Work requires the durable Agent Host coordinator.");
+    }
+    if (
+      !input.sourceJobId.trim() ||
+      !/^[a-f0-9]{64}$/u.test(input.projectionHash) ||
+      !this.finalizeScheduledWorkProjection
+    ) {
+      throw new Error("Scheduled Work terminal projection is unavailable.");
+    }
+    const persisted = await this.persistence?.getRun?.(input.run.id);
+    const run = persisted ?? input.run;
+    if (
+      run.id !== input.run.id ||
+      run.projectId !== input.run.projectId ||
+      run.threadId !== input.run.threadId ||
+      run.mode !== "work" ||
+      run.status !== "queued" ||
+      run.approvalRequired ||
+      !run.plan
+    ) {
+      throw new Error("The scheduled Work projection is not executable.");
+    }
+    const planTaskIds = new Set(run.plan.tasks.map((task) => task.id));
+    if (
+      planTaskIds.size !== run.plan.tasks.length ||
+      input.taskAgentSelections.size !== planTaskIds.size ||
+      [...planTaskIds].some((taskId) => !input.taskAgentSelections.has(taskId))
+    ) {
+      throw new Error("The scheduled Work task assignments are incomplete.");
+    }
+    const storedTasks = new Map<string, RunTask>();
+    for (const task of input.storedTasks) {
+      const planTaskId = task.metadata?.planTaskId;
+      if (
+        typeof planTaskId !== "string" ||
+        !planTaskIds.has(planTaskId) ||
+        storedTasks.has(planTaskId) ||
+        task.runId !== run.id
+      ) {
+        throw new Error("The scheduled Work task projection does not match its plan.");
+      }
+      storedTasks.set(planTaskId, task);
+    }
+    if (storedTasks.size !== planTaskIds.size) {
+      throw new Error("The scheduled Work task projection is incomplete.");
+    }
+    const runtime: RuntimeWork = {
+      run,
+      options: {
+        preferredProvider: input.mainAgentSelection.providerId,
+        preferredModel: input.mainAgentSelection.model,
+        reasoningEffort: input.mainAgentSelection.reasoningEffort,
+        policy: input.policy,
+        budgetUsd: input.budgetUsd,
+        agentDefinitionId: input.mainAgentSelection.agentDefinitionId,
+        agentDefinitionRevision:
+          input.mainAgentSelection.agentDefinitionRevision,
+        agentDisplayName: input.mainAgentSelection.agentDisplayName,
+        mainAgentSelection: input.mainAgentSelection,
+      },
+      storedTasks,
+      agentSelections: new Map(input.taskAgentSelections),
+      verifierSelection: input.verifierAgentSelection,
+      durableRegistered: true,
+      scheduledProjection: {
+        sourceJobId: input.sourceJobId,
+        projectionHash: input.projectionHash,
+      },
+    };
+    this.runtimeRuns.set(run.id, runtime);
+    await this.event(run.id, {
+      type: "run.approved",
+      label: "Scheduled Work execution adopted",
+    });
+    return this.executeWork(runtime, input.signal);
+  }
+
   async cancelDurableWork(runId: string): Promise<void> {
     await this.durableWorkCoordinator?.cancelRun(runId);
   }
@@ -1283,7 +1427,76 @@ export class AriOrchestrator {
       }
       const failed = taskResults.filter((result) => result.status !== "completed");
       const completion = assessWorkCompletion(runtime.run, taskResults, verification);
-      if (runtime.durableRegistered) {
+      const completionError = completion.notes.join(" ") ||
+        "Work completion was rejected.";
+      if (runtime.scheduledProjection) {
+        const finalized = await this.finalizeScheduledWorkProjection!({
+          runId: runtime.run.id,
+          sourceJobId: runtime.scheduledProjection.sourceJobId,
+          projectionHash: runtime.scheduledProjection.projectionHash,
+          status: completion.outcome === "completed" ? "completed" : "failed",
+          result: synthesis.response.text,
+          ...(completion.outcome === "completed"
+            ? {}
+            : { error: completionError }),
+          assistantContent: synthesis.response.text,
+          provider: synthesis.response.provider,
+          model: synthesis.response.model,
+          completionAssessment: completion as unknown as JsonValue,
+        });
+        runtime.run = finalized.run;
+      } else {
+        if (runtime.durableRegistered) {
+          if (completion.outcome === "completed") {
+            await this.durableWorkCoordinator!.completeRun(
+              runtime.run.id,
+              synthesis.response.text,
+            );
+          } else {
+            await this.durableWorkCoordinator!.failRun(
+              runtime.run.id,
+              new Error(completionError),
+            );
+          }
+        }
+        runtime.run = await this.updateRun(runtime.run.id, {
+          status: completion.outcome === "completed" ? "completed" : "failed",
+          result: synthesis.response.text,
+          error: completion.outcome === "completed"
+            ? undefined
+            : completion.notes.join(" "),
+          provider: synthesis.response.provider,
+          model: synthesis.response.model,
+          metadata: {
+            ...(runtime.run.metadata ?? {}),
+            completionAssessment: completion as unknown as JsonValue,
+          },
+          completedAt: new Date().toISOString(),
+        });
+        await this.persistMessage(runtime.run.threadId, {
+          role: "assistant",
+          content: synthesis.response.text,
+          status: "completed",
+          provider: synthesis.response.provider,
+          model: synthesis.response.model,
+          runId: runtime.run.id,
+        });
+        await this.event(runtime.run.id, {
+          type: "run.updated",
+          label: completion.outcome === "completed"
+            ? "Work completed"
+            : completion.outcome === "needs_review"
+              ? "Work requires review"
+              : "Work completed with failures",
+          message: completion.notes.join(" ") || undefined,
+          data: {
+            outcome: completion.outcome,
+            failedTasks: failed.length,
+            verification: verification.status,
+          },
+        });
+      }
+      if (runtime.scheduledProjection && runtime.durableRegistered) {
         if (completion.outcome === "completed") {
           await this.durableWorkCoordinator!.completeRun(
             runtime.run.id,
@@ -1292,46 +1505,10 @@ export class AriOrchestrator {
         } else {
           await this.durableWorkCoordinator!.failRun(
             runtime.run.id,
-            new Error(completion.notes.join(" ") || "Work completion was rejected."),
+            new Error(completionError),
           );
         }
       }
-      runtime.run = await this.updateRun(runtime.run.id, {
-        status: completion.outcome === "completed" ? "completed" : "failed",
-        result: synthesis.response.text,
-        error: completion.outcome === "completed"
-          ? undefined
-          : completion.notes.join(" "),
-        provider: synthesis.response.provider,
-        model: synthesis.response.model,
-        metadata: {
-          ...(runtime.run.metadata ?? {}),
-          completionAssessment: completion as unknown as JsonValue,
-        },
-        completedAt: new Date().toISOString(),
-      });
-      await this.persistMessage(runtime.run.threadId, {
-        role: "assistant",
-        content: synthesis.response.text,
-        status: "completed",
-        provider: synthesis.response.provider,
-        model: synthesis.response.model,
-        runId: runtime.run.id,
-      });
-      await this.event(runtime.run.id, {
-        type: "run.updated",
-        label: completion.outcome === "completed"
-          ? "Work completed"
-          : completion.outcome === "needs_review"
-            ? "Work requires review"
-            : "Work completed with failures",
-        message: completion.notes.join(" ") || undefined,
-        data: {
-          outcome: completion.outcome,
-          failedTasks: failed.length,
-          verification: verification.status,
-        },
-      });
       return {
         run: runtime.run,
         approved: true,
@@ -1339,24 +1516,80 @@ export class AriOrchestrator {
         response: synthesis.response,
       };
     } catch (error) {
-      const cancelled = signal?.aborted ?? false;
-      if (runtime.durableRegistered) {
+      if (
+        runtime.scheduledProjection &&
+        isTerminalWorkRunStatus(runtime.run.status)
+      ) {
+        // The Web terminal projection is already durable. A following Host
+        // settlement failure must be retried without changing that result.
+        throw error;
+      }
+      const interrupted = signal?.aborted === true &&
+        signal.reason === WORK_EXECUTION_INTERRUPTED_ABORT_REASON;
+      const cancelled = (signal?.aborted ?? false) && !interrupted;
+      const terminalError = interrupted
+        ? "Work execution ownership was interrupted."
+        : errorMessage(error);
+      const terminalStatus = interrupted
+        ? "interrupted" as const
+        : cancelled
+          ? "cancelled" as const
+          : "failed" as const;
+      if (runtime.scheduledProjection) {
+        const finalized = await this.finalizeScheduledWorkProjection!({
+          runId: runtime.run.id,
+          sourceJobId: runtime.scheduledProjection.sourceJobId,
+          projectionHash: runtime.scheduledProjection.projectionHash,
+          status: terminalStatus,
+          error: terminalError,
+          ...(runtime.options.preferredProvider && runtime.options.preferredModel
+            ? {
+                provider: runtime.options.preferredProvider,
+                model: runtime.options.preferredModel,
+              }
+            : {}),
+        });
+        runtime.run = finalized.run;
+      } else {
+        if (runtime.durableRegistered) {
+          if (cancelled) {
+            await this.durableWorkCoordinator!.cancelRun(runtime.run.id);
+          } else {
+            await this.durableWorkCoordinator!.failRun(
+              runtime.run.id,
+              interrupted ? new Error(terminalError) : error,
+            );
+          }
+        }
+        runtime.run = await this.updateRun(runtime.run.id, {
+          status: terminalStatus,
+          error: terminalError,
+          completedAt: new Date().toISOString(),
+        });
+        await this.event(runtime.run.id, {
+          type: interrupted
+            ? "run.interrupted"
+            : cancelled
+              ? "run.cancelled"
+              : "run.updated",
+          label: interrupted
+            ? "Work interrupted"
+            : cancelled
+              ? "Work cancelled"
+              : "Work failed",
+          message: terminalError,
+        });
+      }
+      if (runtime.scheduledProjection && runtime.durableRegistered) {
         if (cancelled) {
           await this.durableWorkCoordinator!.cancelRun(runtime.run.id);
         } else {
-          await this.durableWorkCoordinator!.failRun(runtime.run.id, error);
+          await this.durableWorkCoordinator!.failRun(
+            runtime.run.id,
+            interrupted ? new Error(terminalError) : error,
+          );
         }
       }
-      runtime.run = await this.updateRun(runtime.run.id, {
-        status: cancelled ? "cancelled" : "failed",
-        error: errorMessage(error),
-        completedAt: new Date().toISOString(),
-      });
-      await this.event(runtime.run.id, {
-        type: cancelled ? "run.cancelled" : "run.updated",
-        label: cancelled ? "Work cancelled" : "Work failed",
-        message: errorMessage(error),
-      });
       throw error;
     }
   }
@@ -2706,6 +2939,7 @@ function optionsFromMetadata(
       metadata?.routingPolicy === "economy" ||
       metadata?.routingPolicy === "balanced" ||
       metadata?.routingPolicy === "quality" ||
+      metadata?.routingPolicy === "fast" ||
       metadata?.routingPolicy === "local-only"
         ? metadata.routingPolicy
         : undefined,
@@ -3493,6 +3727,11 @@ function errorMessage(error: unknown): string {
       ? error.code
       : undefined;
   return code ? `${message} [${code}]` : message;
+}
+
+function isTerminalWorkRunStatus(status: WorkRunStatus): boolean {
+  return status === "completed" || status === "failed" ||
+    status === "cancelled" || status === "interrupted";
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

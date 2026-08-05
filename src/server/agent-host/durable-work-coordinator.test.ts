@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentHostDatabase } from "@/agent-host/database";
 import type { OrchestrationHostCommand } from "@/agent-host/orchestration/orchestration-host-protocol";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@/agent-host/orchestration/orchestration-protocol-v1";
+import { durableWorkTaskGraph } from "@/agent-host/orchestration/durable-work-graph";
+import { payloadHash } from "@/agent-host/canonical";
 import { AgentHostServer } from "@/agent-host/server";
 import type {
   ModelResponse,
@@ -31,6 +33,11 @@ import {
 import { DeterministicModelRouter } from "@/server/router";
 import { AriJsonStore } from "@/server/store";
 import { AgentHostClient } from "./client";
+import {
+  DURABLE_SYNTHESIS_TASK_ID,
+  DURABLE_VERIFICATION_TASK_ID,
+  durableTaskId,
+} from "./durable-work-contract";
 import { AgentHostDurableWorkCoordinator } from "./durable-work-coordinator";
 import { toPublicOrchestrationSnapshot } from "./public-orchestration-projection";
 
@@ -47,12 +54,12 @@ describe("Web Work to durable Agent Host integration", () => {
     const commands: OrchestrationHostCommand[] = [];
     const runId = "run:managed-tools";
     const planTaskId = "research";
-    const durableTaskId = `task:${createHash("sha256").update(`${runId}\0${planTaskId}`).digest("hex").slice(0, 48)}`;
+    const hostTaskId = durableTaskId(runId, planTaskId);
     const coordinator = new AgentHostDurableWorkCoordinator({
       orchestrationCommand: async (command: OrchestrationHostCommand) => { commands.push(command); return {}; },
       orchestrationSnapshot: async () => ({
         run: { run_id: runId, budget_limit_microusd: null, budget_reserved_microusd: 0, budget_settled_microusd: 0 },
-        tasks: [{ run_id: runId, plan_revision: 1, task_id: durableTaskId, state: "ready", current_attempt_number: 1, task_version: 3 }],
+        tasks: [{ run_id: runId, plan_revision: 1, task_id: hostTaskId, state: "ready", current_attempt_number: 1, task_version: 3 }],
       }),
     } as unknown as AgentHostClient);
     const selected = {
@@ -75,6 +82,160 @@ describe("Web Work to durable Agent Host integration", () => {
     });
     expect(reservation.attemptId).toMatch(/^attempt-[a-f0-9]{48}$/u);
     expect(JSON.stringify(commands)).not.toContain("mcp:docs");
+  });
+
+  it("proposes the shared specialist, verification, and synthesis task graph", async () => {
+    const commands: OrchestrationHostCommand[] = [];
+    const coordinator = new AgentHostDurableWorkCoordinator({
+      orchestrationCommand: async (command: OrchestrationHostCommand) => {
+        commands.push(command);
+        return {};
+      },
+      orchestrationSnapshot: async () => ({}),
+    } as unknown as AgentHostClient);
+    const runId = "run:shared-graph";
+    await coordinator.proposePlan({
+      run: {
+        id: runId,
+        sensitivity: "internal",
+      } as WorkRun,
+      plan: {
+        summary: "Parallel specialists",
+        tasks: [
+          {
+            id: "research",
+            title: "Research",
+            description: "Collect evidence",
+            role: "researcher",
+            dependsOn: [],
+          },
+          {
+            id: "analysis",
+            title: "Analyze",
+            description: "Analyze evidence",
+            role: "analyst",
+            dependsOn: ["research"],
+          },
+        ],
+      },
+      attemptLimits: {
+        research: 3,
+        [DURABLE_VERIFICATION_TASK_ID]: 4,
+        [DURABLE_SYNTHESIS_TASK_ID]: 5,
+      },
+    });
+
+    const command = commands[0];
+    expect(command?.kind).toBe("plan.propose");
+    if (!command || command.kind !== "plan.propose") return;
+    const research = durableTaskId(runId, "research");
+    const analysis = durableTaskId(runId, "analysis");
+    const verification = durableTaskId(runId, DURABLE_VERIFICATION_TASK_ID);
+    const synthesis = durableTaskId(runId, DURABLE_SYNTHESIS_TASK_ID);
+    expect(command.plan.tasks).toEqual([
+      expect.objectContaining({ taskId: research, dependsOn: [], maxAttempts: 3 }),
+      expect.objectContaining({ taskId: analysis, dependsOn: [research] }),
+      expect.objectContaining({
+        taskId: verification,
+        dependsOn: [research, analysis],
+        maxAttempts: 4,
+      }),
+      expect.objectContaining({
+        taskId: synthesis,
+        dependsOn: [verification],
+        maxAttempts: 5,
+      }),
+    ]);
+  });
+
+  it("validates an exact Host-composed scheduled graph before adoption", async () => {
+    const runId = "run:scheduled-validation";
+    const plan = {
+      summary: "Scheduled Work schedule:test",
+      tasks: [{
+        id: "scheduled-researcher",
+        title: "Scheduled researcher task",
+        description: "Complete the frozen scheduled researcher assignment.",
+        role: "researcher" as const,
+        dependsOn: [],
+      }],
+    };
+    const graph = durableWorkTaskGraph({
+      runId,
+      plan,
+      sensitivity: "internal",
+    });
+    const proposal = {
+      protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+      runId,
+      revision: 1,
+      proposedByAgentId: "agent:main",
+      summary: plan.summary,
+      tasks: graph,
+    };
+    const snapshot = {
+      run: {
+        run_id: runId,
+        project_id: "project:one",
+        thread_id: "thread:one",
+        request_hash: "a".repeat(64),
+        policy_snapshot_hash: "b".repeat(64),
+        state: "queued",
+        current_plan_revision: 1,
+        budget_limit_microusd: 25,
+        budget_reserved_microusd: 0,
+        budget_settled_microusd: 0,
+      },
+      plans: [{
+        run_id: runId,
+        revision: 1,
+        plan_hash: payloadHash(proposal),
+        proposed_by_agent_id: "agent:main",
+        state: "approved",
+      }],
+      tasks: graph.map((task) => ({
+        run_id: runId,
+        plan_revision: 1,
+        task_id: task.taskId,
+        title_hash: payloadHash(task.title),
+        role: task.role,
+        required_capabilities_json:
+          JSON.stringify([...task.requiredCapabilities].sort()),
+        privacy_class: task.privacyClass,
+        completion_authority: task.completionAuthority,
+        state: task.dependsOn.length ? "blocked" : "ready",
+        max_attempts: task.maxAttempts,
+        current_attempt_number: 0,
+        task_version: 2,
+      })),
+      dependencies: graph.flatMap((task) => task.dependsOn.map((dependency) => ({
+        run_id: runId,
+        plan_revision: 1,
+        task_id: task.taskId,
+        depends_on_task_id: dependency,
+      }))),
+    };
+    const coordinator = new AgentHostDurableWorkCoordinator({
+      orchestrationCommand: async () => ({}),
+      orchestrationSnapshot: async () => snapshot,
+    } as unknown as AgentHostClient);
+    const validation = {
+      runId,
+      projectId: "project:one",
+      threadId: "thread:one",
+      requestHash: "a".repeat(64),
+      policySnapshotHash: "b".repeat(64),
+      budgetLimitMicrousd: 25,
+      sensitivity: "internal" as const,
+      plan,
+      proposedByAgentId: "agent:main",
+    };
+
+    await expect(coordinator.validatePrecomposedRun(validation)).resolves.toBeUndefined();
+    snapshot.dependencies[0]!.depends_on_task_id = "task:unexpected";
+    await expect(coordinator.validatePrecomposedRun(validation)).rejects.toThrow(
+      /does not match/u,
+    );
   });
 
   it("opens and resolves a hash-only clarification gate", async () => {

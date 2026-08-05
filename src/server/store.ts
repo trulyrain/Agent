@@ -16,12 +16,21 @@ import {
   runtimeSessionRecordSchema,
   type RuntimeSessionRecordDto,
 } from "@/agent-host/protocol";
+import { payloadHash, sha256 } from "@/agent-host/canonical";
+import {
+  assistantScheduleAgentBindingSchema,
+  assistantScheduleCompositionSchema,
+  type AssistantScheduleComposition,
+} from "@/agent-host/schedules/assistant-schedule-protocol";
+import { assistantSchedulePolicySnapshotMatches } from "@/agent-host/schedules/assistant-schedule-policy";
 import type {
   AriSettings,
   AriStoreData,
+  JsonValue,
   Message,
   Project,
   ProviderStatus,
+  Role,
   RunEvent,
   RunTask,
   RuntimeChatCancellationIntent,
@@ -33,10 +42,12 @@ import type {
   Thread,
   UsageAttemptInput,
   UsageEntry,
+  WorkPlan,
   WorkRun,
 } from "@/core/types";
 import type {
   ChatAgentSessionV2,
+  ExecutionSnapshot,
   RegistryCollections,
   WorkspaceBinding,
 } from "@/core/registry";
@@ -195,6 +206,90 @@ export interface BeginChatInput {
 export interface BeginChatResult {
   userMessage: Message;
   assistantMessage: Message;
+}
+
+/**
+ * System-only projection input for an exact Host-owned scheduled assignment.
+ *
+ * This is deliberately not shared with a browser API. The Host run/task IDs
+ * and frozen composition cross only the authenticated loopback worker.
+ */
+export interface ScheduledWorkProjectionTaskInput {
+  id: string;
+  planTaskId: string;
+  title: string;
+  description: string;
+  role: Role;
+  dependsOn: string[];
+  agent: string;
+  provider: string;
+  model: string;
+  binding: AssistantScheduleComposition["assignments"][number];
+}
+
+export interface BeginScheduledWorkProjectionInput {
+  runId: string;
+  sourceJobId: string;
+  scheduleId: string;
+  scheduleVersion: number;
+  projectId: string;
+  threadId: string;
+  request: {
+    content: string;
+    sha256: string;
+    byteCount: number;
+  };
+  composition: AssistantScheduleComposition;
+  scheduledFor: string;
+  composedAt: string;
+  plan: WorkPlan;
+  tasks: ScheduledWorkProjectionTaskInput[];
+  executionSnapshot?: ExecutionSnapshot;
+}
+
+export interface BeginScheduledWorkProjectionResult {
+  run: WorkRun;
+  userMessage: Message;
+  tasks: RunTask[];
+  events: RunEvent[];
+  planHash: string;
+  projectionHash: string;
+  replayed: boolean;
+}
+
+export type ScheduledWorkTerminalStatus = Extract<
+  WorkRun["status"],
+  "completed" | "failed" | "cancelled" | "interrupted"
+>;
+
+/**
+ * System-only terminal projection for a Host-owned scheduled Work run.
+ *
+ * The plaintext result/error is written only to the normal Run/Message fields;
+ * the scheduled provenance stores hashes and opaque identifiers only.
+ */
+export interface FinalizeScheduledWorkProjectionInput {
+  runId: string;
+  sourceJobId: string;
+  projectionHash: string;
+  status: ScheduledWorkTerminalStatus;
+  result?: string;
+  error?: string;
+  assistantContent?: string;
+  provider?: string;
+  model?: string;
+  completionAssessment?: JsonValue;
+}
+
+export interface FinalizeScheduledWorkProjectionResult {
+  run: WorkRun;
+  assistantMessage?: Message;
+  tasks: RunTask[];
+  event: RunEvent;
+  terminalHash: string;
+  taskTerminalHash: string;
+  completionAssessment?: JsonValue;
+  replayed: boolean;
 }
 
 export interface SettleChatResponseInput {
@@ -1986,6 +2081,406 @@ export class AriJsonStore {
     });
   }
 
+  /**
+   * Atomically adopts a Host-owned scheduled Work graph into the Web
+   * compatibility projection. Exact replays are read-only and never reset an
+   * interrupted/terminal Run; a changed commitment fails closed.
+   */
+  async beginScheduledWorkProjection(
+    input: BeginScheduledWorkProjectionInput,
+  ): Promise<BeginScheduledWorkProjectionResult> {
+    const prepared = prepareScheduledWorkProjection(input);
+    return this.mutate((data) => {
+      const sourceOwner = data.runs.find((candidate) =>
+        scheduledProjectionMarker(candidate)?.sourceJobId ===
+        prepared.marker.sourceJobId
+      );
+      if (sourceOwner && sourceOwner.id !== prepared.runId) {
+        throw new StoreConflictError(
+          "The scheduled source job is already bound to another Work run.",
+        );
+      }
+      const existing = data.runs.find((candidate) => candidate.id === prepared.runId);
+      if (existing) {
+        return replayScheduledWorkProjection(data, existing, prepared);
+      }
+
+      const project = required(
+        data.projects.find((item) => item.id === prepared.projectId),
+        "Project",
+        prepared.projectId,
+      );
+      const thread = required(
+        data.threads.find((item) => item.id === prepared.threadId),
+        "Thread",
+        prepared.threadId,
+      );
+      if (project.status !== "active") {
+        throw new StoreConflictError(
+          "Scheduled Work requires an active project.",
+        );
+      }
+      if (thread.status !== "active" || thread.mode !== "work") {
+        throw new StoreConflictError(
+          "Scheduled Work requires an active Work thread.",
+        );
+      }
+      if (thread.projectId !== project.id) {
+        throw new StoreConflictError(
+          "Scheduled Work project and thread do not match.",
+        );
+      }
+
+      const now = isoNow();
+      const message: Message = {
+        id: randomUUID(),
+        threadId: prepared.threadId,
+        role: "user",
+        content: prepared.requestContent,
+        status: "completed",
+        runId: prepared.runId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const main = prepared.composition.assignments.find(
+        (binding) => binding.role === "main",
+      )!;
+      const run: WorkRun = {
+        id: prepared.runId,
+        projectId: prepared.projectId,
+        threadId: prepared.threadId,
+        mode: "work",
+        sensitivity: project.sensitivity,
+        objective: prepared.requestContent,
+        status: "queued",
+        plan: structuredClone(prepared.plan),
+        provider: main.providerConnectionId,
+        model: main.modelProfileId,
+        executionSnapshot:
+          prepared.executionSnapshot ??
+          createUnresolvedExecutionSnapshot({
+            provider: main.providerConnectionId,
+            model: main.modelProfileId,
+            reasoning: main.reasoningEffort,
+            capturedAt: prepared.composition.capturedAt,
+          }),
+        requestedByMessageId: message.id,
+        approvalRequired: false,
+        metadata: {
+          scheduledWorkProjection: prepared.marker,
+          scheduledWorkPolicy: scheduledWorkPolicyMetadata(
+            prepared.composition,
+          ),
+        },
+        createdAt: now,
+        updatedAt: now,
+        approvedAt: now,
+      };
+      const tasks = prepared.tasks.map((task): RunTask => ({
+        id: task.id,
+        runId: run.id,
+        title: task.title,
+        description: task.description,
+        role: task.role,
+        agent: task.agent,
+        agentDefinitionId: task.binding.agentDefinitionId,
+        agentDefinitionRevision: task.binding.agentDefinitionRevision,
+        dependsOn: [...task.dependsOn],
+        status: "pending",
+        attempt: 0,
+        provider: task.provider,
+        model: task.model,
+        reasoningEffort: task.binding.reasoningEffort,
+        metadata: scheduledTaskMetadata(
+          task,
+          prepared.projectionHash,
+        ),
+        createdAt: now,
+        updatedAt: now,
+      }));
+      const events: RunEvent[] = [
+        {
+          id: randomUUID(),
+          runId: run.id,
+          type: "run.created",
+          label: "Scheduled Work projected from Agent Host",
+          data: {
+            scheduleId: prepared.marker.scheduleId,
+            scheduleVersion: prepared.marker.scheduleVersion,
+            snapshotId: prepared.marker.snapshotId,
+            projectionHash: prepared.projectionHash,
+          },
+          createdAt: now,
+        },
+        ...tasks.map((task): RunEvent => ({
+          id: randomUUID(),
+          runId: run.id,
+          taskId: task.id,
+          type: "task.assigned",
+          label: `Scheduled ${task.role} Agent assigned`,
+          data: scheduledTaskAssignedEventData(task, prepared.projectionHash),
+          createdAt: now,
+        })),
+      ];
+
+      data.messages.push(message);
+      data.runs.push(run);
+      data.runTasks.push(...tasks);
+      data.runEvents.push(...events);
+      thread.updatedAt = now;
+      thread.lastMessageAt = now;
+      touchProject(data, project.id, now);
+      return {
+        run,
+        userMessage: message,
+        tasks,
+        events,
+        planHash: prepared.planHash,
+        projectionHash: prepared.projectionHash,
+        replayed: false,
+      };
+    });
+  }
+
+  /**
+   * Atomically settles only an exact scheduled Work projection. The terminal
+   * Run, its single assistant response, and its completion event share one
+   * commitment so a worker retry can observe an exact replay without writing
+   * duplicates or re-running a Provider.
+   */
+  async finalizeScheduledWorkProjection(
+    input: FinalizeScheduledWorkProjectionInput,
+  ): Promise<FinalizeScheduledWorkProjectionResult> {
+    const prepared = prepareScheduledWorkTerminal(input);
+    return this.mutate((data) => {
+      const run = required(
+        data.runs.find((candidate) => candidate.id === prepared.runId),
+        "Run",
+        prepared.runId,
+      );
+      const projection = scheduledProjectionMarker(run);
+      if (
+        !projection ||
+        projection.sourceJobId !== prepared.sourceJobId ||
+        projection.projectionHash !== prepared.projectionHash ||
+        projection.projectId !== run.projectId ||
+        projection.threadId !== run.threadId ||
+        run.mode !== "work" ||
+        run.approvalRequired !== false
+      ) {
+        throw new StoreConflictError(
+          "Scheduled Work terminal input does not match the existing projection commitment.",
+        );
+      }
+
+      const userMessage = data.messages.find(
+        (message) => message.id === run.requestedByMessageId,
+      );
+      const projectedUserMessages = data.messages.filter(
+        (message) => message.runId === run.id && message.role === "user",
+      );
+      if (
+        !userMessage ||
+        projectedUserMessages.length !== 1 ||
+        userMessage.threadId !== run.threadId ||
+        userMessage.role !== "user" ||
+        userMessage.status !== "completed" ||
+        userMessage.runId !== run.id ||
+        run.objective !== userMessage.content ||
+        sha256(userMessage.content) !== projection.requestSha256 ||
+        Buffer.byteLength(userMessage.content, "utf8") !==
+          projection.requestByteCount ||
+        run.plan === undefined ||
+        payloadHash(run.plan) !== projection.planHash
+      ) {
+        throw new StoreConflictError(
+          "Scheduled Work terminal input does not match the exact projected Run.",
+        );
+      }
+
+      const existingTerminal = scheduledWorkTerminalMarker(run);
+      if (existingTerminal) {
+        return replayScheduledWorkTerminal(data, run, prepared, existingTerminal);
+      }
+      if (isScheduledTerminalStatus(run.status)) {
+        throw new StoreConflictError(
+          "Scheduled Work is terminal without an atomic terminal projection.",
+        );
+      }
+      if (
+        run.status !== "queued" &&
+        run.status !== "running" &&
+        run.status !== "verifying" &&
+        run.status !== "synthesizing"
+      ) {
+        throw new StoreConflictError(
+          `Scheduled Work cannot be finalized from status '${run.status}'.`,
+        );
+      }
+
+      const existingAssistantMessages = data.messages.filter(
+        (message) => message.runId === run.id && message.role === "assistant",
+      );
+      const existingTerminalEvents = data.runEvents.filter(
+        (event) =>
+          event.runId === run.id &&
+          event.data?.scheduledProjectionHash === prepared.projectionHash &&
+          event.data?.scheduledTerminalHash !== undefined,
+      );
+      if (
+        existingAssistantMessages.length !== 0 ||
+        existingTerminalEvents.length !== 0
+      ) {
+        throw new StoreConflictError(
+          "Scheduled Work terminal projection has conflicting message or event state.",
+        );
+      }
+
+      const provider = prepared.provider ?? run.provider;
+      const model = prepared.model ?? run.model;
+      if (!provider || !model) {
+        throw new StoreConflictError(
+          "Scheduled Work terminal projection requires exact Provider and model provenance.",
+        );
+      }
+      const now = isoNow();
+      const tasks = data.runTasks.filter((task) => task.runId === run.id);
+      if (
+        tasks.length < 1 ||
+        tasks.some(
+          (task) =>
+            task.metadata?.scheduledProjectionHash !== prepared.projectionHash,
+        )
+      ) {
+        throw new StoreConflictError(
+          "Scheduled Work terminal projection has an incomplete task commitment.",
+        );
+      }
+      const activeTasks = tasks.filter((task) =>
+        isActiveScheduledTaskStatus(task.status)
+      );
+      if (prepared.status === "completed" && activeTasks.length > 0) {
+        throw new StoreConflictError(
+          "Completed scheduled Work cannot retain active tasks.",
+        );
+      }
+      if (prepared.status !== "completed") {
+        for (const task of activeTasks) {
+          const terminal = scheduledTaskTerminal(prepared.status);
+          task.status = terminal.status;
+          task.error = terminal.error;
+          task.completedAt = now;
+          task.updatedAt = now;
+        }
+      }
+      const taskTerminalHash = scheduledTerminalTaskHash(tasks);
+      const terminalHash = scheduledWorkTerminalHash(
+        prepared,
+        provider,
+        model,
+        taskTerminalHash,
+      );
+      const assistantMessageId = prepared.assistantContent === undefined
+        ? undefined
+        : randomUUID();
+      const eventId = randomUUID();
+      const terminalMarker: ScheduledWorkTerminalMarker = {
+        schemaVersion: 1,
+        sourceJobId: prepared.sourceJobId,
+        projectionHash: prepared.projectionHash,
+        taskTerminalHash,
+        terminalHash,
+        eventId,
+        ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
+      };
+
+      run.status = prepared.status;
+      if (prepared.result === undefined) delete run.result;
+      else run.result = prepared.result;
+      if (prepared.error === undefined) delete run.error;
+      else run.error = prepared.error;
+      run.provider = provider;
+      run.model = model;
+      run.completedAt = now;
+      run.updatedAt = now;
+      const terminalMetadata = { ...(run.metadata ?? {}) };
+      if (prepared.completionAssessment === undefined) {
+        delete terminalMetadata.completionAssessment;
+      } else {
+        terminalMetadata.completionAssessment = prepared.completionAssessment;
+      }
+      run.metadata = {
+        ...terminalMetadata,
+        scheduledWorkTerminal: terminalMarker,
+      };
+
+      const assistantMessage: Message | undefined =
+        assistantMessageId === undefined
+          ? undefined
+          : {
+              id: assistantMessageId,
+              threadId: run.threadId,
+              role: "assistant",
+              content: prepared.assistantContent!,
+              status: prepared.result === undefined ? "failed" : "completed",
+              provider,
+              model,
+              runId: run.id,
+              ...(prepared.result === undefined && prepared.error !== undefined
+                ? { error: prepared.error }
+                : {}),
+              metadata: {
+                scheduledWorkTerminal: {
+                  schemaVersion: 1,
+                  sourceJobId: prepared.sourceJobId,
+                  projectionHash: prepared.projectionHash,
+                  taskTerminalHash,
+                  terminalHash,
+                },
+              },
+              createdAt: now,
+              updatedAt: now,
+            };
+      const event: RunEvent = {
+        id: eventId,
+        runId: run.id,
+        type: scheduledTerminalEventType(prepared.status),
+        label: scheduledTerminalEventLabel(prepared.status),
+        data: {
+          status: prepared.status,
+          sourceJobId: prepared.sourceJobId,
+          scheduledProjectionHash: prepared.projectionHash,
+          scheduledTaskTerminalHash: taskTerminalHash,
+          scheduledTerminalHash: terminalHash,
+          ...(assistantMessageId === undefined ? {} : { assistantMessageId }),
+        },
+        createdAt: now,
+      };
+      if (assistantMessage) data.messages.push(assistantMessage);
+      data.runEvents.push(event);
+      const thread = required(
+        data.threads.find((candidate) => candidate.id === run.threadId),
+        "Thread",
+        run.threadId,
+      );
+      thread.updatedAt = now;
+      if (assistantMessage) thread.lastMessageAt = now;
+      touchProject(data, run.projectId, now);
+      return {
+        run,
+        ...(assistantMessage === undefined ? {} : { assistantMessage }),
+        tasks,
+        event,
+        terminalHash,
+        taskTerminalHash,
+        ...(prepared.completionAssessment === undefined
+          ? {}
+          : { completionAssessment: prepared.completionAssessment }),
+        replayed: false,
+      };
+    });
+  }
+
   async createRun(input: RunCreate): Promise<WorkRun> {
     const thread = required(await this.getThread(input.threadId), "Thread", input.threadId);
     if (thread.projectId !== input.projectId) throw new Error("Run project and thread do not match.");
@@ -3633,6 +4128,1025 @@ function byUpdatedDesc<T extends { updatedAt: string }>(left: T, right: T) {
 
 function isoNow() {
   return new Date().toISOString();
+}
+
+type ScheduledProjectionMarker = Record<string, JsonValue> & {
+  schemaVersion: 1;
+  sourceJobId: string;
+  scheduleId: string;
+  scheduleVersion: number;
+  snapshotId: string;
+  requestSha256: string;
+  requestByteCount: number;
+  projectId: string;
+  threadId: string;
+  planHash: string;
+  projectionHash: string;
+  scheduledFor: string;
+  composedAt: string;
+};
+
+type ScheduledWorkTerminalMarker = Record<string, JsonValue> & {
+  schemaVersion: 1;
+  sourceJobId: string;
+  projectionHash: string;
+  taskTerminalHash: string;
+  terminalHash: string;
+  assistantMessageId?: string;
+  eventId: string;
+};
+
+interface PreparedScheduledWorkTerminal {
+  runId: string;
+  sourceJobId: string;
+  projectionHash: string;
+  status: ScheduledWorkTerminalStatus;
+  result?: string;
+  error?: string;
+  assistantContent?: string;
+  provider?: string;
+  model?: string;
+  completionAssessment?: JsonValue;
+}
+
+interface PreparedScheduledWorkProjection {
+  runId: string;
+  sourceJobId: string;
+  scheduleId: string;
+  scheduleVersion: number;
+  projectId: string;
+  threadId: string;
+  requestContent: string;
+  composition: AssistantScheduleComposition;
+  scheduledFor: string;
+  composedAt: string;
+  plan: WorkPlan;
+  tasks: ScheduledWorkProjectionTaskInput[];
+  executionSnapshot: ExecutionSnapshot;
+  planHash: string;
+  projectionHash: string;
+  marker: ScheduledProjectionMarker;
+}
+
+const SCHEDULED_WORK_ROLES = new Set<Role>([
+  "main",
+  "planner",
+  "researcher",
+  "coder",
+  "analyst",
+  "verifier",
+  "synthesizer",
+]);
+
+function prepareScheduledWorkProjection(
+  input: BeginScheduledWorkProjectionInput,
+): PreparedScheduledWorkProjection {
+  if (!isRecord(input)) {
+    throw new StoreValidationError(
+      "Scheduled Work projection input must be an object.",
+    );
+  }
+  const runId = scheduledSystemId(input.runId, "Host run ID");
+  const sourceJobId = scheduledSystemId(input.sourceJobId, "source job ID");
+  const scheduleId = scheduledSystemId(input.scheduleId, "schedule ID");
+  const projectId = scheduledSystemId(input.projectId, "project ID");
+  const threadId = scheduledSystemId(input.threadId, "thread ID");
+  if (
+    !Number.isSafeInteger(input.scheduleVersion) ||
+    input.scheduleVersion < 1
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work schedule version is invalid.",
+    );
+  }
+  const requestContent = scheduledRequestContent(input.request?.content);
+  if (
+    !input.request ||
+    typeof input.request.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(input.request.sha256) ||
+    !Number.isSafeInteger(input.request.byteCount) ||
+    input.request.byteCount < 1 ||
+    input.request.byteCount > 1_048_576 ||
+    Buffer.byteLength(requestContent, "utf8") !== input.request.byteCount ||
+    sha256(requestContent) !== input.request.sha256
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work request commitment does not match its plaintext bytes.",
+    );
+  }
+  const compositionResult = assistantScheduleCompositionSchema.safeParse(
+    input.composition,
+  );
+  if (!compositionResult.success) {
+    throw new StoreValidationError(
+      "Scheduled Work composition is invalid.",
+    );
+  }
+  const composition = compositionResult.data;
+  if (!assistantSchedulePolicySnapshotMatches(composition)) {
+    throw new StoreValidationError(
+      "Scheduled Work policy snapshot commitment is invalid.",
+    );
+  }
+  const mainBindings = composition.assignments.filter(
+    (binding) => binding.role === "main",
+  );
+  const verifierBindings = composition.assignments.filter(
+    (binding) => binding.role === "verifier",
+  );
+  if (mainBindings.length !== 1 || verifierBindings.length !== 1) {
+    throw new StoreValidationError(
+      "Scheduled Work requires one frozen main Agent and one verifier Agent.",
+    );
+  }
+  if (
+    composition.assignments.some(
+      (binding) =>
+        binding.role !== "main" &&
+        binding.role !== "verifier" &&
+        binding.role !== "researcher" &&
+        binding.role !== "coder" &&
+        binding.role !== "analyst",
+    )
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work contains an unsupported frozen Agent role.",
+    );
+  }
+  const scheduledFor = scheduledTimestamp(
+    input.scheduledFor,
+    "scheduled-for timestamp",
+  );
+  const composedAt = scheduledTimestamp(
+    input.composedAt,
+    "composition timestamp",
+  );
+  const plan = scheduledWorkPlan(input.plan);
+  const tasks = scheduledProjectionTasks(input.tasks, composition, plan);
+  const executionSnapshot =
+    input.executionSnapshot ??
+    createUnresolvedExecutionSnapshot({
+      provider: mainBindings[0]!.providerConnectionId,
+      model: mainBindings[0]!.modelProfileId,
+      reasoning: mainBindings[0]!.reasoningEffort,
+      capturedAt: composition.capturedAt,
+    });
+  if (!executionSnapshotSchema.safeParse(executionSnapshot).success) {
+    throw new StoreValidationError(
+      "Scheduled Work execution snapshot is invalid.",
+    );
+  }
+  const planHash = payloadHash(plan);
+  const projectionHash = payloadHash({
+    schemaVersion: 1,
+    runId,
+    sourceJobId,
+    scheduleId,
+    scheduleVersion: input.scheduleVersion,
+    projectId,
+    threadId,
+    requestSha256: input.request.sha256,
+    requestByteCount: input.request.byteCount,
+    composition,
+    scheduledFor,
+    composedAt,
+    plan,
+    tasks: tasks.map(scheduledTaskProjection),
+    executionSnapshot,
+  });
+  const marker: ScheduledProjectionMarker = {
+    schemaVersion: 1,
+    sourceJobId,
+    scheduleId,
+    scheduleVersion: input.scheduleVersion,
+    snapshotId: composition.snapshotId,
+    requestSha256: input.request.sha256,
+    requestByteCount: input.request.byteCount,
+    projectId,
+    threadId,
+    planHash,
+    projectionHash,
+    scheduledFor,
+    composedAt,
+  };
+  return {
+    runId,
+    sourceJobId,
+    scheduleId,
+    scheduleVersion: input.scheduleVersion,
+    projectId,
+    threadId,
+    requestContent,
+    composition,
+    scheduledFor,
+    composedAt,
+    plan,
+    tasks,
+    executionSnapshot,
+    planHash,
+    projectionHash,
+    marker,
+  };
+}
+
+function scheduledWorkPlan(value: WorkPlan): WorkPlan {
+  if (
+    !isRecord(value) ||
+    typeof value.summary !== "string" ||
+    !value.summary.trim() ||
+    !Array.isArray(value.tasks) ||
+    value.tasks.length < 1 ||
+    value.tasks.length > 30
+  ) {
+    throw new StoreValidationError("Scheduled Work plan is invalid.");
+  }
+  const ids = new Set<string>();
+  const tasks = value.tasks.map((task) => {
+    if (
+      !isRecord(task) ||
+      !SCHEDULED_WORK_ROLES.has(task.role as Role) ||
+      !Array.isArray(task.dependsOn)
+    ) {
+      throw new StoreValidationError("Scheduled Work plan task is invalid.");
+    }
+    const id = scheduledSystemId(task.id, "plan task ID");
+    if (ids.has(id)) {
+      throw new StoreValidationError(
+        "Scheduled Work plan task IDs must be unique.",
+      );
+    }
+    ids.add(id);
+    return {
+      id,
+      title: scheduledRequiredText(task.title, "plan task title"),
+      description: scheduledRequiredText(
+        task.description,
+        "plan task description",
+      ),
+      role: task.role as Role,
+      dependsOn: task.dependsOn.map((dependency) =>
+        scheduledSystemId(dependency, "plan task dependency")
+      ),
+    };
+  });
+  assertScheduledDependencies(tasks, ids, "plan");
+  return { summary: value.summary.trim(), tasks };
+}
+
+function scheduledProjectionTasks(
+  value: ScheduledWorkProjectionTaskInput[],
+  composition: AssistantScheduleComposition,
+  plan: WorkPlan,
+): ScheduledWorkProjectionTaskInput[] {
+  const specialistBindings = composition.assignments.filter(
+    (binding) =>
+      binding.role === "researcher" ||
+      binding.role === "coder" ||
+      binding.role === "analyst",
+  );
+  if (
+    !Array.isArray(value) ||
+    value.length !== specialistBindings.length ||
+    value.length !== plan.tasks.length
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work must project every specialist plan task exactly once.",
+    );
+  }
+  const ids = new Set<string>();
+  const bindingRoles = new Set<string>();
+  const planTaskIds = new Set<string>();
+  const tasks = value.map((task) => {
+    if (
+      !isRecord(task) ||
+      !SCHEDULED_WORK_ROLES.has(task.role as Role) ||
+      !Array.isArray(task.dependsOn)
+    ) {
+      throw new StoreValidationError(
+        "Scheduled Work projection task is invalid.",
+      );
+    }
+    const bindingResult = assistantScheduleAgentBindingSchema.safeParse(
+      task.binding,
+    );
+    if (!bindingResult.success) {
+      throw new StoreValidationError(
+        "Scheduled Work projection task binding is invalid.",
+      );
+    }
+    const binding = bindingResult.data;
+    const capturedBinding = composition.assignments.find(
+      (candidate) => candidate.role === binding.role,
+    );
+    if (
+      !capturedBinding ||
+      payloadHash(capturedBinding) !== payloadHash(binding) ||
+      bindingRoles.has(binding.role)
+    ) {
+      throw new StoreValidationError(
+        "Scheduled Work projection task does not match its frozen composition.",
+      );
+    }
+    const planTask = plan.tasks.find(
+      (candidate) => candidate.id === task.planTaskId,
+    );
+    if (
+      binding.role === "main" ||
+      binding.role === "verifier" ||
+      task.role !== binding.role ||
+      !planTask ||
+      planTask.role !== task.role ||
+      planTaskIds.has(planTask.id)
+    ) {
+      throw new StoreValidationError(
+        "Scheduled Work projection task does not match its specialist plan task.",
+      );
+    }
+    bindingRoles.add(binding.role);
+    planTaskIds.add(planTask.id);
+    const id = scheduledSystemId(task.id, "projection task ID");
+    if (ids.has(id)) {
+      throw new StoreValidationError(
+        "Scheduled Work projection task IDs must be unique.",
+      );
+    }
+    ids.add(id);
+    return {
+      id,
+      planTaskId: scheduledSystemId(task.planTaskId, "plan task ID"),
+      title: scheduledRequiredText(task.title, "projection task title"),
+      description: scheduledRequiredText(
+        task.description,
+        "projection task description",
+      ),
+      role: task.role as Role,
+      dependsOn: task.dependsOn.map((dependency) =>
+        scheduledSystemId(dependency, "projection task dependency")
+      ),
+      agent: scheduledRequiredText(task.agent, "Agent display name"),
+      provider: scheduledRequiredText(task.provider, "provider ID"),
+      model: scheduledRequiredText(task.model, "model ID"),
+      binding,
+    };
+  });
+  assertScheduledDependencies(tasks, ids, "projection");
+  return tasks;
+}
+
+function assertScheduledDependencies(
+  tasks: ReadonlyArray<{ id: string; dependsOn: readonly string[] }>,
+  ids: ReadonlySet<string>,
+  label: string,
+): void {
+  for (const task of tasks) {
+    if (
+      new Set(task.dependsOn).size !== task.dependsOn.length ||
+      task.dependsOn.some(
+        (dependency) => dependency === task.id || !ids.has(dependency),
+      )
+    ) {
+      throw new StoreValidationError(
+        `Scheduled Work ${label} dependencies are invalid.`,
+      );
+    }
+  }
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (id: string) => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) {
+      throw new StoreValidationError(
+        `Scheduled Work ${label} dependency graph contains a cycle.`,
+      );
+    }
+    visiting.add(id);
+    for (const dependency of byId.get(id)?.dependsOn ?? []) visit(dependency);
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const task of tasks) visit(task.id);
+}
+
+function replayScheduledWorkProjection(
+  data: AriStoreData,
+  run: WorkRun,
+  prepared: PreparedScheduledWorkProjection,
+): BeginScheduledWorkProjectionResult {
+  const marker = scheduledProjectionMarker(run);
+  const userMessage = data.messages.find(
+    (message) => message.id === run.requestedByMessageId,
+  );
+  const tasks = data.runTasks.filter((task) => task.runId === run.id);
+  const initialEvents = data.runEvents.filter(
+    (event) =>
+      event.runId === run.id &&
+      event.data?.projectionHash === prepared.projectionHash &&
+      (event.type === "run.created" || event.type === "task.assigned"),
+  );
+  const storedTaskHash = payloadHash(
+    tasks
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(scheduledStoredTaskProjection),
+  );
+  const expectedTaskHash = payloadHash(
+    [...prepared.tasks]
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(scheduledTaskProjection),
+  );
+  const runUserMessages = data.messages.filter(
+    (message) => message.runId === run.id && message.role === "user",
+  );
+  if (
+    !marker ||
+    payloadHash(marker) !== payloadHash(prepared.marker) ||
+    run.projectId !== prepared.projectId ||
+    run.threadId !== prepared.threadId ||
+    run.mode !== "work" ||
+    run.objective !== prepared.requestContent ||
+    (run.plan === undefined || payloadHash(run.plan) !== prepared.planHash) ||
+    payloadHash(run.executionSnapshot) !==
+      payloadHash(prepared.executionSnapshot) ||
+    marker.planHash !== prepared.planHash ||
+    marker.projectionHash !== prepared.projectionHash ||
+    !userMessage ||
+    userMessage.threadId !== run.threadId ||
+    userMessage.role !== "user" ||
+    userMessage.status !== "completed" ||
+    userMessage.runId !== run.id ||
+    userMessage.content !== prepared.requestContent ||
+    runUserMessages.length !== 1 ||
+    storedTaskHash !== expectedTaskHash ||
+    tasks.length !== prepared.tasks.length ||
+    initialEvents.length !== prepared.tasks.length + 1 ||
+    initialEvents.filter((event) => event.type === "run.created").length !== 1 ||
+    initialEvents.filter((event) => event.type === "task.assigned").length !==
+      prepared.tasks.length
+  ) {
+    throw new StoreConflictError(
+      "Scheduled Work replay does not match the existing projection commitment.",
+    );
+  }
+  return {
+    run,
+    userMessage,
+    tasks,
+    events: initialEvents,
+    planHash: prepared.planHash,
+    projectionHash: prepared.projectionHash,
+    replayed: true,
+  };
+}
+
+function scheduledProjectionMarker(
+  run: WorkRun,
+): ScheduledProjectionMarker | undefined {
+  const value = run.metadata?.scheduledWorkProjection;
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== 1 ||
+    typeof value.sourceJobId !== "string" ||
+    typeof value.scheduleId !== "string" ||
+    !Number.isSafeInteger(value.scheduleVersion) ||
+    typeof value.snapshotId !== "string" ||
+    typeof value.requestSha256 !== "string" ||
+    typeof value.requestByteCount !== "number" ||
+    typeof value.projectId !== "string" ||
+    typeof value.threadId !== "string" ||
+    typeof value.planHash !== "string" ||
+    typeof value.projectionHash !== "string" ||
+    typeof value.scheduledFor !== "string" ||
+    typeof value.composedAt !== "string"
+  ) return undefined;
+  return value as ScheduledProjectionMarker;
+}
+
+function prepareScheduledWorkTerminal(
+  input: FinalizeScheduledWorkProjectionInput,
+): PreparedScheduledWorkTerminal {
+  if (!isRecord(input)) {
+    throw new StoreValidationError(
+      "Scheduled Work terminal input must be an object.",
+    );
+  }
+  const runId = scheduledSystemId(input.runId, "Host run ID");
+  const sourceJobId = scheduledSystemId(input.sourceJobId, "source job ID");
+  if (
+    typeof input.projectionHash !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(input.projectionHash)
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work terminal projection hash is invalid.",
+    );
+  }
+  if (!isScheduledTerminalStatus(input.status)) {
+    throw new StoreValidationError(
+      "Scheduled Work terminal status is invalid.",
+    );
+  }
+  const result = scheduledOptionalTerminalText(
+    input.result,
+    "result",
+    4_194_304,
+  );
+  const error = scheduledOptionalTerminalText(input.error, "error", 65_536);
+  const assistantContent = scheduledOptionalTerminalText(
+    input.assistantContent,
+    "assistant content",
+    4_194_304,
+  );
+  if (
+    (input.status === "completed" &&
+      (result === undefined || error !== undefined || assistantContent === undefined)) ||
+    (input.status !== "completed" && error === undefined) ||
+    ((input.status === "cancelled" || input.status === "interrupted") &&
+      result !== undefined)
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work terminal result and error do not match its status.",
+    );
+  }
+  const provider = input.provider === undefined
+    ? undefined
+    : scheduledRequiredText(input.provider, "terminal Provider ID");
+  const model = input.model === undefined
+    ? undefined
+    : scheduledRequiredText(input.model, "terminal model ID");
+  if ((provider === undefined) !== (model === undefined)) {
+    throw new StoreValidationError(
+      "Scheduled Work terminal Provider and model must be supplied together.",
+    );
+  }
+  let completionAssessment: JsonValue | undefined;
+  if (input.completionAssessment !== undefined) {
+    try {
+      completionAssessment = structuredClone(input.completionAssessment);
+      payloadHash(completionAssessment);
+    } catch {
+      throw new StoreValidationError(
+        "Scheduled Work completion assessment must be canonical JSON.",
+      );
+    }
+  }
+  return {
+    runId,
+    sourceJobId,
+    projectionHash: input.projectionHash,
+    status: input.status,
+    ...(result === undefined ? {} : { result }),
+    ...(error === undefined ? {} : { error }),
+    ...(assistantContent === undefined ? {} : { assistantContent }),
+    ...(provider === undefined ? {} : { provider, model: model! }),
+    ...(completionAssessment === undefined ? {} : { completionAssessment }),
+  };
+}
+
+function scheduledWorkTerminalHash(
+  prepared: PreparedScheduledWorkTerminal,
+  provider: string,
+  model: string,
+  taskTerminalHash: string,
+): string {
+  return payloadHash({
+    schemaVersion: 1,
+    runId: prepared.runId,
+    sourceJobId: prepared.sourceJobId,
+    projectionHash: prepared.projectionHash,
+    taskTerminalHash,
+    status: prepared.status,
+    ...(prepared.result === undefined ? {} : { result: prepared.result }),
+    ...(prepared.error === undefined ? {} : { error: prepared.error }),
+    ...(prepared.assistantContent === undefined
+      ? {}
+      : { assistantContent: prepared.assistantContent }),
+    provider,
+    model,
+    ...(prepared.completionAssessment === undefined
+      ? {}
+      : { completionAssessment: prepared.completionAssessment }),
+  });
+}
+
+function replayScheduledWorkTerminal(
+  data: AriStoreData,
+  run: WorkRun,
+  prepared: PreparedScheduledWorkTerminal,
+  marker: ScheduledWorkTerminalMarker,
+): FinalizeScheduledWorkProjectionResult {
+  const provider = prepared.provider ?? run.provider;
+  const model = prepared.model ?? run.model;
+  if (!provider || !model) {
+    throw new StoreConflictError(
+      "Scheduled Work terminal replay has incomplete Provider provenance.",
+    );
+  }
+  const tasks = data.runTasks.filter((task) => task.runId === run.id);
+  if (
+    tasks.length < 1 ||
+    tasks.some(
+      (task) =>
+        task.metadata?.scheduledProjectionHash !== prepared.projectionHash ||
+        isActiveScheduledTaskStatus(task.status),
+    )
+  ) {
+    throw new StoreConflictError(
+      "Scheduled Work terminal replay has an incomplete task commitment.",
+    );
+  }
+  const taskTerminalHash = scheduledTerminalTaskHash(tasks);
+  const terminalHash = scheduledWorkTerminalHash(
+    prepared,
+    provider,
+    model,
+    taskTerminalHash,
+  );
+  const assistantMessage = marker.assistantMessageId === undefined
+    ? undefined
+    : data.messages.find((message) => message.id === marker.assistantMessageId);
+  const event = data.runEvents.find((candidate) => candidate.id === marker.eventId);
+  const assistants = data.messages.filter(
+    (message) => message.runId === run.id && message.role === "assistant",
+  );
+  const terminalEvents = data.runEvents.filter(
+    (candidate) =>
+      candidate.runId === run.id &&
+      candidate.data?.scheduledProjectionHash === prepared.projectionHash &&
+      candidate.data?.scheduledTerminalHash !== undefined,
+  );
+  const messageMarker = assistantMessage?.metadata?.scheduledWorkTerminal;
+  const expectedMessageMarker = {
+    schemaVersion: 1,
+    sourceJobId: prepared.sourceJobId,
+    projectionHash: prepared.projectionHash,
+    taskTerminalHash,
+    terminalHash,
+  };
+  const expectedTerminalMarker: ScheduledWorkTerminalMarker = {
+    schemaVersion: 1,
+    sourceJobId: prepared.sourceJobId,
+    projectionHash: prepared.projectionHash,
+    taskTerminalHash,
+    terminalHash,
+    eventId: marker.eventId,
+    ...(marker.assistantMessageId === undefined
+      ? {}
+      : { assistantMessageId: marker.assistantMessageId }),
+  };
+  const expectedEventData = {
+    status: prepared.status,
+    sourceJobId: prepared.sourceJobId,
+    scheduledProjectionHash: prepared.projectionHash,
+    scheduledTaskTerminalHash: taskTerminalHash,
+    scheduledTerminalHash: terminalHash,
+    ...(marker.assistantMessageId === undefined
+      ? {}
+      : { assistantMessageId: marker.assistantMessageId }),
+  };
+  const assistantMatches = prepared.assistantContent === undefined
+    ? assistantMessage === undefined && assistants.length === 0
+    : Boolean(
+        assistantMessage &&
+        assistants.length === 1 &&
+        assistantMessage.threadId === run.threadId &&
+        assistantMessage.role === "assistant" &&
+        assistantMessage.runId === run.id &&
+        assistantMessage.content === prepared.assistantContent &&
+        assistantMessage.status ===
+          (prepared.result === undefined ? "failed" : "completed") &&
+        assistantMessage.provider === provider &&
+        assistantMessage.model === model &&
+        assistantMessage.error ===
+          (prepared.result === undefined ? prepared.error : undefined) &&
+        payloadHash(messageMarker ?? null) === payloadHash(expectedMessageMarker),
+      );
+  if (
+    payloadHash(marker) !== payloadHash(expectedTerminalMarker) ||
+    marker.taskTerminalHash !== taskTerminalHash ||
+    run.status !== prepared.status ||
+    run.result !== prepared.result ||
+    run.error !== prepared.error ||
+    run.provider !== provider ||
+    run.model !== model ||
+    payloadHash(run.metadata?.completionAssessment ?? null) !==
+      payloadHash(prepared.completionAssessment ?? null) ||
+    typeof run.completedAt !== "string" ||
+    !assistantMatches ||
+    !event ||
+    terminalEvents.length !== 1 ||
+    event.runId !== run.id ||
+    event.type !== scheduledTerminalEventType(prepared.status) ||
+    event.label !== scheduledTerminalEventLabel(prepared.status) ||
+    payloadHash(event.data ?? null) !== payloadHash(expectedEventData)
+  ) {
+    throw new StoreConflictError(
+      "Scheduled Work terminal replay does not match its existing commitment.",
+    );
+  }
+  return {
+    run,
+    ...(assistantMessage === undefined ? {} : { assistantMessage }),
+    tasks,
+    event,
+    terminalHash,
+    taskTerminalHash,
+    ...(prepared.completionAssessment === undefined
+      ? {}
+      : { completionAssessment: prepared.completionAssessment }),
+    replayed: true,
+  };
+}
+
+function scheduledWorkTerminalMarker(
+  run: WorkRun,
+): ScheduledWorkTerminalMarker | undefined {
+  const value = run.metadata?.scheduledWorkTerminal;
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== 1 ||
+    typeof value.sourceJobId !== "string" ||
+    typeof value.projectionHash !== "string" ||
+    typeof value.taskTerminalHash !== "string" ||
+    typeof value.terminalHash !== "string" ||
+    (value.assistantMessageId !== undefined &&
+      typeof value.assistantMessageId !== "string") ||
+    typeof value.eventId !== "string"
+  ) return undefined;
+  return value as ScheduledWorkTerminalMarker;
+}
+
+function isScheduledTerminalStatus(
+  value: unknown,
+): value is ScheduledWorkTerminalStatus {
+  return value === "completed" || value === "failed" ||
+    value === "cancelled" || value === "interrupted";
+}
+
+function isActiveScheduledTaskStatus(status: RunTask["status"]): boolean {
+  return status === "pending" || status === "queued" || status === "running";
+}
+
+function scheduledTaskTerminal(
+  runStatus: Exclude<ScheduledWorkTerminalStatus, "completed">,
+): Pick<RunTask, "status" | "error"> {
+  switch (runStatus) {
+    case "failed":
+      return {
+        status: "skipped",
+        error: "Skipped because scheduled Work failed before this task finished.",
+      };
+    case "cancelled":
+      return {
+        status: "cancelled",
+        error: "Cancelled when scheduled Work reached its terminal state.",
+      };
+    case "interrupted":
+      return {
+        status: "interrupted",
+        error: "Interrupted before scheduled Work could finish this task.",
+      };
+  }
+}
+
+function scheduledTerminalTaskHash(tasks: readonly RunTask[]): string {
+  return payloadHash(
+    [...tasks]
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map((task) => ({ ...task })),
+  );
+}
+
+function scheduledTerminalEventType(
+  status: ScheduledWorkTerminalStatus,
+): RunEvent["type"] {
+  return `run.${status}`;
+}
+
+function scheduledTerminalEventLabel(
+  status: ScheduledWorkTerminalStatus,
+): string {
+  switch (status) {
+    case "completed": return "Scheduled Work completed";
+    case "failed": return "Scheduled Work failed";
+    case "cancelled": return "Scheduled Work cancelled";
+    case "interrupted": return "Scheduled Work interrupted";
+  }
+}
+
+function scheduledOptionalTerminalText(
+  value: unknown,
+  label: string,
+  maxBytes: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.includes("\0") ||
+    Buffer.byteLength(value, "utf8") > maxBytes
+  ) {
+    throw new StoreValidationError(
+      `Scheduled Work terminal ${label} is invalid.`,
+    );
+  }
+  return value;
+}
+
+function scheduledWorkPolicyMetadata(
+  composition: AssistantScheduleComposition,
+): JsonValue {
+  const main = composition.assignments.find(
+    (binding) => binding.role === "main",
+  )!;
+  const verifier = composition.assignments.find(
+    (binding) => binding.role === "verifier",
+  )!;
+  return {
+    schemaVersion: 1,
+    snapshotId: composition.snapshotId,
+    policySnapshotHash: composition.policySnapshotHash,
+    routingPolicy: composition.routingPolicy,
+    ...(composition.budgetLimitMicrousd === undefined
+      ? {}
+      : { budgetLimitMicrousd: composition.budgetLimitMicrousd }),
+    capturedAt: composition.capturedAt,
+    mainAssignment: scheduledBindingMetadata(main),
+    verifierAssignment: scheduledBindingMetadata(verifier),
+    assignments: composition.assignments.map(scheduledBindingMetadata),
+  };
+}
+
+function scheduledTaskMetadata(
+  task: ScheduledWorkProjectionTaskInput,
+  projectionHash: string,
+): Record<string, JsonValue> {
+  return {
+    planTaskId: task.planTaskId,
+    planRevision: 1,
+    scheduledProjectionHash: projectionHash,
+    scheduledFrozenProvenance: {
+      schemaVersion: 1,
+      agent: task.agent,
+      provider: task.provider,
+      model: task.model,
+      binding: scheduledBindingMetadata(task.binding),
+    },
+  };
+}
+
+function scheduledBindingMetadata(
+  binding: AssistantScheduleComposition["assignments"][number],
+): Record<string, JsonValue> {
+  return {
+    role: binding.role,
+    agentDefinitionId: binding.agentDefinitionId,
+    agentDefinitionRevision: binding.agentDefinitionRevision,
+    packageId: binding.packageId,
+    packageCatalogVersion: binding.packageCatalogVersion,
+    packageDigestSha256: binding.packageDigestSha256,
+    providerConnectionId: binding.providerConnectionId,
+    providerConnectionRevision: binding.providerConnectionRevision,
+    modelProfileId: binding.modelProfileId,
+    modelProfileRevision: binding.modelProfileRevision,
+    ...(binding.runtimeProfileId === undefined
+      ? {}
+      : {
+          runtimeProfileId: binding.runtimeProfileId,
+          runtimeProfileRevision: binding.runtimeProfileRevision!,
+        }),
+    reasoningEffort: binding.reasoningEffort,
+    permissionPolicyId: binding.permissionPolicyId,
+    permissionPolicyHash: binding.permissionPolicyHash,
+  };
+}
+
+function scheduledTaskProjection(
+  task: ScheduledWorkProjectionTaskInput,
+): Record<string, JsonValue> {
+  return {
+    id: task.id,
+    planTaskId: task.planTaskId,
+    title: task.title,
+    description: task.description,
+    role: task.role,
+    dependsOn: [...task.dependsOn],
+    agent: task.agent,
+    provider: task.provider,
+    model: task.model,
+    binding: scheduledBindingMetadata(task.binding),
+  };
+}
+
+function scheduledStoredTaskProjection(task: RunTask): Record<string, JsonValue> {
+  const provenance = task.metadata?.scheduledFrozenProvenance;
+  return {
+    id: task.id,
+    planTaskId:
+      typeof task.metadata?.planTaskId === "string"
+        ? task.metadata.planTaskId
+        : "",
+    title: task.title,
+    description: task.description,
+    role: task.role,
+    dependsOn: [...task.dependsOn],
+    agent: task.agent ?? "",
+    provider: task.provider ?? "",
+    model: task.model ?? "",
+    binding:
+      isRecord(provenance) && isRecord(provenance.binding)
+        ? provenance.binding as Record<string, JsonValue>
+        : {},
+  };
+}
+
+function scheduledTaskAssignedEventData(
+  task: RunTask,
+  projectionHash: string,
+): Record<string, JsonValue> {
+  const provenance = task.metadata?.scheduledFrozenProvenance;
+  const binding =
+    isRecord(provenance) && isRecord(provenance.binding)
+      ? provenance.binding
+      : {};
+  return {
+    projectionHash,
+    planTaskId:
+      typeof task.metadata?.planTaskId === "string"
+        ? task.metadata.planTaskId
+        : "",
+    role: task.role,
+    agentDefinitionId:
+      typeof binding.agentDefinitionId === "string"
+        ? binding.agentDefinitionId
+        : "",
+    agentDefinitionRevision:
+      typeof binding.agentDefinitionRevision === "number"
+        ? binding.agentDefinitionRevision
+        : 0,
+    providerConnectionId:
+      typeof binding.providerConnectionId === "string"
+        ? binding.providerConnectionId
+        : "",
+    providerConnectionRevision:
+      typeof binding.providerConnectionRevision === "number"
+        ? binding.providerConnectionRevision
+        : 0,
+    modelProfileId:
+      typeof binding.modelProfileId === "string" ? binding.modelProfileId : "",
+    modelProfileRevision:
+      typeof binding.modelProfileRevision === "number"
+        ? binding.modelProfileRevision
+        : 0,
+  };
+}
+
+function scheduledSystemId(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > 200 ||
+    value.includes("\0")
+  ) {
+    throw new StoreValidationError(`Scheduled Work ${label} is invalid.`);
+  }
+  return value;
+}
+
+function scheduledRequiredText(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > 10_000 ||
+    value.includes("\0")
+  ) {
+    throw new StoreValidationError(`Scheduled Work ${label} is invalid.`);
+  }
+  return value.trim();
+}
+
+function scheduledRequestContent(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.includes("\0") ||
+    Buffer.byteLength(value, "utf8") > 1_048_576
+  ) {
+    throw new StoreValidationError(
+      "Scheduled Work request plaintext is invalid.",
+    );
+  }
+  return value;
+}
+
+function scheduledTimestamp(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    Number.isNaN(Date.parse(value)) ||
+    new Date(value).toISOString() !== value
+  ) {
+    throw new StoreValidationError(`Scheduled Work ${label} is invalid.`);
+  }
+  return value;
 }
 
 

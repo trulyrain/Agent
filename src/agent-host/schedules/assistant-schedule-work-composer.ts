@@ -2,8 +2,14 @@ import type { AgentHostDatabase, QueueJobRecord } from "../database";
 import { sha256 } from "../canonical";
 import { AgentHostConflictError, AgentHostIntegrityError } from "../errors";
 import { AgentPackageCatalogJournal } from "../custom-agent/package-catalog-journal";
+import { durableWorkTaskGraph } from "../orchestration/durable-work-graph";
 import { OrchestrationHostRuntime } from "../orchestration/orchestration-host-runtime";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "../orchestration/orchestration-protocol-v1";
+import { assistantSchedulePolicySnapshotMatches } from "./assistant-schedule-policy";
+import {
+  scheduledWorkBindings,
+  scheduledWorkPlan,
+} from "../orchestration/scheduled-work-contract";
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
   assistantScheduleDispatchJobSchema,
@@ -69,6 +75,12 @@ export class AssistantScheduleWorkComposer {
           "Scheduled Work execution requires an exact Work thread binding.",
         );
       }
+      if (!assistantSchedulePolicySnapshotMatches(dispatch.composition)) {
+        throw new AgentHostConflictError(
+          "The scheduled Work policy snapshot commitment does not match.",
+        );
+      }
+      const bindings = scheduledWorkBindings(dispatch.composition);
       this.verifyComposition(dispatch.composition);
       const runId = `scheduled-run:${sha256(job.jobId).slice(0, 48)}`;
       const threadId = dispatch.threadId;
@@ -85,16 +97,23 @@ export class AssistantScheduleWorkComposer {
           : { budgetLimitMicrousd: dispatch.composition.budgetLimitMicrousd }),
         timestamp,
       }, `scheduled:run:create:${sha256(job.jobId).slice(0, 32)}`);
-      const tasks = scheduledTasks(runId, dispatch.composition);
+      const plan = scheduledWorkPlan(
+        dispatch.composition,
+        `Scheduled Work ${dispatch.scheduleId}`,
+      );
       this.orchestration.command({
         kind: "plan.propose",
         plan: {
           protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
           runId,
           revision: 1,
-          proposedByAgentId: mainBinding(dispatch.composition).agentDefinitionId,
-          summary: `Scheduled Work ${dispatch.scheduleId}`,
-          tasks,
+          proposedByAgentId: bindings.main.agentDefinitionId,
+          summary: plan.summary,
+          tasks: durableWorkTaskGraph({
+            runId,
+            plan,
+            sensitivity: "internal",
+          }),
         },
         timestamp,
       }, `scheduled:plan:propose:${sha256(job.jobId).slice(0, 32)}`);
@@ -169,10 +188,10 @@ export class AssistantScheduleWorkComposer {
       );
       if (
         !catalog ||
-        catalog.catalogVersion < binding.packageCatalogVersion ||
+        catalog.catalogVersion !== binding.packageCatalogVersion ||
         !version ||
         version.evaluation.status !== "passed" ||
-        version.status === "candidate" ||
+        version.status !== "published" ||
         version.agentDefinitionId !== binding.agentDefinitionId ||
         version.agentDefinitionRevision !== binding.agentDefinitionRevision
       ) {
@@ -182,32 +201,4 @@ export class AssistantScheduleWorkComposer {
       }
     }
   }
-}
-
-function scheduledTasks(
-  runId: string,
-  composition: AssistantScheduleComposition,
-) {
-  const main = mainBinding(composition);
-  const taskId = (role: string) =>
-    `scheduled-task:${sha256(`${runId}\0${role}`).slice(0, 48)}`;
-  const specialistIds = composition.assignments
-    .filter((binding) => binding !== main)
-    .map((binding) => taskId(binding.role));
-  return composition.assignments.map((binding) => ({
-    taskId: taskId(binding.role),
-    title: `Scheduled ${binding.role} task`,
-    role: binding.role,
-    dependsOn: binding === main ? specialistIds : [],
-    requiredCapabilities: [],
-    privacyClass: "internal" as const,
-    completionAuthority: "specialist" as const,
-    maxAttempts: 3,
-  }));
-}
-
-function mainBinding(composition: AssistantScheduleComposition) {
-  return composition.assignments.find((binding) =>
-    ["main", "main-agent", "orchestrator", "pm"].includes(binding.role),
-  ) ?? composition.assignments[composition.assignments.length - 1];
 }

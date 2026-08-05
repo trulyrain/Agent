@@ -18,6 +18,7 @@ import type {
   UsageEntry,
   UsageAttemptInput,
   UsageSource,
+  WorkPlan,
   WorkRun,
 } from "@/core/types";
 import type {
@@ -26,12 +27,22 @@ import type {
   RegistryCollections,
   RuntimeProfile,
 } from "@/core/registry";
+import type { AssistantScheduleComposition } from "@/agent-host/schedules/assistant-schedule-protocol";
+import {
+  assistantSchedulePolicySnapshotMatches,
+} from "@/agent-host/schedules/assistant-schedule-policy";
+import {
+  scheduledWorkBindings,
+  scheduledWorkPlan,
+} from "@/agent-host/orchestration/scheduled-work-contract";
+import { durableTaskId } from "@/agent-host/orchestration/durable-work-graph";
 import {
   RuntimeCancellationRecoveryWorker,
   type RuntimeCancellationRecoveryClient,
 } from "./agent-host/cancel-recovery";
 import { cancelRuntimeSessionWithPolicy } from "./agent-host/cancel-policy";
 import {
+  AgentHostClientError,
   type AgentHostClient,
   createAgentHostClient,
   requireAgentHostClient,
@@ -43,9 +54,14 @@ import {
 } from "./agent-host/work-runtime-executor";
 import { HostOwnedWorkRuntimeWorktreeProvisioner } from "./agent-host/work-runtime-worktree";
 import { AgentHostDurableWorkCoordinator } from "./agent-host/durable-work-coordinator";
+import {
+  ScheduledExecutionWorker,
+  type ScheduledExecutionHandlerInput,
+} from "./agent-host/scheduled-execution-worker";
 import { ManagedToolOrchestrator } from "./agent-host/managed-tool-orchestrator";
 import { ManagedToolRoundTrip } from "./agent-host/managed-tool-roundtrip";
 import { managedToolPolicyHash } from "./agent-host/managed-tool-policy";
+import { scheduledBindingPermissionPolicyHash } from "./agent-host/scheduled-binding-policy";
 import { createReadOnlyWorkRuntimePolicy } from "./agent-host/runtime-policy";
 import {
   AriOrchestrator,
@@ -55,6 +71,7 @@ import {
   createStorePersistence,
   type DurableWorkCoordinator,
   type OrchestratorOptions,
+  WORK_EXECUTION_INTERRUPTED_ABORT_REASON,
 } from "./orchestrator";
 import { createProviderGateway, type ProviderGateway } from "./providers";
 import { createRegistryHttpProviders } from "./providers/registry-factory";
@@ -62,7 +79,14 @@ import { secretStore, type SecretStore } from "./secrets/store";
 import { isLikelyChatModel } from "./registry/model-qualification";
 import { DeterministicModelRouter } from "./router";
 import { redactText } from "./security";
-import { AriJsonStore, StoreConflictError, StoreNotFoundError, store } from "./store";
+import {
+  AriJsonStore,
+  StoreConflictError,
+  StoreNotFoundError,
+  store,
+  type ScheduledWorkTerminalStatus,
+  type ScheduledWorkProjectionTaskInput,
+} from "./store";
 import { LocalWorkspaceBackend } from "./workspaces/backend";
 import { loadVerifiedWorktreeArtifactEvidence } from "./workspaces/worktree-artifact-evidence";
 import { createAgentPackageBundleStore } from "./agent-studio/bundle-store";
@@ -179,6 +203,8 @@ interface DispatchSelectionContext {
   projectId?: string;
 }
 
+type ScheduledAgentBinding = AssistantScheduleComposition["assignments"][number];
+
 export class AriRuntime {
   readonly store: AriJsonStore;
   readonly gateway: ProviderGateway;
@@ -196,6 +222,9 @@ export class AriRuntime {
   private readonly injectedWorkRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
   private readonly hostWorkRuntimeEnabled: boolean;
   private configuredWorkRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
+  private readonly agentHostClient?: AgentHostClient;
+  private readonly durableWorkCoordinator?: DurableWorkCoordinator;
+  private readonly scheduledExecutionWorker?: ScheduledExecutionWorker;
   private registrySyncQueue: Promise<void> = Promise.resolve();
 
   constructor(options: {
@@ -205,6 +234,9 @@ export class AriRuntime {
     runtimeChatCancellationClient?: RuntimeChatCancellationClient;
     workRuntimeExecutor?: HostOwnedWorkRuntimeExecutor;
     durableWorkCoordinator?: DurableWorkCoordinator;
+    agentHostClient?: AgentHostClient;
+    /** Test/canary override; production loads immutable package instructions. */
+    loadAgentInstructions?: OrchestratorOptions["loadAgentInstructions"];
     /** Test/canary injection only until the Windows production controller gate closes. */
     hostWorkRuntimeEnabled?: boolean;
   } = {}) {
@@ -220,7 +252,8 @@ export class AriRuntime {
         process.env.ARI_WINDOWS_RUNTIME_LAUNCH === "1"
       );
     const router = new DeterministicModelRouter(this.gateway);
-    const configuredHost = createAgentHostClient();
+    const configuredHost = options.agentHostClient ?? createAgentHostClient();
+    this.agentHostClient = configuredHost;
     const managedToolRoundTripExecutor = createManagedToolRoundTripExecutor(
       configuredHost,
       this.gateway,
@@ -230,6 +263,7 @@ export class AriRuntime {
       (configuredHost
         ? new AgentHostDurableWorkCoordinator(configuredHost)
         : undefined);
+    this.durableWorkCoordinator = durableWorkCoordinator;
     this.orchestrator = createOrchestrator({
       gateway: this.gateway,
       router,
@@ -251,13 +285,21 @@ export class AriRuntime {
           projectId,
           worktreeResult,
         }),
-      loadAgentInstructions: (selection) =>
+      loadAgentInstructions: options.loadAgentInstructions ?? ((selection) =>
         this.loadPackageAgentInstructions(
           selection.agentDefinitionId,
           selection.agentDefinitionRevision,
-        ),
+        )),
+      finalizeScheduledWorkProjection: (input) =>
+        this.store.finalizeScheduledWorkProjection(input),
       durableWorkCoordinator,
     });
+    if (configuredHost && durableWorkCoordinator?.validatePrecomposedRun) {
+      this.scheduledExecutionWorker = new ScheduledExecutionWorker({
+        host: configuredHost,
+        execute: (input) => this.executeScheduledWork(input),
+      });
+    }
   }
 
   initialize(): Promise<void> {
@@ -273,6 +315,10 @@ export class AriRuntime {
       );
     }
     return this.initialization;
+  }
+
+  async stopScheduledExecutionWorker(): Promise<void> {
+    await this.scheduledExecutionWorker?.stop();
   }
 
   async providerStatuses(): Promise<ProviderStatus[]> {
@@ -407,6 +453,12 @@ export class AriRuntime {
   }
 
   async selectableModelCatalog(): Promise<SelectableModelCatalogEntry[]> {
+    return this.modelCatalog(false);
+  }
+
+  private async modelCatalog(
+    includeTemporarilyUnavailable: boolean,
+  ): Promise<SelectableModelCatalogEntry[]> {
     await this.initialize();
     await this.syncRegisteredProviders();
     const registry = await this.store.registrySnapshot();
@@ -425,11 +477,19 @@ export class AriRuntime {
       userDisabled?: boolean;
       kind: string;
     }, ownerType: "provider" | "runtime", ready: boolean) => {
-      if (owner.managedBy !== "user" || !owner.enabled || owner.userDisabled || !ready) return;
+      if (
+        owner.managedBy !== "user" ||
+        !owner.enabled ||
+        owner.userDisabled ||
+        (!includeTemporarilyUnavailable && !ready)
+      ) return;
       const descriptor = descriptors.get(owner.id);
       const adapterReadiness = readiness.get(owner.id);
-      if (!descriptor?.roles.has("main") || !adapterReadiness?.ready) return;
-      const adapterModels = adapterReadiness.models?.length
+      if (
+        !descriptor?.roles.has("main") ||
+        (!includeTemporarilyUnavailable && !adapterReadiness?.ready)
+      ) return;
+      const adapterModels = adapterReadiness?.models?.length
         ? new Set(adapterReadiness.models)
         : undefined;
       const models = registry.modelProfiles
@@ -437,13 +497,14 @@ export class AriRuntime {
           model.managedBy === "user" &&
           model.enabled &&
           !model.userDisabled &&
-          model.availability === "verified" &&
+          (includeTemporarilyUnavailable || model.availability === "verified") &&
           model.capabilities.includes("chat") &&
           isLikelyChatModel(owner.kind, model.modelId) &&
           (ownerType === "provider"
             ? model.providerConnectionId === owner.id
             : model.runtimeProfileId === owner.id) &&
-          (!adapterModels || adapterModels.has(model.modelId)))
+          (includeTemporarilyUnavailable || !adapterModels ||
+            adapterModels.has(model.modelId)))
         .map((model) => {
           const modes: RunMode[] = ["chat"];
           if (
@@ -481,7 +542,10 @@ export class AriRuntime {
     if (!catalog.length && ["1", "true", "yes", "on"].includes((process.env.ARI_DEMO_MODE ?? "").trim().toLowerCase())) {
       const demo = descriptors.get("demo");
       const demoReadiness = readiness.get("demo");
-      if (demo?.roles.has("main") && demoReadiness?.ready) {
+      if (
+        demo?.roles.has("main") &&
+        (includeTemporarilyUnavailable || demoReadiness?.ready)
+      ) {
         catalog.push({
           id: demo.id,
           label: demo.label,
@@ -568,6 +632,76 @@ export class AriRuntime {
     );
   }
 
+  /**
+   * Resolves an Assistant Schedule binding without allowing the normal Agent
+   * ranking path to substitute a newer Agent, model, owner, or Runtime.
+   */
+  async resolveScheduledAgentBinding(
+    binding: ScheduledAgentBinding,
+    context: DispatchSelectionContext,
+  ): Promise<ResolvedAgentModelSelection> {
+    const role = scheduledExecutionRole(binding.role);
+    if (!role) throw scheduledSelectionStale();
+    let selection: ResolvedAgentModelSelection | undefined;
+    try {
+      selection = await this.resolveAgentModelSelectionInternal(
+        role,
+        { ...context, mode: "work" },
+        undefined,
+        undefined,
+        binding,
+      );
+    } catch (error) {
+      if (error instanceof ScheduledSelectionTemporarilyUnavailableError) {
+        throw error;
+      }
+      throw scheduledSelectionTemporarilyUnavailable();
+    }
+    if (!selection || !scheduledBindingMatchesSelection(binding, selection)) {
+      throw scheduledSelectionStale();
+    }
+    if (
+      selection.permissionPolicyId !== binding.permissionPolicyId ||
+      scheduledBindingPermissionPolicyHash({
+        ...selection,
+        packageBinding: selection.packageBinding!,
+      }) !== binding.permissionPolicyHash
+    ) {
+      throw scheduledSelectionStale();
+    }
+    await this.assertScheduledSelectionReady(selection);
+    return selection;
+  }
+
+  private async assertScheduledSelectionReady(
+    selection: ResolvedAgentModelSelection,
+  ): Promise<void> {
+    let readiness: ProviderReadiness | undefined;
+    try {
+      readiness = (await this.gateway.readiness()).find(
+        (candidate) => candidate.id === selection.providerId,
+      );
+    } catch {
+      throw scheduledSelectionTemporarilyUnavailable();
+    }
+    if (
+      !readiness?.ready ||
+      (readiness.models?.length && !readiness.models.includes(selection.model))
+    ) {
+      throw scheduledSelectionTemporarilyUnavailable();
+    }
+    try {
+      if (this.gateway.circuitSnapshot(selection.providerId).state === "open") {
+        throw scheduledSelectionTemporarilyUnavailable();
+      }
+    } catch (error) {
+      if (error instanceof ScheduledSelectionTemporarilyUnavailableError) {
+        throw error;
+      }
+      throw scheduledSelectionTemporarilyUnavailable();
+    }
+  }
+
   private async resolveAgentModelSelectionInternal(
     role: Role,
     context: DispatchSelectionContext,
@@ -577,10 +711,13 @@ export class AriRuntime {
       reasoningEffort: ReasoningEffort;
     },
     candidatePackageDigest?: string,
+    frozenBinding?: ScheduledAgentBinding,
   ): Promise<ResolvedAgentModelSelection | undefined> {
     const [registry, catalog, project] = await Promise.all([
       this.store.registrySnapshot(),
-      this.selectableModelCatalog(),
+      frozenBinding
+        ? this.modelCatalog(true)
+        : this.selectableModelCatalog(),
       context.projectId ? this.store.getProject(context.projectId) : Promise.resolve(undefined),
     ]);
     const projectPackagePin = project?.agentTemplateBinding?.rolePackages.find(
@@ -589,6 +726,15 @@ export class AriRuntime {
     const candidatesByRole = registry.agentDefinitions
       .filter((item) =>
         item.roles.includes(role) &&
+        (!frozenBinding || (
+          item.id === frozenBinding.agentDefinitionId &&
+          item.revision === frozenBinding.agentDefinitionRevision &&
+          item.enabled &&
+          !item.userDisabled &&
+          item.isCurrent &&
+          item.packageBinding?.packageId === frozenBinding.packageId &&
+          item.packageBinding.digestSha256 === frozenBinding.packageDigestSha256
+        )) &&
         (item.packageBinding || (item.enabled && !item.userDisabled && item.isCurrent)))
       .sort((left, right) =>
         Number(right.managedBy === "user") - Number(left.managedBy === "user") ||
@@ -597,9 +743,40 @@ export class AriRuntime {
         left.id.localeCompare(right.id));
     const packageCandidates = candidatesByRole.filter((item) => item.packageBinding);
     let eligiblePackageVersions = new Map<string, { requestedTools: string[] }>();
-    if (packageCandidates.length) {
+    if (frozenBinding) {
       try {
-        const client = createAgentHostClient();
+        const catalog = this.agentHostClient
+          ? (await this.agentHostClient.getAgentPackage(frozenBinding.packageId)).catalog
+          : undefined;
+        const version = catalog?.versions.find((item) =>
+          item.digestSha256 === frozenBinding.packageDigestSha256 &&
+          item.agentDefinitionId === frozenBinding.agentDefinitionId &&
+          item.agentDefinitionRevision === frozenBinding.agentDefinitionRevision
+        );
+        if (
+          catalog &&
+          catalog.catalogVersion === frozenBinding.packageCatalogVersion &&
+          version?.status === "published" &&
+          version.evaluation.status === "passed"
+        ) {
+          eligiblePackageVersions.set(
+            `${version.agentDefinitionId}:${version.agentDefinitionRevision}:${version.digestSha256}`,
+            { requestedTools: [...version.requestedTools] },
+          );
+        }
+      } catch (error) {
+        if (
+          error instanceof AgentHostClientError &&
+          (error.status === 404 || error.code === "not_found")
+        ) {
+          // The authoritative package no longer exists: permanent stale bind.
+        } else {
+          throw scheduledSelectionTemporarilyUnavailable();
+        }
+      }
+    } else if (packageCandidates.length) {
+      try {
+        const client = this.agentHostClient ?? createAgentHostClient();
         const catalogs = client ? (await client.listAgentPackages()).catalogs : [];
         eligiblePackageVersions = new Map(
           catalogs.flatMap((item) => {
@@ -624,7 +801,15 @@ export class AriRuntime {
       }
     }
     const agent = candidatesByRole.find((item) =>
-      candidatePackageDigest
+      frozenBinding
+        ? item.id === frozenBinding.agentDefinitionId &&
+          item.revision === frozenBinding.agentDefinitionRevision &&
+          item.packageBinding?.packageId === frozenBinding.packageId &&
+          item.packageBinding.digestSha256 === frozenBinding.packageDigestSha256 &&
+          eligiblePackageVersions.has(
+            `${item.id}:${item.revision}:${item.packageBinding.digestSha256}`,
+          )
+        : candidatePackageDigest
         ? item.packageBinding?.digestSha256 === candidatePackageDigest
         : projectPackagePin
           ? item.packageBinding?.packageId === projectPackagePin.packageId &&
@@ -644,7 +829,11 @@ export class AriRuntime {
       .filter((model) =>
         model.enabled &&
         !model.userDisabled &&
-        model.availability !== "unavailable" &&
+        (frozenBinding || model.availability !== "unavailable") &&
+        (!frozenBinding || (
+          model.id === frozenBinding.modelProfileId &&
+          model.revision === frozenBinding.modelProfileRevision
+        )) &&
         (!allowedModelIds.size || allowedModelIds.has(model.id)) &&
         (!agent.modelSelector.requiredCapabilities.length ||
           agent.modelSelector.requiredCapabilities.every((capability) => model.capabilities.includes(capability))) &&
@@ -661,8 +850,31 @@ export class AriRuntime {
         const owner = providerId ? catalog.find((item) => item.id === providerId) : undefined;
         const model = owner?.models.find((item) => item.id === profile.modelId);
         const descriptor = providerId ? descriptors.get(providerId) : undefined;
+        const ownerProfile = profile.providerConnectionId
+          ? registry.providerConnections.find((item) =>
+              item.id === profile.providerConnectionId)
+          : profile.runtimeProfileId
+            ? registry.runtimeProfiles.find((item) =>
+                item.id === profile.runtimeProfileId)
+            : undefined;
+        const exactOwner = !frozenBinding || Boolean(
+          ownerProfile &&
+          ownerProfile.id === frozenBinding.providerConnectionId &&
+          ownerProfile.revision === frozenBinding.providerConnectionRevision &&
+          ownerProfile.enabled &&
+          !ownerProfile.userDisabled &&
+          (profile.runtimeProfileId ?? undefined) ===
+            (frozenBinding.runtimeProfileId ?? undefined) &&
+          (frozenBinding.runtimeProfileId === undefined ||
+            registry.runtimeProfiles.some((item) =>
+              item.id === frozenBinding.runtimeProfileId &&
+              item.revision === frozenBinding.runtimeProfileRevision &&
+              item.enabled &&
+              !item.userDisabled &&
+              (frozenBinding || item.availability === "ready")))
+        );
         const needsJson = role === "planner" || role === "verifier";
-        return providerId && owner && model && descriptor &&
+        return providerId && owner && model && descriptor && exactOwner &&
           (!exactSelection ||
             (providerId === exactSelection.providerId && model.id === exactSelection.model)) &&
           descriptor.roles.has(role) &&
@@ -680,11 +892,15 @@ export class AriRuntime {
         left.profile.id.localeCompare(right.profile.id));
     const selected = candidates[0];
     if (!selected) return undefined;
-    const requestedReasoning = exactSelection?.reasoningEffort ?? agent.defaultReasoning;
+    const requestedReasoning =
+      frozenBinding?.reasoningEffort ?? exactSelection?.reasoningEffort ?? agent.defaultReasoning;
     const reasoningEffort = requestedReasoning === "auto" || selected.model.reasoningEfforts.includes(requestedReasoning)
       ? requestedReasoning
       : "auto";
-    if (exactSelection && reasoningEffort !== exactSelection.reasoningEffort) return undefined;
+    if (
+      (exactSelection && reasoningEffort !== exactSelection.reasoningEffort) ||
+      (frozenBinding && reasoningEffort !== frozenBinding.reasoningEffort)
+    ) return undefined;
     const runtimeExecution = workRuntimeSelection({
       registry,
       agent,
@@ -757,7 +973,7 @@ export class AriRuntime {
       managedToolIds: (packageVersion?.requestedTools ?? []).filter(
         (toolId) => toolId !== "web-search",
       ),
-      fallbackPolicy: agent.modelSelector.fallbackPolicy,
+      fallbackPolicy: frozenBinding ? "none" : agent.modelSelector.fallbackPolicy,
       permissionPolicyId: agent.permissionPolicyId,
       concurrency: agent.concurrency,
       timeoutMs: agent.timeoutMs,
@@ -1339,25 +1555,45 @@ export class AriRuntime {
   async cancelRun(runId: string): Promise<WorkRun> {
     const run = await this.store.getRun(runId);
     if (!run) throw new Error(`Work run '${runId}' was not found.`);
+    const scheduled = scheduledProjectionIdentity(run);
     if (
       run.status === "completed" ||
       run.status === "failed" ||
       run.status === "cancelled" ||
       run.status === "interrupted"
     ) {
+      if (run.status === "cancelled" && scheduled) {
+        await this.orchestrator.cancelDurableWork(runId);
+      }
       return run;
     }
-    await this.orchestrator.cancelDurableWork(runId);
+    const cancellationRequested = await this.store.updateRun(runId, {
+      cancelRequestedAt: new Date().toISOString(),
+    });
     const controller = this.controllers.get(runId);
     if (controller) {
-      await this.store.updateRun(runId, { cancelRequestedAt: new Date().toISOString() });
+      if (!scheduled) await this.orchestrator.cancelDurableWork(runId);
       controller.abort();
-      return (await this.store.getRun(runId)) ?? run;
+      return (await this.store.getRun(runId)) ?? cancellationRequested;
     }
+    if (scheduled) {
+      const finalized = await this.store.finalizeScheduledWorkProjection({
+        runId,
+        sourceJobId: scheduled.sourceJobId,
+        projectionHash: scheduled.projectionHash,
+        status: "cancelled",
+        error: "Cancelled by the user.",
+        ...(run.provider && run.model
+          ? { provider: run.provider, model: run.model }
+          : {}),
+      });
+      await this.orchestrator.cancelDurableWork(runId);
+      return finalized.run;
+    }
+    await this.orchestrator.cancelDurableWork(runId);
     const cancelled = await this.store.updateRun(runId, {
       status: "cancelled",
       error: "Cancelled by the user.",
-      cancelRequestedAt: new Date().toISOString(),
       completedAt: new Date().toISOString(),
     });
     await this.store.appendRunEvent({
@@ -1368,6 +1604,394 @@ export class AriRuntime {
     return cancelled;
   }
 
+  private async executeScheduledWork(
+    input: ScheduledExecutionHandlerInput,
+  ): Promise<void> {
+    const { execution } = input;
+    const coordinator = this.durableWorkCoordinator;
+    if (!coordinator?.validatePrecomposedRun) {
+      throw new Error("Scheduled Work durable validation is unavailable.");
+    }
+    let objective: string;
+    try {
+      objective = new TextDecoder("utf-8", { fatal: true })
+        .decode(input.requestBytes);
+      if (!objective.trim()) throw new Error("Scheduled request is empty.");
+      if (!assistantSchedulePolicySnapshotMatches(execution.composition)) {
+        throw new Error("Scheduled policy commitment mismatch.");
+      }
+      scheduledWorkBindings(execution.composition);
+    } catch (error) {
+      await coordinator.failRun(execution.runId, error);
+      return;
+    }
+
+    const plan = scheduledWorkPlan(
+      execution.composition,
+      `Scheduled Work ${execution.scheduleId}`,
+    );
+    const existing = await this.store.getRun(execution.runId);
+    if (existing) {
+      const storedTasks = await this.store.listRunTasks(execution.runId);
+      const replay = await this.store.beginScheduledWorkProjection({
+        runId: execution.runId,
+        sourceJobId: execution.sourceJobId,
+        scheduleId: execution.scheduleId,
+        scheduleVersion: execution.scheduleVersion,
+        projectId: execution.projectId,
+        threadId: execution.threadId,
+        request: {
+          content: objective,
+          sha256: execution.request.sha256,
+          byteCount: execution.request.byteCount,
+        },
+        composition: execution.composition,
+        scheduledFor: execution.scheduledFor,
+        composedAt: execution.composedAt,
+        plan,
+        tasks: replayScheduledProjectionTasks(
+          plan,
+          execution.composition,
+          storedTasks,
+        ),
+        executionSnapshot: existing.executionSnapshot,
+      });
+      if (!replay.replayed) {
+        throw new Error("Scheduled Work replay unexpectedly created a projection.");
+      }
+      if (isTerminalScheduledRun(replay.run.status)) {
+        await this.verifyScheduledTerminalProjection(
+          replay.run,
+          execution.sourceJobId,
+          replay.projectionHash,
+        );
+        await settleScheduledHostRun(coordinator, replay.run);
+        return;
+      }
+      // A durable projection without live process ownership crossed a crash or
+      // HMR boundary. Existing recovery semantics prohibit automatic replay.
+      await this.interruptScheduledProjection(
+        replay.run.id,
+        execution.sourceJobId,
+        replay.projectionHash,
+        coordinator,
+      );
+      return;
+    }
+
+    const [project, thread] = await Promise.all([
+      this.store.getProject(execution.projectId),
+      this.store.getThread(execution.threadId),
+    ]);
+    if (
+      !project ||
+      project.status !== "active" ||
+      !thread ||
+      thread.status !== "active" ||
+      thread.mode !== "work" ||
+      thread.projectId !== project.id
+    ) {
+      await coordinator.failRun(
+        execution.runId,
+        new Error("Scheduled Work project or thread is unavailable."),
+      );
+      return;
+    }
+
+    const bindings = scheduledWorkBindings(execution.composition);
+    try {
+      await coordinator.validatePrecomposedRun({
+        runId: execution.runId,
+        projectId: execution.projectId,
+        threadId: execution.threadId,
+        requestHash: execution.request.sha256,
+        policySnapshotHash: execution.composition.policySnapshotHash,
+        ...(execution.composition.budgetLimitMicrousd === undefined
+          ? {}
+          : {
+              budgetLimitMicrousd:
+                execution.composition.budgetLimitMicrousd,
+            }),
+        sensitivity: project.sensitivity,
+        plan,
+        proposedByAgentId: bindings.main.agentDefinitionId,
+      });
+    } catch (error) {
+      await coordinator.failRun(execution.runId, error);
+      return;
+    }
+
+    let selections: Map<string, ResolvedAgentModelSelection>;
+    try {
+      const checked = await Promise.all(
+        execution.composition.assignments.map(async (binding) => {
+          try {
+            return {
+              binding,
+              selection: await this.resolveScheduledAgentBinding(binding, {
+                mode: "work",
+                sensitivity: project.sensitivity,
+                projectId: project.id,
+              }),
+            } as const;
+          } catch (error) {
+            return { binding, error } as const;
+          }
+        }),
+      );
+      const stale = checked.find(
+        (result) => "error" in result &&
+          !(result.error instanceof ScheduledSelectionTemporarilyUnavailableError),
+      );
+      if (stale && "error" in stale) throw stale.error;
+      const unavailable = checked.find((result) =>
+        "error" in result &&
+        result.error instanceof ScheduledSelectionTemporarilyUnavailableError
+      );
+      if (unavailable && "error" in unavailable) throw unavailable.error;
+      selections = new Map(checked.map((result) => {
+        if (!("selection" in result)) {
+          throw scheduledSelectionTemporarilyUnavailable();
+        }
+        return [result.binding.role, result.selection!] as const;
+      }));
+    } catch (error) {
+      if (error instanceof ScheduledSelectionTemporarilyUnavailableError) {
+        throw error;
+      }
+      await coordinator.failRun(execution.runId, error);
+      return;
+    }
+    const mainSelection = selections.get("main");
+    const verifierSelection = selections.get("verifier");
+    if (!mainSelection || !verifierSelection) {
+      await coordinator.failRun(
+        execution.runId,
+        new Error("Scheduled Work frozen assignments are incomplete."),
+      );
+      return;
+    }
+    const taskSelections = new Map<string, ResolvedAgentModelSelection>();
+    for (const task of plan.tasks) {
+      const selection = selections.get(task.role);
+      if (!selection) {
+        await coordinator.failRun(
+          execution.runId,
+          new Error("Scheduled Work specialist assignment is unavailable."),
+        );
+        return;
+      }
+      taskSelections.set(task.id, selection);
+    }
+    const executionSnapshot = await this.store.resolveExecutionSnapshot({
+      role: "main",
+      sensitivity: project.sensitivity,
+      policy: execution.composition.routingPolicy,
+      requiredCapabilities: [],
+      requestedProviderId: mainSelection.providerId,
+      requestedModel: mainSelection.model,
+      requestedReasoning: mainSelection.reasoningEffort,
+      resolvedProviderId: mainSelection.providerId,
+      resolvedModel: mainSelection.model,
+      resolvedReasoning: mainSelection.reasoningEffort,
+      agentDefinitionId: mainSelection.agentDefinitionId,
+      agentDefinitionRevision: mainSelection.agentDefinitionRevision,
+      capturedAt: execution.composedAt,
+      toolGrant: mainSelection.toolAllowlist,
+    });
+    const projected = await this.store.beginScheduledWorkProjection({
+      runId: execution.runId,
+      sourceJobId: execution.sourceJobId,
+      scheduleId: execution.scheduleId,
+      scheduleVersion: execution.scheduleVersion,
+      projectId: execution.projectId,
+      threadId: execution.threadId,
+      request: {
+        content: objective,
+        sha256: execution.request.sha256,
+        byteCount: execution.request.byteCount,
+      },
+      composition: execution.composition,
+      scheduledFor: execution.scheduledFor,
+      composedAt: execution.composedAt,
+      plan,
+      tasks: plan.tasks.map((task) => {
+        const selection = taskSelections.get(task.id)!;
+        const binding = execution.composition.assignments.find(
+          (candidate) => candidate.role === task.role,
+        )!;
+        return {
+          id: durableTaskId(execution.runId, task.id),
+          planTaskId: task.id,
+          title: task.title,
+          description: task.description,
+          role: task.role,
+          dependsOn: task.dependsOn.map((dependency) =>
+            durableTaskId(execution.runId, dependency)),
+          agent: selection.agentDisplayName,
+          provider: selection.providerId,
+          model: selection.model,
+          binding,
+        };
+      }),
+      executionSnapshot,
+    });
+    if (projected.replayed) {
+      if (isTerminalScheduledRun(projected.run.status)) {
+        await this.verifyScheduledTerminalProjection(
+          projected.run,
+          execution.sourceJobId,
+          projected.projectionHash,
+        );
+        await settleScheduledHostRun(coordinator, projected.run);
+      } else {
+        await this.interruptScheduledProjection(
+          projected.run.id,
+          execution.sourceJobId,
+          projected.projectionHash,
+          coordinator,
+        );
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    const abort = () =>
+      controller.abort(WORK_EXECUTION_INTERRUPTED_ABORT_REASON);
+    input.signal.addEventListener("abort", abort, { once: true });
+    if (input.signal.aborted) {
+      controller.abort(WORK_EXECUTION_INTERRUPTED_ABORT_REASON);
+    }
+    this.controllers.set(execution.runId, controller);
+    const work = this.orchestrator.executePrecomposedScheduledWork({
+      run: projected.run,
+      sourceJobId: execution.sourceJobId,
+      projectionHash: projected.projectionHash,
+      storedTasks: projected.tasks,
+      taskAgentSelections: taskSelections,
+      verifierAgentSelection: verifierSelection,
+      mainAgentSelection: mainSelection,
+      policy: execution.composition.routingPolicy,
+      ...(execution.composition.budgetLimitMicrousd === undefined
+        ? {}
+        : {
+            budgetUsd:
+              execution.composition.budgetLimitMicrousd / 1_000_000,
+          }),
+      signal: controller.signal,
+    });
+    this.executions.set(execution.runId, work);
+    try {
+      await work;
+    } catch {
+      const current = await this.store.getRun(execution.runId);
+      if (current && isTerminalScheduledRun(current.status)) {
+        await this.verifyScheduledTerminalProjection(
+          current,
+          execution.sourceJobId,
+          projected.projectionHash,
+        );
+        await settleScheduledHostRun(coordinator, current);
+      } else {
+        await this.interruptScheduledProjection(
+          execution.runId,
+          execution.sourceJobId,
+          projected.projectionHash,
+          coordinator,
+        );
+      }
+      // Provider/Work failures are terminal delivery outcomes. Returning lets
+      // the exact queue attempt ack instead of invoking the Provider again.
+    } finally {
+      input.signal.removeEventListener("abort", abort);
+      if (this.controllers.get(execution.runId) === controller) {
+        this.controllers.delete(execution.runId);
+      }
+      if (this.executions.get(execution.runId) === work) {
+        this.executions.delete(execution.runId);
+      }
+    }
+  }
+
+  private async verifyScheduledTerminalProjection(
+    run: WorkRun,
+    sourceJobId: string,
+    projectionHash: string,
+  ): Promise<void> {
+    if (!isTerminalScheduledRun(run.status)) {
+      throw new StoreConflictError(
+        "Scheduled Work terminal verification requires a terminal Run.",
+      );
+    }
+    const terminalMarker = run.metadata?.scheduledWorkTerminal;
+    const restartRecovery = terminalMarker === undefined &&
+      (run.status === "cancelled" || run.status === "interrupted") &&
+      typeof run.metadata?.restartNormalizedAt === "string" &&
+      typeof run.metadata?.restartPreviousStatus === "string";
+    if (restartRecovery) return;
+    await this.store.finalizeScheduledWorkProjection({
+      runId: run.id,
+      sourceJobId,
+      projectionHash,
+      status: run.status,
+      ...(run.result === undefined ? {} : { result: run.result }),
+      ...(run.status === "completed"
+        ? {}
+        : { error: run.error ?? "Scheduled Work terminal error is missing." }),
+      ...(run.result === undefined ? {} : { assistantContent: run.result }),
+      ...(run.provider && run.model
+        ? { provider: run.provider, model: run.model }
+        : {}),
+      ...(run.metadata?.completionAssessment === undefined
+        ? {}
+        : { completionAssessment: run.metadata.completionAssessment }),
+    });
+  }
+
+  private async interruptScheduledProjection(
+    runId: string,
+    sourceJobId: string,
+    projectionHash: string,
+    coordinator: DurableWorkCoordinator,
+  ): Promise<void> {
+    const run = await this.store.getRun(runId);
+    if (run && !isTerminalScheduledRun(run.status)) {
+      const cancellationWon = Boolean(run.cancelRequestedAt);
+      const finalized = await this.store.finalizeScheduledWorkProjection({
+        runId,
+        sourceJobId,
+        projectionHash,
+        status: cancellationWon ? "cancelled" : "interrupted",
+        error: cancellationWon
+          ? "Cancelled by the user."
+          : "Scheduled Work execution ownership was interrupted.",
+        ...(run.provider && run.model
+          ? { provider: run.provider, model: run.model }
+          : {}),
+      });
+      await settleScheduledHostRun(coordinator, finalized.run);
+      return;
+    }
+    if (run) {
+      await this.verifyScheduledTerminalProjection(
+        run,
+        sourceJobId,
+        projectionHash,
+      );
+      await settleScheduledHostRun(coordinator, run);
+      return;
+    }
+    try {
+      await coordinator.failRun(
+        runId,
+        new Error("Scheduled Work execution was interrupted."),
+      );
+    } catch (error) {
+      const state = await coordinator.durableRunState?.(runId);
+      if (!scheduledHostStateMatches("interrupted", state)) throw error;
+    }
+  }
+
   private async initializeOnce(): Promise<void> {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
@@ -1375,6 +1999,7 @@ export class AriRuntime {
     await this.store.purgeExpiredTemporaryThreads();
     await this.syncRegisteredProviders();
     this.scheduleRuntimeCancellationRecovery(true);
+    this.scheduledExecutionWorker?.start();
   }
 
   private resolveRuntimeChatCancellationClient():
@@ -1516,6 +2141,108 @@ function allowsSensitivity(maximum: Sensitivity, requested: Sensitivity): boolea
     confidential: 2,
   };
   return rank[requested] <= rank[maximum];
+}
+
+function replayScheduledProjectionTasks(
+  plan: WorkPlan,
+  composition: AssistantScheduleComposition,
+  storedTasks: readonly RunTask[],
+): ScheduledWorkProjectionTaskInput[] {
+  return plan.tasks.map((planTask) => {
+    const stored = storedTasks.find(
+      (task) => task.metadata?.planTaskId === planTask.id,
+    );
+    const binding = composition.assignments.find(
+      (candidate) => candidate.role === planTask.role,
+    );
+    if (
+      !stored ||
+      !binding ||
+      !stored.agent ||
+      !stored.provider ||
+      !stored.model
+    ) {
+      throw new StoreConflictError(
+        "Scheduled Work replay task provenance is incomplete.",
+      );
+    }
+    return {
+      id: stored.id,
+      planTaskId: planTask.id,
+      title: stored.title,
+      description: stored.description,
+      role: stored.role,
+      dependsOn: [...stored.dependsOn],
+      agent: stored.agent,
+      provider: stored.provider,
+      model: stored.model,
+      binding,
+    };
+  });
+}
+
+function isTerminalScheduledRun(
+  status: WorkRun["status"],
+): status is ScheduledWorkTerminalStatus {
+  return status === "completed" || status === "failed" ||
+    status === "cancelled" || status === "interrupted";
+}
+
+function scheduledProjectionIdentity(
+  run: WorkRun,
+): { sourceJobId: string; projectionHash: string } | undefined {
+  const value = run.metadata?.scheduledWorkProjection;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  return typeof record.sourceJobId === "string" &&
+      typeof record.projectionHash === "string" &&
+      /^[a-f0-9]{64}$/u.test(record.projectionHash)
+    ? {
+        sourceJobId: record.sourceJobId,
+        projectionHash: record.projectionHash,
+      }
+    : undefined;
+}
+
+async function settleScheduledHostRun(
+  coordinator: DurableWorkCoordinator,
+  run: WorkRun,
+): Promise<void> {
+  if (run.status === "completed" && !run.result?.trim()) {
+    throw new Error("Completed scheduled Work has no durable result.");
+  }
+  try {
+    if (run.status === "completed") {
+      await coordinator.completeRun(run.id, run.result!);
+      return;
+    }
+    if (run.status === "cancelled") {
+      await coordinator.cancelRun(run.id);
+      return;
+    }
+    await coordinator.failRun(
+      run.id,
+      new Error("Scheduled Work execution is terminal."),
+    );
+  } catch (error) {
+    const state = await coordinator.durableRunState?.(run.id);
+    if (!scheduledHostStateMatches(run.status, state)) throw error;
+  }
+}
+
+function scheduledHostStateMatches(
+  webStatus: WorkRun["status"],
+  hostState: string | undefined,
+): boolean {
+  if (webStatus === "completed") return hostState === "completed";
+  if (webStatus === "cancelled") return hostState === "cancelled";
+  if (webStatus === "failed") return hostState === "failed";
+  if (webStatus === "interrupted") {
+    return hostState === "failed" || hostState === "interrupted";
+  }
+  return false;
 }
 
 function delay(milliseconds: number) {
@@ -1851,6 +2578,50 @@ function isRuntimeRole(value: string): value is Role {
   return value === "main" || value === "planner" || value === "researcher" ||
     value === "coder" || value === "analyst" || value === "verifier" ||
     value === "synthesizer";
+}
+
+function scheduledExecutionRole(value: string): Role | undefined {
+  return value === "main" || value === "researcher" || value === "coder" ||
+      value === "analyst" || value === "verifier"
+    ? value
+    : undefined;
+}
+
+function scheduledBindingMatchesSelection(
+  binding: ScheduledAgentBinding,
+  selection: ResolvedAgentModelSelection,
+): boolean {
+  return selection.agentDefinitionId === binding.agentDefinitionId &&
+    selection.agentDefinitionRevision === binding.agentDefinitionRevision &&
+    selection.packageBinding?.packageId === binding.packageId &&
+    selection.packageBinding.digestSha256 === binding.packageDigestSha256 &&
+    selection.ownerProfileId === binding.providerConnectionId &&
+    selection.ownerProfileRevision === binding.providerConnectionRevision &&
+    selection.modelProfileId === binding.modelProfileId &&
+    selection.modelProfileRevision === binding.modelProfileRevision &&
+    selection.runtimeProfileId === binding.runtimeProfileId &&
+    selection.runtimeProfileRevision === binding.runtimeProfileRevision &&
+    selection.reasoningEffort === binding.reasoningEffort &&
+    selection.permissionPolicyId === binding.permissionPolicyId &&
+    selection.fallbackPolicy === "none";
+}
+
+function scheduledSelectionStale(): StoreConflictError {
+  return new StoreConflictError(
+    "Scheduled Work Agent selection is stale or unavailable.",
+  );
+}
+
+class ScheduledSelectionTemporarilyUnavailableError extends Error {
+  constructor() {
+    super("Scheduled Work Agent runtime is temporarily unavailable.");
+    this.name = "ScheduledSelectionTemporarilyUnavailableError";
+  }
+}
+
+function scheduledSelectionTemporarilyUnavailable():
+  ScheduledSelectionTemporarilyUnavailableError {
+  return new ScheduledSelectionTemporarilyUnavailableError();
 }
 
 function isLoopbackBaseUrl(value: string | undefined): boolean {

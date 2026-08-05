@@ -131,7 +131,9 @@ export class ScheduledExecutionWorker {
     if (this.stopped || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.runOnce().finally(() => this.schedule(this.pollIntervalMs));
+      void this.runOnce()
+        .catch(() => undefined)
+        .finally(() => this.schedule(this.pollIntervalMs));
     }, delayMs);
     this.timer.unref();
   }
