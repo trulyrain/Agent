@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 
 import { canonicalJson, sha256 } from "./canonical";
@@ -349,6 +350,7 @@ export class AgentHostService {
   private lostLeaseEpoch?: number;
   private tickPromise?: Promise<void>;
   private schedulerLifecycleTail: Promise<void> = Promise.resolve();
+  private nextAssistantScheduleRequestSweepAtMs = 0;
   private stopping = false;
 
   constructor(
@@ -452,9 +454,22 @@ export class AgentHostService {
     this.assistantSchedules = new AssistantScheduleJournal(database);
     this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
     this.assistantNotifications = new AssistantNotificationJournal(database);
-    this.assistantScheduleRequests = options.assistantScheduleRequestDirectory
-      ? new AssistantScheduleRequestStore(options.assistantScheduleRequestDirectory)
-      : undefined;
+    if (options.assistantScheduleRequestDirectory) {
+      const namespaceId = database.assistantScheduleRequestNamespaceId();
+      this.assistantScheduleRequests = new AssistantScheduleRequestStore(
+        path.join(
+          options.assistantScheduleRequestDirectory,
+          "databases",
+          namespaceId,
+        ),
+        undefined,
+        undefined,
+        {
+          ownerId: namespaceId,
+          legacyRoot: options.assistantScheduleRequestDirectory,
+        },
+      );
+    }
     this.runtime = new RuntimeSessionRuntime({
       database,
       hostId: this.hostId,
@@ -475,6 +490,7 @@ export class AgentHostService {
     this.orchestration.recover(this.startedAt);
     this.managedTools.recover(this.startedAt);
     this.managedBrowser.recover(this.startedAt);
+    await this.sweepAssistantScheduleRequests(true);
     this.database.registerHost(this.hostId, this.processId, this.startedAt);
     const lease = this.database.acquireLease(
       this.leaseName,
@@ -860,14 +876,30 @@ export class AgentHostService {
         const input = assistantScheduleCreateRpcParamsSchema.parse(
           request.params,
         );
-        if (!this.assistantSchedules.get(input.scheduleId)) {
-          await this.verifyAssistantScheduleRequest(input.request);
-        }
-        const result = this.assistantSchedules.create({
-          ...input,
-          idempotencyKey: requiredIdempotencyKey(request),
-          timestamp: new Date(this.now()).toISOString(),
+        const idempotencyKey = requiredIdempotencyKey(request);
+        const replay = this.assistantSchedules.replayMutation({
+          action: "created",
+          idempotencyKey,
+          scheduleId: input.scheduleId,
+          operationIntentHash: input.operationIntentHash,
         });
+        if (replay.found) {
+          return assistantScheduleMutationResultSchema.parse({
+            schedule: scheduleReadModel(replay.schedule),
+            replayed: true,
+          });
+        }
+        if (!input.requestStageId) throw scheduleRequestStageRequired();
+        const { requestStageId, ...mutation } = input;
+        const result = await this.withVerifiedAssistantScheduleRequestStage(
+          requestStageId,
+          input.request,
+          () => this.assistantSchedules.create({
+            ...mutation,
+            idempotencyKey,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
+        );
         return assistantScheduleMutationResultSchema.parse({
           schedule: scheduleReadModel(result.schedule),
           replayed: result.replayed,
@@ -877,18 +909,38 @@ export class AgentHostService {
         const input = assistantScheduleUpdateRpcParamsSchema.parse(
           request.params,
         );
-        if (
-          input.request &&
-          this.assistantSchedules.get(input.scheduleId)?.version ===
-            input.expectedVersion
-        ) {
-          await this.verifyAssistantScheduleRequest(input.request);
+        const idempotencyKey = requiredIdempotencyKey(request);
+        const replay = this.assistantSchedules.replayMutation({
+          action: "updated",
+          idempotencyKey,
+          scheduleId: input.scheduleId,
+          expectedVersion: input.expectedVersion,
+          operationIntentHash: input.operationIntentHash,
+        });
+        if (replay.found) {
+          return assistantScheduleMutationResultSchema.parse({
+            schedule: scheduleReadModel(replay.schedule),
+            replayed: true,
+          });
         }
-        const result = this.assistantSchedules.update({
-          ...input,
-          idempotencyKey: requiredIdempotencyKey(request),
+        const current = this.assistantSchedules.get(input.scheduleId);
+        const { requestStageId, ...mutation } = input;
+        const perform = () => this.assistantSchedules.update({
+          ...mutation,
+          idempotencyKey,
           timestamp: new Date(this.now()).toISOString(),
         });
+        let result;
+        if (input.request && current?.version === input.expectedVersion) {
+          if (!requestStageId) throw scheduleRequestStageRequired();
+          result = await this.withVerifiedAssistantScheduleRequestStage(
+            requestStageId,
+            input.request,
+            perform,
+          );
+        } else {
+          result = perform();
+        }
         return assistantScheduleMutationResultSchema.parse({
           schedule: scheduleReadModel(result.schedule),
           replayed: result.replayed,
@@ -1730,7 +1782,9 @@ export class AgentHostService {
   async stageAssistantScheduleRequest(bytes: Uint8Array) {
     const requestStore = this.requiredAssistantScheduleRequestStore();
     try {
-      return { request: await requestStore.put(bytes) };
+      const staged = await requestStore.stage(bytes, this.now());
+      await this.sweepAssistantScheduleRequests(true);
+      return staged;
     } catch (error) {
       throw new AgentHostError(
         "schedule_request_stage_failed",
@@ -1741,28 +1795,51 @@ export class AgentHostService {
     }
   }
 
-  private async verifyAssistantScheduleRequest(input: {
-    blobRef: string;
-    sha256: string;
-    byteCount: number;
-  }): Promise<void> {
+  private async withVerifiedAssistantScheduleRequestStage<T>(
+    stageId: string,
+    request: { blobRef: string; sha256: string; byteCount: number },
+    operation: () => T | Promise<T>,
+  ): Promise<T> {
     const requestStore = this.requiredAssistantScheduleRequestStore();
-    let bytes: Buffer | undefined;
     try {
-      bytes = await requestStore.get(
-        input.blobRef,
-        input.sha256,
-        input.byteCount,
+      return await requestStore.withVerifiedStageLease(
+        stageId,
+        request,
+        this.now(),
+        operation,
       );
     } catch (error) {
+      if (error instanceof AgentHostError) throw error;
       throw new AgentHostError(
-        "schedule_request_invalid",
-        "The assistant schedule request is missing or failed integrity verification.",
+        "schedule_request_stage_invalid",
+        "The assistant schedule request stage is missing, expired, or invalid.",
         409,
         { cause: error },
       );
-    } finally {
-      bytes?.fill(0);
+    }
+  }
+
+  private async sweepAssistantScheduleRequests(force = false): Promise<void> {
+    if (!this.assistantScheduleRequests) return;
+    const nowMs = this.now();
+    if (!force && nowMs < this.nextAssistantScheduleRequestSweepAtMs) return;
+    this.nextAssistantScheduleRequestSweepAtMs = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      nowMs + 15 * 60 * 1_000,
+    );
+    try {
+      await this.assistantScheduleRequests.sweep(
+        nowMs,
+        () => this.database.assistantScheduleRequestBlobReferences(),
+      );
+    } catch (error) {
+      if (error instanceof AgentHostError) throw error;
+      throw new AgentHostError(
+        "schedule_request_gc_failed",
+        "The assistant schedule request retention boundary failed closed.",
+        503,
+        { cause: error },
+      );
     }
   }
 
@@ -2001,6 +2078,7 @@ export class AgentHostService {
       nowMs: now,
     });
     this.dispatchDueSchedules(currentEpoch, now);
+    await this.sweepAssistantScheduleRequests();
   }
 
   private dispatchDueSchedules(epoch: number, nowMs: number): void {
@@ -2181,6 +2259,14 @@ function scheduledExecutionProvenanceError() {
   return new AgentHostError(
     "schedule_execution_not_terminal",
     "The scheduled Work execution provenance is not sealed or terminal.",
+    409,
+  );
+}
+
+function scheduleRequestStageRequired() {
+  return new AgentHostError(
+    "schedule_request_stage_required",
+    "A fresh assistant schedule request stage lease is required.",
     409,
   );
 }

@@ -169,6 +169,7 @@ export async function POST(request: Request) {
       projectId: input.projectId,
       threadId: input.threadId,
       request: staged.request,
+      requestStageId: staged.stageId,
       composition,
       trigger: input.trigger,
       misfirePolicy: input.misfirePolicy,

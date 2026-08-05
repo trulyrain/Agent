@@ -87,6 +87,10 @@ const MAX_RUNTIME_PERSISTED_FINAL_RESPONSE_JSON_BYTES =
 const MAX_RUNTIME_PERSISTED_USAGE_JSON_BYTES = 4 * 1024;
 const MAX_RUNTIME_PERSISTED_FAILURE_DETAIL_BYTES = 2_000;
 const MAX_JAVASCRIPT_DATE_MS = 8_640_000_000_000_000;
+const ASSISTANT_SCHEDULE_REQUEST_BLOB_REFERENCE =
+  /^blobs\/sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u;
+const ASSISTANT_SCHEDULE_REQUEST_DIGEST = /^[a-f0-9]{64}$/u;
+const MAX_ASSISTANT_SCHEDULE_REQUEST_BYTES = 1_048_576;
 const LEGACY_COORDINATED_TARGET_SCHEMA_VERSION = 4 as const;
 
 const REQUIRED_SCHEMA_FOUR_OBJECTS = [
@@ -1615,6 +1619,19 @@ export class AgentHostDatabase {
 
   journalMode(): string {
     return String(this.database.pragma("journal_mode", { simple: true }));
+  }
+
+  /**
+   * Stable, non-secret namespace for sidecar bytes owned by this DB path.
+   * The database's online-writer lease is the cross-process writer fence for
+   * every sidecar rooted under this namespace.
+   */
+  assistantScheduleRequestNamespaceId(): string {
+    const canonical = canonicalDatabasePath(path.resolve(this.filePath));
+    const normalized = process.platform === "win32"
+      ? canonical.toLocaleLowerCase("en-US")
+      : canonical;
+    return sha256(`ari:assistant-schedule-request-store:v1\0${normalized}`);
   }
 
   runtimeControllerJournalV5(): RuntimeControllerJournalV5 {
@@ -5039,6 +5056,72 @@ export class AgentHostDatabase {
         createdAt: row.schedule_created_at,
       };
     });
+  }
+
+  /**
+   * Exact durable references that protect Schedule request blobs from GC.
+   * Command replay results are intentionally excluded: they retain immutable
+   * request metadata for integrity, but never read historical request bytes.
+   */
+  assistantScheduleRequestBlobReferences(): ReadonlySet<string> {
+    const rows = this.database
+      .prepare(
+        `SELECT 'aggregate' AS source, payload_json
+         FROM aggregate_states
+         WHERE aggregate_type = 'assistant-schedule'
+         UNION ALL
+         SELECT 'job' AS source, payload_json
+         FROM queue_jobs
+         WHERE job_type IN (
+           'assistant.schedule.dispatch',
+           'assistant.schedule.execute'
+         )
+           AND state IN ('queued', 'running')`,
+      )
+      .all() as Array<{ source: "aggregate" | "job"; payload_json: string }>;
+    const references = new Set<string>();
+    for (const row of rows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch (error) {
+        throw new AgentHostIntegrityError(
+          `An assistant schedule ${row.source} request reference is invalid.`,
+          { cause: error },
+        );
+      }
+      const request = typeof payload === "object" && payload !== null
+        ? (payload as { request?: unknown }).request
+        : undefined;
+      const blobRef = typeof request === "object" && request !== null
+        ? (request as { blobRef?: unknown }).blobRef
+        : undefined;
+      const digest = typeof request === "object" && request !== null
+        ? (request as { sha256?: unknown }).sha256
+        : undefined;
+      const byteCount = typeof request === "object" && request !== null
+        ? (request as { byteCount?: unknown }).byteCount
+        : undefined;
+      if (
+        typeof blobRef !== "string" ||
+        !ASSISTANT_SCHEDULE_REQUEST_BLOB_REFERENCE.test(blobRef) ||
+        typeof digest !== "string" ||
+        !ASSISTANT_SCHEDULE_REQUEST_DIGEST.test(digest) ||
+        blobRef.slice(-64) !== digest ||
+        blobRef.slice("blobs/sha256/".length, "blobs/sha256/".length + 2) !==
+          digest.slice(0, 2) ||
+        typeof byteCount !== "number" ||
+        !Number.isSafeInteger(byteCount) ||
+        byteCount < 1 ||
+        byteCount > MAX_ASSISTANT_SCHEDULE_REQUEST_BYTES
+      ) {
+        throw new AgentHostIntegrityError(
+          `An assistant schedule ${row.source} request reference is invalid.`,
+        );
+      }
+      references.add(blobRef);
+    }
+    return references;
   }
 
   listAssistantScheduleHistory(input: {

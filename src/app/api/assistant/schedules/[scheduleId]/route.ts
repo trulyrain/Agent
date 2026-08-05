@@ -134,6 +134,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       expectedVersion: input.expectedVersion,
       displayName: input.displayName ?? existing.schedule.displayName,
       ...(staged ? { request: staged.request } : {}),
+      ...(staged ? { requestStageId: staged.stageId } : {}),
       ...(composition ? { composition } : {}),
       trigger: input.trigger ?? existing.schedule.trigger,
       misfirePolicy:

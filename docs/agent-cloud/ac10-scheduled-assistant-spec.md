@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core와 AC-10F notification Web·Schedule read model·paused-first mutation slice 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·staging GC·Project/Thread lifecycle guard·승인 알림·native/closed-page delivery·운영 결합 canary·AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation과 AC-10G-1 request stage lease/reference-aware GC·임시/만료 예정 Thread 사전 차단 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·durable Project/Thread lifecycle fence·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -229,12 +229,36 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   입력 초안을 유지하고 authoritative state를 다시 읽으며, 보관·Project 이동으로
   현재 filter에서 사라진 항목은 선택과 focus를 안전하게 회수한다.
 
+### AC-10G-1 request staging retention과 scope preflight
+
+- request sidecar root는 canonical Agent Host DB path의 SHA-256 namespace인
+  `databases/<namespace>` 아래에 두고 `owner.json`으로 DB owner를 고정한다. 서로 다른
+  DB는 같은 상위 storage directory를 사용해도 blob·lease·GC 경계를 공유하지 않는다.
+- private binary staging은 content-addressed request와 함께 opaque stage ID, 생성 시각과
+  15분 만료시각을 durable lease metadata로 기록한다. create와 지시 교체 update는 exact
+  stage ID, owner, blob reference/hash/count, UTF-8 integrity를 다시 검증하고 같은 in-process 및
+  cross-process operation lock을 durable Host mutation 성공까지 유지한다. 성공 뒤에만 lease를
+  소비하며 실패는 exact retry를 위해 만료 전 lease를 남긴다. 이미 완료된 operation replay는
+  새 lease나 staging을 요구하지 않는다.
+- sweep은 Host 시작 시, staging 직후와 heartbeat에서 최대 15분 간격으로 실행한다. active
+  stage lease, 모든 `assistant-schedule` aggregate, `queued|running` 상태의
+  `assistant.schedule.dispatch|assistant.schedule.execute` job이 참조하는 blob을 보호한다.
+  lease 만료와 별도로 1시간 orphan grace를 지난 미참조 blob·write temporary file만 삭제한다.
+  참조 snapshot은 operation lock 안에서 새로 읽어 mutation/GC race를 막는다.
+- GC는 owner와 blob/lease tree 전체의 파일명·크기·hash·real path를 삭제 전에 검증한다.
+  unknown entry, 손상 metadata, symlink/junction 또는 namespace escape가 하나라도 있으면
+  아무것도 삭제하지 않고 `schedule_request_gc_failed`로 fail closed한다.
+- pre-namespace legacy root는 현재 DB aggregate/job이 참조하는 blob만 hash·size·strict UTF-8
+  검증 후 새 namespace로 복사한다. legacy 미참조 bytes는 자동 이관·삭제하지 않는다.
+- 서버 Registry composition capture는 `temporary=true`이거나 `expiresAt`이 남아 있는 Thread를
+  신규 Schedule 및 지시 교체에 사용하지 않는다. 이는 capture-time preflight이며 기존
+  Schedule과 이후 Project/Thread archive·이동·삭제를 원자적으로 막는 lifecycle fence는 아니다.
+
 ## 아직 활성화하지 않는 기능
 
 - save 전 서버가 계산한 trigger/next occurrence preview
 - 민감 정보를 제외한 Agent/model/revision 구성 요약과 명시적 rebind
 - 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
-- mutation 전 staging 후 참조되지 않은 request blob의 retention/GC 또는 stage lease/finalize
 - Ari JSON Project/Thread archive·이동·삭제와 Host Schedule 의존성을 원자적으로
   제어하는 lifecycle guard
 - native OS toast, closed-page push와 approval-required 생성 경로
@@ -242,6 +266,8 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
   → ack를 한 번에 검증하는 결합 canary
 - `public`/`confidential` Project sensitivity snapshot과 migration
+- cross-process stale lock의 PID reuse 오인으로 인한 가용성 저하 방지, crash 뒤 metadata
+  temporary hardlink 정리 강화, DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차
 
 따라서 Web control을 노출한 것은 loopback 기준선 사용을 의미할 뿐이다. Demo
 Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검증됐다고 표시하지 않는다.
@@ -361,21 +387,42 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
 - UI는 paused-first create/edit, state-correct activate(재개)/pause/archive, 확인·dirty-discard,
   `aria-describedby` validation, 409 초안 보존/authoritative refetch를 제공한다.
 - focused Host/API/UI 검증 6 files / 73 tests와 Playwright desktop/768px/360px
-  9 cases가 통과했다. 현재 통합 기준선도 `npm run check`에서 secret scan, typecheck,
+  9 cases가 통과했다. AC-10F 당시 통합 기준선도 `npm run check`에서 secret scan, typecheck,
   Agent Host build, 전체 lint, Vitest 218 files / 1,493 tests, production build와 Host restart
   recovery를 통과했다. 서버 trigger preview, 안전한 Agent/model 요약, rebind,
-  resume 전용 이력, staging GC, Project/Thread lifecycle guard와 실제 Provider 운영
+  resume 전용 이력, durable Project/Thread lifecycle fence와 실제 Provider 운영
   결합 canary가 없으므로 AC10-08/09 전체 완료 증거가 아니다.
+
+## AC-10G-1 request retention evidence
+
+- restart 뒤에도 같은 stage lease를 검증하고 mutation 성공 뒤에만 소비하며, 실패 뒤 exact
+  retry와 exact expiry boundary를 검증했다.
+- active lease, 동일 blob을 공유하는 lease와 live Schedule reference, queued/running
+  dispatch·execution job reference는 GC에서 보호하고, expired lease·1시간 grace를 지난
+  미참조 blob·temporary file만 제거함을 검증했다.
+- lease 검증부터 durable mutation까지 GC를 직렬화하고 lock 내부에서 DB reference를 다시
+  읽어 stale snapshot 삭제가 없음을 검증했다. 서로 다른 DB namespace/owner 거절, live
+  instance 직렬화, dead-process lock recovery와 restart sweep도 검증했다.
+- unknown entry, 변조 lease, symlink/junction과 legacy blob 변조는 삭제 전에 fail closed하고,
+  legacy root에서 DB-referenced blob만 새 namespace로 이관함을 검증했다.
+- temporary 또는 expiresAt Thread의 composition capture는 Schedule staging 전에 `409`로
+  거절한다. focused 회귀 7 files / 88 tests와 전체 `npm run check`의 secret scan, typecheck,
+  Agent Host build, 전체 lint, Vitest 218 files / 1,505 tests, production build와 Host restart
+  recovery가 통과했다.
+- PID reuse 가용성, crash 뒤 operation-lock publish temporary hardlink 잔존, DB 이동·동일 경로 교체
+  procedure는 비차단 P2다. durable Project/Thread lifecycle fence, preview/summary/rebind/resume
+  history와 실제 Provider 운영 결합 canary도 이 slice의 완료 증거가 아니다.
 
 ## Rollback
 
-AC-10A~E와 AC-10F notification/Schedule read model/mutation Web slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~E, AC-10F notification/Schedule read model/mutation Web과 AC-10G-1 retention slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
 `assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지
 않는다. AC-10E 코드를 rollback하면 notification aggregate/outbox와 browser/desktop job은
 삭제하거나 성공으로 위장하지 않고 inert durable record로 남겨야 한다.
 mutation rollback은 이미 생성된 Schedule aggregate/history를 삭제하지 않고 read-only로
-남겨야 한다. 이미 staging된 미참조 blob은 GC 정책이 없으므로 rollback이 자동
-삭제하지 않으며, 운영 전 보존 상한·참조 스캔·삭제 감사 계획을 AC-10G에서
-고정해야 한다.
+남겨야 한다. AC-10G-1 rollback도 DB namespace의 blob·lease를 삭제하거나 이전 shared root로
+자동 회귀하지 않는다. 구 코드로 돌아가야 한다면 namespaced sidecar를 이해하는 compatibility
+adapter 또는 검증된 backup restore가 먼저 필요하다. DB 이동·동일 경로 교체의 namespace
+이관/복원 절차가 고정되기 전에는 sidecar directory를 수동 이동·병합하지 않는다.

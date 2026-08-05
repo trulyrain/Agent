@@ -198,6 +198,52 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       specialistRoles: ["researcher"],
     }, dependencies("internal"))).rejects.toThrow(/패키지/iu);
   });
+
+  it.each([
+    {
+      label: "temporary",
+      thread: { temporary: true },
+    },
+    {
+      label: "expiry-bearing",
+      thread: {
+        temporary: false,
+        expiresAt: "2026-08-06T00:00:00.000Z",
+      },
+    },
+  ])("rejects a $label Work thread before Agent/package resolution", async ({ thread }) => {
+    const resolveAgentModelSelection = vi.fn(async (role: Role) =>
+      selection(role));
+    const getAgentPackage = vi.fn();
+    await expect(captureAssistantScheduleComposition({
+      operationId,
+      projectId,
+      threadId,
+      specialistRoles: ["researcher"],
+    }, {
+      runtime: {
+        store: {
+          getProject: vi.fn(async () => ({
+            id: projectId,
+            status: "active",
+            sensitivity: "internal",
+          })),
+          getThread: vi.fn(async () => ({
+            id: threadId,
+            projectId,
+            status: "active",
+            mode: "work",
+            ...thread,
+          })),
+        },
+        resolveAgentModelSelection,
+      } as never,
+      client: { getAgentPackage } as never,
+      now: () => "2026-08-05T00:00:00.000Z",
+    })).rejects.toThrow(/임시|만료/iu);
+    expect(resolveAgentModelSelection).not.toHaveBeenCalled();
+    expect(getAgentPackage).not.toHaveBeenCalled();
+  });
 });
 
 function selection(role: Role): ResolvedAgentModelSelection {

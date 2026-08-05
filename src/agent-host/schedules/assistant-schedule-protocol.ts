@@ -309,6 +309,7 @@ export const assistantScheduleCreateRpcParamsSchema =
   assistantScheduleCreateParamsSchema.omit({ timestamp: true }).extend({
     operationIntentHash: digestSchema,
     threadId: z.string().uuid(),
+    requestStageId: idSchema.optional(),
   }).strict();
 
 export type AssistantScheduleCreateRpcParams = z.infer<
@@ -326,6 +327,7 @@ export const assistantScheduleUpdateRpcParamsSchema =
     composition: assistantScheduleCompositionSchema.optional(),
     trigger: assistantScheduleTriggerSchema.optional(),
     misfirePolicy: z.enum(["skip", "run-once"]).optional(),
+    requestStageId: idSchema.optional(),
   }).strict().superRefine((value, context) => {
     if (
       value.displayName === undefined &&
@@ -337,6 +339,12 @@ export const assistantScheduleUpdateRpcParamsSchema =
       context.addIssue({
         code: "custom",
         message: "A schedule update must change at least one mutable field.",
+      });
+    }
+    if (value.requestStageId !== undefined && value.request === undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "A schedule request stage ID requires replacement request metadata.",
       });
     }
   });
@@ -442,6 +450,8 @@ export const ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES = 1_048_576 as const;
 
 export const assistantScheduleRequestStageResultSchema = z.object({
   request: assistantScheduleRequestSchema,
+  stageId: idSchema,
+  expiresAt: timestampSchema,
 }).strict();
 
 export type AssistantScheduleRequestStageResult = z.infer<

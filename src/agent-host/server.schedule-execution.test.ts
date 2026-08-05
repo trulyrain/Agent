@@ -273,7 +273,13 @@ async function hostFixture() {
   roots.push(root);
   const database = new AgentHostDatabase(path.join(root, "host.sqlite"));
   const requestDirectory = path.join(root, "assistant-schedules");
-  const requestStore = new AssistantScheduleRequestStore(requestDirectory);
+  const namespaceId = database.assistantScheduleRequestNamespaceId();
+  const requestStore = new AssistantScheduleRequestStore(
+    path.join(requestDirectory, "databases", namespaceId),
+    undefined,
+    undefined,
+    { ownerId: namespaceId, legacyRoot: requestDirectory },
+  );
   const token = "s".repeat(48);
   const server = new AgentHostServer({
     database,

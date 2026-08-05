@@ -1,5 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -50,6 +49,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         projectId: PROJECT_ID,
         threadId: THREAD_ID,
         request: staged.request,
+        requestStageId: staged.stageId,
         composition: composition("2026-08-05T12:00:00.000Z"),
         trigger: {
           kind: "once" as const,
@@ -57,6 +57,16 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         },
         misfirePolicy: "skip" as const,
       };
+      await expect(fixture.client.createAssistantSchedule({
+        ...createInput,
+        idempotencyKey: "schedule:create:missing-stage",
+        operationIntentHash: "f".repeat(64),
+        scheduleId: "schedule:missing-stage",
+        requestStageId: undefined,
+      })).rejects.toMatchObject({
+        code: "schedule_request_stage_required",
+        status: 409,
+      });
       await expect(fixture.client.createAssistantSchedule({
         ...createInput,
         idempotencyKey: "schedule:create:invalid-policy",
@@ -81,6 +91,11 @@ describe("AC-10F Schedule mutation Host boundary", () => {
       expect(JSON.stringify(created)).not.toMatch(
         /(?:blobRef|sha256|provider:codex|package:main)/u,
       );
+      await expect(access(path.join(
+        fixture.requestDirectory,
+        "leases",
+        `${staged.stageId}.json`,
+      ))).rejects.toThrow();
 
       fixture.nowMs = Date.parse("2026-08-05T12:01:00.000Z");
       await expect(fixture.client.updateAssistantSchedule({
@@ -165,6 +180,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
       fixture.nowMs = Date.parse("2026-08-05T13:00:00.000Z");
       const replayedCreate = await fixture.client.createAssistantSchedule({
         ...createInput,
+        requestStageId: undefined,
         composition: composition("2026-08-05T13:00:00.000Z"),
       });
       expect(replayedCreate).toMatchObject({
@@ -198,6 +214,8 @@ describe("AC-10F Schedule mutation Host boundary", () => {
       ].map((file) => readFile(file).catch(() => Buffer.alloc(0))));
       expect(Buffer.concat(durableBytes).toString("utf8"))
         .not.toContain(requestCanary.toString("utf8"));
+      expect(Buffer.concat(durableBytes).toString("utf8"))
+        .not.toContain(staged.stageId);
     } finally {
       requestCanary.fill(0);
       await fixture.server.close();
@@ -303,6 +321,75 @@ describe("AC-10F Schedule mutation Host boundary", () => {
       fixture.database.close();
     }
   });
+
+  it("reclaims an expired unreferenced stage during a clean Host restart", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-stage-restart-"));
+    roots.push(root);
+    const databasePath = path.join(root, "host.sqlite");
+    const requestDirectory = path.join(root, "requests");
+    const token = "r".repeat(48);
+    const clock = { nowMs: Date.now() };
+    const firstDatabase = new AgentHostDatabase(databasePath);
+    const namespacedRequestDirectory = path.join(
+      requestDirectory,
+      "databases",
+      firstDatabase.assistantScheduleRequestNamespaceId(),
+    );
+    const firstServer = new AgentHostServer({
+      database: firstDatabase,
+      token,
+      hostId: "host-schedule-stage-restart-first",
+      port: 0,
+      now: () => clock.nowMs,
+      assistantScheduleRequestDirectory: requestDirectory,
+    });
+    const bytes = Buffer.from("restart orphan", "utf8");
+    let staged: Awaited<
+      ReturnType<AgentHostClient["stageAssistantScheduleRequest"]>
+    >;
+    try {
+      await firstServer.start();
+      staged = await new AgentHostClient({
+        baseUrl: firstServer.url,
+        token,
+      }).stageAssistantScheduleRequest(bytes);
+    } finally {
+      await firstServer.close();
+      firstDatabase.close();
+      bytes.fill(0);
+    }
+
+    const leasePath = path.join(
+      namespacedRequestDirectory,
+      "leases",
+      `${staged.stageId}.json`,
+    );
+    const blobPath = path.join(
+      namespacedRequestDirectory,
+      ...staged.request.blobRef.split("/"),
+    );
+    await expect(access(leasePath)).resolves.toBeUndefined();
+    await expect(access(blobPath)).resolves.toBeUndefined();
+
+    clock.nowMs += 2 * 60 * 60 * 1_000;
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restartedServer = new AgentHostServer({
+      database: restartedDatabase,
+      token,
+      hostId: "host-schedule-stage-restart-second",
+      port: 0,
+      now: () => clock.nowMs,
+      assistantScheduleRequestDirectory: requestDirectory,
+    });
+    try {
+      await restartedServer.start();
+      await expect(access(leasePath)).rejects.toThrow();
+      await expect(access(blobPath)).rejects.toThrow();
+    } finally {
+      await restartedServer.close();
+      restartedDatabase.close();
+    }
+  });
 });
 
 function composition(capturedAt: string) {
@@ -351,6 +438,12 @@ async function hostFixture() {
   roots.push(root);
   const databasePath = path.join(root, "host.sqlite");
   const database = new AgentHostDatabase(databasePath);
+  const requestDirectory = path.join(root, "requests");
+  const namespacedRequestDirectory = path.join(
+    requestDirectory,
+    "databases",
+    database.assistantScheduleRequestNamespaceId(),
+  );
   const token = "m".repeat(48);
   const clock = { nowMs: Date.parse("2026-08-05T12:00:00.000Z") };
   const server = new AgentHostServer({
@@ -359,12 +452,13 @@ async function hostFixture() {
     hostId: "host-schedule-mutation",
     port: 0,
     now: () => clock.nowMs,
-    assistantScheduleRequestDirectory: path.join(root, "requests"),
+    assistantScheduleRequestDirectory: requestDirectory,
   });
   await server.start();
   return {
     database,
     databasePath,
+    requestDirectory: namespacedRequestDirectory,
     server,
     token,
     client: new AgentHostClient({ baseUrl: server.url, token }),

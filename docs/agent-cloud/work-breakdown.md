@@ -430,15 +430,17 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 4. AC-10D Project/Agent/policy/budget-bound Work composition
 5. AC-10E notification ledger와 quiet hours
 6. AC-10F Scheduled UI와 history
-7. AC-10G restart/DST/clock/budget/secret/accessibility canary
+7. AC-10G-1 request stage lease/reference-aware GC와 임시/만료 Thread 사전 차단
+8. AC-10G-2 restart/DST/clock/budget/secret/accessibility 운영 canary와 durable scope fence
 
-### AC-10A~F 현재 판정
+### AC-10A~G-1 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
 occurrence fence를 구현했다. Schedule state에는 request 원문 대신 content-addressed
-blob reference, SHA-256과 byte count만 둔다. schema migration과 public RPC/UI는 아직
-추가하지 않았다. 집중 테스트는 timezone/DST, idempotent create, stale occurrence,
+blob reference, SHA-256과 byte count만 둔다. 기존 schema v9와 generic durable table을
+유지하고 private Host RPC와 same-origin Web UI를 연결했다. 집중 테스트는 timezone/DST,
+idempotent create, stale occurrence,
 one-off completion과 DB 재시작 복구를 통과했다. AC-10B request store는 1 MiB 이하
 strict UTF-8만 content hash로 immutable 저장하고 read 때 path/hash/count를 다시
 검증한다. traversal·변조·oversized를 거절하고 request canary의 SQLite 누출 0을
@@ -518,14 +520,30 @@ UI는 상태별 수정/활성화/일시정지/보관 control, 확인 dialog, dir
 73 tests와 Playwright desktop/768px/360px 9 cases는 통과했다. 이 evidence는 실제
 Provider 예약 Work 완료나 AC-10 전체 검증이 아니다.
 
+AC-10G-1은 request store를 canonical Agent Host DB path hash별
+`databases/<namespace>`로 격리하고 owner marker와 cross-process operation lock을 둔다.
+신규 staging은 opaque stage ID와 15분 lease를 만들며, create 또는 지시 교체 update는
+같은 request/hash/count의 유효 lease를 durable mutation 성공까지 잡고 성공한 뒤에만
+소비한다. 실패한 mutation은 exact retry를 위해 만료 전 lease를 보존한다. Host 시작,
+staging 직후와 heartbeat의 15분 주기 sweep은 active lease, 모든 persisted Schedule aggregate,
+queued/running `assistant.schedule.dispatch|execute` job이 참조하는 blob을 보호하고 1시간
+grace를 지난 미참조 blob·temporary file과 만료 lease만 제거한다. 삭제 전 owner 및 lease/blob GC tree의
+unknown entry, symlink/junction, 손상 metadata를 검증하며 하나라도 이상하면 fail closed한다.
+pre-namespace legacy root는 DB가 실제 참조하는 blob만 hash·size bound·UTF-8 검증 뒤 복사하고
+미참조 legacy blob은 자동 이관하거나 삭제하지 않는다. Registry composition capture는
+`temporary=true` 또는 `expiresAt`이 있는 Thread를 거절한다. focused 회귀 7 files / 88 tests와
+전체 `npm run check`의 secret scan·typecheck·Agent Host build·전체 lint·Vitest 218 files /
+1,505 tests·production build·Host restart recovery가 통과했다.
+
 approval gate 알림 producer, native desktop toast와 closed-page push, 서버가 계산한
 save-before trigger preview, 안전한 Agent/model 요약, 구성 재고정, pause→resume의
-전용 provenance/history는 아직 없다. mutation 전 staging 후 version race나 Host 실패가
-나면 참조되지 않은 content-addressed blob이 남을 수 있으며, retention/GC 또는
-stage lease/finalize가 AC-10G 운영 게이트로 남는다. 또한 Ari JSON의 Project/Thread
-archive·이동·삭제와 Host Schedule 의존성을 하나의 정책으로 지키는 lifecycle guard가
-없다. 따라서 AC10-07/08은 각각 부분 충족이며, 이 후속과 AC-10G 및
-AC-10D 운영 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지 않는다.
+전용 provenance/history는 아직 없다. 임시/만료 Thread 검사는 신규/재구성 시점의
+사전 차단일 뿐이며, Ari JSON의 Project/Thread archive·이동·삭제와 기존 Host Schedule
+의존성을 하나의 durable 정책으로 지키는 lifecycle fence는 없다. cross-process stale lock은
+PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
+temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.
+따라서 AC10-07/08/09는 각각 부분 충족이며, 이 후속과 나머지 AC-10G 및 AC-10D 운영
+결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지 않는다.
 
 ## 첫 구현 묶음
 

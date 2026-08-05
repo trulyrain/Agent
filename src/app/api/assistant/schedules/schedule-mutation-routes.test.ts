@@ -52,6 +52,8 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
           sha256: "a".repeat(64),
           byteCount: bytes.byteLength,
         },
+        stageId: "11111111-1111-4111-8111-111111111111",
+        expiresAt: "2026-08-05T12:15:00.000Z",
       }),
     );
     host.createAssistantSchedule.mockResolvedValue({
@@ -110,6 +112,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
         projectId,
         threadId,
         request: expect.objectContaining({ byteCount: expect.any(Number) }),
+        requestStageId: "11111111-1111-4111-8111-111111111111",
         composition: frozenComposition(),
       }),
     );
@@ -238,6 +241,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     expect(host.updateAssistantSchedule).toHaveBeenCalledWith(
       expect.objectContaining({
         request: expect.objectContaining({ blobRef: expect.any(String) }),
+        requestStageId: "11111111-1111-4111-8111-111111111111",
         composition: frozenComposition(),
       }),
     );

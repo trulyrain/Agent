@@ -308,17 +308,18 @@ runtime은 구성만으로 실행 가능하다고 표시하지 않는다. creden
 
 | ID | 기준 | 현재 판정 |
 |---|---|---|
-| AC10-01 | Schedule이 versioned Host aggregate이며 raw 업무 지시 대신 검증된 immutable blob과 hash/count/reference만 보존한다 | AC-10A/B 충족: SQLite byte scan 원문 누출 0 |
+| AC10-01 | Schedule이 versioned Host aggregate이며 raw 업무 지시 대신 검증된 immutable blob과 hash/count/reference만 보존한다 | 충족(AC-10A/B + AC-10G-1): SQLite byte scan 원문 누출 0. canonical DB path hash별 namespace와 owner marker, 15분 stage lease, 모든 persisted Schedule aggregate 및 queued/running dispatch·execution job reference-aware GC를 추가했고 legacy root에서는 DB-referenced blob만 검증 이관한다. |
 | AC10-02 | one-off/daily/weekly가 IANA timezone, DST gap/overlap과 strictly-after 경계를 결정론적으로 처리한다 | AC-10A 충족 |
 | AC10-03 | activate/pause/archive/exact occurrence가 expected version과 idempotency로 fenced 된다 | 충족: AC-10A Host core와 AC-10F private RPC/Web action에서 expected version, action-scoped idempotency, authoritative lost-response replay를 검증 |
 | AC10-04 | due occurrence와 queue job 생성이 하나의 scheduler lease/epoch transaction이며 takeover 뒤 duplicate 0이다 | AC-10C 충족: 원자 rollback·stale epoch·takeover duplicate 0 및 Host heartbeat 검증 |
 | AC10-05 | missed run, overlap, long-offline과 clock jump 정책이 실제 dispatch에서 지켜진다 | 부분 충족: grace 이후 skip/run-once와 queued/running overlap skip 검증. clock jump·운영 장기 canary는 AC-10G 보류 |
-| AC10-06 | Schedule이 exact Project/Thread/Agent/model/policy/budget snapshot으로 Work를 시작한다 | 부분 충족: startup worker, exact package/Agent/owner/model/runtime/policy 선검증, transient defer, Web initial/terminal/Task atomic commitment, Store-first user cancel, precomposed specialist→verifier→Main Demo Provider 실행, Host settlement·ACK-loss replay Provider 호출 0과 terminal 변조 거절 통과. Host due dispatch부터 immutable instruction·실제 Provider·ack까지의 운영 결합 canary, budget 및 non-internal sensitivity는 보류 |
+| AC10-06 | Schedule이 exact Project/Thread/Agent/model/policy/budget snapshot으로 Work를 시작한다 | 부분 충족: startup worker, exact package/Agent/owner/model/runtime/policy 선검증, transient defer, Web initial/terminal/Task atomic commitment, Store-first user cancel, precomposed specialist→verifier→Main Demo Provider 실행, Host settlement·ACK-loss replay Provider 호출 0과 terminal 변조 거절 통과. 신규/지시 교체 composition은 temporary 또는 expiresAt Thread를 거절한다. 다만 기존 Schedule과 Project/Thread archive·이동·삭제 사이 durable lifecycle fence, Host due dispatch부터 immutable instruction·실제 Provider·ack까지의 운영 결합 canary, budget 및 non-internal sensitivity는 보류 |
 | AC10-07 | 완료·실패·승인 필요 알림이 민감정보 없이 durable ledger와 quiet hours를 지킨다 | 부분 충족(AC-10E + AC-10F Web slice): deterministic/provenance 검증, notification/outbox/채널 job/execution ACK 원자 commit, content-free payload, DST-safe quiet hours, cursor ledger API와 Inbox/Settings, explicit permission 기반 page-open browser consumer 및 display-before-ACK를 검증했다. approval gate producer, native desktop과 closed-page push는 보류 |
 | AC10-08 | Scheduled UI가 create/edit/pause/resume/archive/history를 keyboard와 360/768/desktop에서 제공한다 | 부분 충족(AC-10F mutation slice): Schedule list/detail/state history와 paused-first create/edit, activate(재개)/pause/archive, 상태별 control, 확인·dirty-discard dialog, 409 초안 보존/authoritative refetch를 구현했다. focused Host/API/UI 6 files / 73 tests와 Playwright desktop/768px/360px 9 cases가 통과했다. save-before server trigger preview, 안전한 Agent/model 요약, 구성 재고정, pause→resume 전용 provenance/history, 보관 복원은 보류 |
-| AC10-09 | restart/takeover/DST/budget/secret/accessibility 전체 canary가 통과한다 | 미착수(AC-10G): 실제 Provider 운영 결합 canary, 미참조 staging blob retention/GC 또는 lease/finalize, Project/Thread lifecycle guard를 포함해야 함 |
+| AC10-09 | restart/takeover/DST/budget/secret/accessibility 전체 canary가 통과한다 | 부분 착수(AC-10G-1): DB별 namespace, owner binding, cross-process lock, restart-persistent stage lease, reference-aware GC, legacy referenced-only migration과 temporary/expiry Thread 사전 차단을 focused 7 files / 88 tests와 전체 `npm run check`(Vitest 1,505 tests 포함)로 검증했다. PID reuse 가용성, crash 뒤 operation-lock publish temporary hardlink 정리, DB 이동/동일 경로 교체 절차, durable Project/Thread lifecycle fence, 실제 Provider 결합·clock/budget/secret/accessibility 운영 canary는 보류 |
 
-AC-10A~D, AC-10E Host core와 AC-10F notification/Schedule Web mutation slice는 durable queue와 loopback/mock executor 기준선이며 사용자에게
+AC-10A~D, AC-10E Host core, AC-10F notification/Schedule Web mutation과 AC-10G-1
+retention slice는 durable queue와 loopback/mock executor 기준선이며 사용자에게
 운영 Scheduled Work 실행 가능으로 표시하지 않는다. AC10-05의 운영 canary와
 AC10-06~09를 통과하기 전에는
 AC-10 전체를 완료로 판정하지 않는다.

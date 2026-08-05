@@ -202,6 +202,14 @@ export async function captureAssistantScheduleComposition(
   ]);
   if (!project) throw new StoreNotFoundError("Project", input.projectId);
   if (!thread) throw new StoreNotFoundError("Thread", input.threadId);
+  // Scheduled Work must never bind to a conversation that the startup
+  // retention pass may remove. Check both flags from the same Thread snapshot:
+  // legacy/corrupt data can retain expiresAt even when temporary is false.
+  if (thread.temporary || thread.expiresAt !== undefined) {
+    throw new StoreConflictError(
+      "예약 업무는 임시 또는 만료 예정인 대화에 연결할 수 없습니다.",
+    );
+  }
   if (
     project.status !== "active" ||
     project.sensitivity !== "internal" ||
