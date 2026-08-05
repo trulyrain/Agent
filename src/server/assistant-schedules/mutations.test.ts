@@ -85,6 +85,13 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       ...base,
       providerConnectionId: "provider:forged",
     }).success).toBe(false);
+    expect(assistantScheduleCreateWebSchema.safeParse({
+      ...base,
+      publicIdentitySnapshot: {
+        schemaVersion: 1,
+        assignments: [],
+      },
+    }).success).toBe(false);
     expect(() => encodeAssistantScheduleInstruction("x".repeat(
       1024 * 1024 + 1,
     ))).toThrow(/1 MiB/iu);
@@ -118,6 +125,8 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
 
   it("captures exact evaluated Registry/package bindings without browser IDs", async () => {
     const resolve = vi.fn(async (role: Role) => selection(role));
+    const frozenRegistry = registrySnapshot();
+    const readRegistry = vi.fn(async () => frozenRegistry);
     const getAgentPackage = vi.fn(async (packageId: string) => ({
       catalog: catalog(packageId),
     }));
@@ -140,6 +149,7 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
             status: "active",
             mode: "work",
           })),
+          registrySnapshot: readRegistry,
         },
         resolveAgentModelSelection: resolve,
       } as never,
@@ -162,7 +172,151 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       item.packageCatalogVersion === 7 &&
       item.packageDigestSha256.length === 64 &&
       item.permissionPolicyHash.length === 64)).toBe(true);
+    expect(readRegistry).toHaveBeenCalledTimes(1);
+    expect(composition.schemaVersion).toBe(2);
+    if (composition.schemaVersion !== 2) throw new Error("expected v2");
+    expect(composition.publicIdentitySnapshot.assignments).toEqual([
+      {
+        role: "main",
+        agentDisplayName: "main Agent",
+        ownerKind: "provider",
+        ownerDisplayName: "Demo Provider",
+        modelDisplayName: "main Model",
+      },
+      {
+        role: "researcher",
+        agentDisplayName: "researcher Agent",
+        ownerKind: "provider",
+        ownerDisplayName: "Demo Provider",
+        modelDisplayName: "researcher Model",
+      },
+      {
+        role: "analyst",
+        agentDisplayName: "analyst Agent",
+        ownerKind: "provider",
+        ownerDisplayName: "Demo Provider",
+        modelDisplayName: "analyst Model",
+      },
+      {
+        role: "verifier",
+        agentDisplayName: "verifier Agent",
+        ownerKind: "provider",
+        ownerDisplayName: "Demo Provider",
+        modelDisplayName: "verifier Model",
+      },
+    ]);
+    frozenRegistry.agentDefinitions[0]!.displayName = "Renamed after capture";
+    frozenRegistry.providerConnections[0]!.displayName = "Renamed provider";
+    expect(composition.publicIdentitySnapshot.assignments[0]).toMatchObject({
+      agentDisplayName: "main Agent",
+      ownerDisplayName: "Demo Provider",
+    });
     expect(assistantSchedulePolicySnapshotMatches(composition)).toBe(true);
+  });
+
+  it("freezes CLI runtime identities separately from direct providers", async () => {
+    const roles: Role[] = ["main", "researcher", "verifier"];
+    const composition = await captureAssistantScheduleComposition({
+      operationId,
+      projectId,
+      threadId,
+      specialistRoles: ["researcher"],
+    }, {
+      runtime: {
+        store: {
+          getProject: vi.fn(async () => ({
+            id: projectId,
+            status: "active",
+            sensitivity: "internal",
+          })),
+          getThread: vi.fn(async () => ({
+            id: threadId,
+            projectId,
+            status: "active",
+            mode: "work",
+          })),
+          registrySnapshot: vi.fn(async () => registrySnapshot(true, roles)),
+        },
+        resolveAgentModelSelection: vi.fn(async (role: Role) =>
+          selection(role, true)),
+      } as never,
+      client: {
+        getAgentPackage: vi.fn(async (packageId: string) => ({
+          catalog: catalog(packageId, true),
+        })),
+      } as never,
+      now: () => "2026-08-05T00:00:00.000Z",
+    });
+    if (composition.schemaVersion !== 2) throw new Error("expected v2");
+    expect(composition.publicIdentitySnapshot.assignments.every((item) =>
+      item.ownerKind === "runtime" &&
+      item.ownerDisplayName === "Codex Runtime")).toBe(true);
+    expect(composition.assignments.every((item) =>
+      item.runtimeProfileId === "runtime:codex" &&
+      item.providerConnectionId === "runtime:codex")).toBe(true);
+  });
+
+  it.each([
+    {
+      label: "revision mismatch",
+      mutate: (registry: ReturnType<typeof registrySnapshot>) => {
+        registry.modelProfiles[0]!.revision += 1;
+      },
+    },
+    {
+      label: "missing exact owner revision",
+      mutate: (registry: ReturnType<typeof registrySnapshot>) => {
+        registry.providerConnections[0]!.revision += 1;
+      },
+    },
+    {
+      label: "control character in a frozen name",
+      mutate: (registry: ReturnType<typeof registrySnapshot>) => {
+        registry.agentDefinitions[0]!.displayName = "unsafe\nname";
+      },
+    },
+    {
+      label: "bidirectional format character in a frozen name",
+      mutate: (registry: ReturnType<typeof registrySnapshot>) => {
+        registry.modelProfiles[0]!.displayName = "safe\u202Egpj.exe";
+      },
+    },
+    {
+      label: "C1 control character in a frozen name",
+      mutate: (registry: ReturnType<typeof registrySnapshot>) => {
+        registry.providerConnections[0]!.displayName = "unsafe\u0085name";
+      },
+    },
+  ])("fails closed on Registry $label", async ({ mutate }) => {
+    const registry = registrySnapshot();
+    mutate(registry);
+    await expect(captureAssistantScheduleComposition({
+      operationId,
+      projectId,
+      threadId,
+      specialistRoles: ["researcher"],
+    }, {
+      runtime: {
+        store: {
+          getProject: vi.fn(async () => ({
+            id: projectId,
+            status: "active",
+            sensitivity: "internal",
+          })),
+          getThread: vi.fn(async () => ({
+            id: threadId,
+            projectId,
+            status: "active",
+            mode: "work",
+          })),
+          registrySnapshot: vi.fn(async () => registry),
+        },
+        resolveAgentModelSelection: vi.fn(async (role: Role) =>
+          selection(role)),
+      } as never,
+      client: { getAgentPackage: vi.fn() } as never,
+      now: () => "2026-08-05T00:00:00.000Z",
+    })).rejects.toThrow(/Registry|표시 이름/iu);
   });
 
   it("fails closed for non-internal projects and unavailable package-backed Agents", async () => {
@@ -180,6 +334,7 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
             status: "active",
             mode: "work",
           })),
+          registrySnapshot: vi.fn(async () => registrySnapshot()),
         },
         resolveAgentModelSelection: vi.fn(async () => undefined),
       } as never,
@@ -382,7 +537,10 @@ function scopeStoreSnapshot() {
   } as never;
 }
 
-function selection(role: Role): ResolvedAgentModelSelection {
+function selection(
+  role: Role,
+  runtimeOwned = false,
+): ResolvedAgentModelSelection {
   const suffix = ({
     main: "a",
     researcher: "b",
@@ -393,13 +551,19 @@ function selection(role: Role): ResolvedAgentModelSelection {
     agentDefinitionId: `agent:${role}`,
     agentDefinitionRevision: 2,
     agentDisplayName: role,
-    providerId: "demo",
+    providerId: runtimeOwned ? "codex" : "demo",
     model: `model-${role}`,
     reasoningEffort: "medium",
     modelProfileId: `model:${role}`,
     modelProfileRevision: 3,
-    ownerProfileId: "provider:demo",
+    ownerProfileId: runtimeOwned ? "runtime:codex" : "provider:demo",
     ownerProfileRevision: 4,
+    ...(runtimeOwned
+      ? {
+          runtimeProfileId: "runtime:codex",
+          runtimeProfileRevision: 4,
+        }
+      : {}),
     capabilities: ["json"],
     reasoningEfforts: ["auto", "medium"],
     maxSensitivity: "internal",
@@ -420,9 +584,9 @@ function selection(role: Role): ResolvedAgentModelSelection {
   };
 }
 
-function catalog(packageId: string) {
+function catalog(packageId: string, runtimeOwned = false) {
   const role = packageId.slice("package:".length) as Role;
-  const selected = selection(role);
+  const selected = selection(role, runtimeOwned);
   return {
     schemaVersion: 1 as const,
     packageId,
@@ -453,5 +617,44 @@ function catalog(packageId: string) {
       status: "published" as const,
     }],
     updatedAt: "2026-08-05T00:00:00.000Z",
+  };
+}
+
+function registrySnapshot(
+  runtimeOwned = false,
+  roles: Role[] = ["main", "researcher", "analyst", "verifier"],
+) {
+  return {
+    providerConnections: runtimeOwned
+      ? []
+      : [{
+          id: "provider:demo",
+          revision: 4,
+          displayName: "Demo Provider",
+        }],
+    forgeConnections: [],
+    modelProfiles: roles.map((role) => ({
+      id: `model:${role}`,
+      revision: 3,
+      displayName: `${role} Model`,
+      ...(runtimeOwned
+        ? { runtimeProfileId: "runtime:codex" }
+        : { providerConnectionId: "provider:demo" }),
+    })),
+    runtimeProfiles: runtimeOwned
+      ? [{
+          id: "runtime:codex",
+          revision: 4,
+          displayName: "Codex Runtime",
+        }]
+      : [],
+    agentDefinitions: roles.map((role) => ({
+      id: `agent:${role}`,
+      revision: 2,
+      displayName: `${role} Agent`,
+    })),
+    agentSessions: [],
+    workspaceBindings: [],
+    registryEvents: [],
   };
 }

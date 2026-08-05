@@ -99,6 +99,7 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         state: "active",
         version: 2,
         compositionStatus: "captured",
+        compositionSummaryStatus: "legacy",
       });
       const exactJson = JSON.stringify(exact);
       expect(exactJson).not.toContain(REQUEST.blobRef);

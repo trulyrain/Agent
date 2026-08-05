@@ -784,6 +784,7 @@ function scheduleStateConflict() {
 export function scheduleReadModel(
   schedule: AssistantSchedule,
 ): AssistantScheduleReadModel {
+  const compositionProjection = scheduleCompositionProjection(schedule);
   return assistantScheduleReadModelSchema.parse({
     schemaVersion: schedule.schemaVersion,
     scheduleId: schedule.scheduleId,
@@ -807,10 +808,56 @@ export function scheduleReadModel(
       ? { lastEvaluatedFor: schedule.lastEvaluatedFor }
       : {}),
     ...(schedule.lastOutcome ? { lastOutcome: schedule.lastOutcome } : {}),
-    compositionStatus: schedule.composition ? "captured" : "missing",
+    ...compositionProjection,
     createdAt: schedule.createdAt,
     updatedAt: schedule.updatedAt,
   });
+}
+
+function scheduleCompositionProjection(
+  schedule: AssistantSchedule,
+): Pick<
+  AssistantScheduleReadModel,
+  "compositionStatus" | "compositionSummaryStatus" | "compositionSummary"
+> {
+  const composition = schedule.composition;
+  if (!composition) {
+    return {
+      compositionStatus: "missing",
+      compositionSummaryStatus: "missing",
+    };
+  }
+  if (composition.schemaVersion === 1) {
+    return {
+      compositionStatus: "captured",
+      compositionSummaryStatus: "legacy",
+    };
+  }
+  return {
+    compositionStatus: "captured",
+    compositionSummaryStatus: "available",
+    compositionSummary: {
+      schemaVersion: 1,
+      capturedAt: composition.capturedAt,
+      routingPolicy: composition.routingPolicy,
+      assignments: composition.assignments.map((binding, index) => {
+        const identity = composition.publicIdentitySnapshot.assignments[index]!;
+        return {
+          role: binding.role,
+          agentDisplayName: identity.agentDisplayName,
+          agentDefinitionRevision: binding.agentDefinitionRevision,
+          ownerKind: identity.ownerKind,
+          ownerDisplayName: identity.ownerDisplayName,
+          ownerRevision: identity.ownerKind === "runtime"
+            ? binding.runtimeProfileRevision!
+            : binding.providerConnectionRevision,
+          modelDisplayName: identity.modelDisplayName,
+          modelProfileRevision: binding.modelProfileRevision,
+          reasoningEffort: binding.reasoningEffort,
+        };
+      }),
+    },
+  };
 }
 
 function scheduleHistoryEntry(

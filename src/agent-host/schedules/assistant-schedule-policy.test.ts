@@ -4,7 +4,10 @@ import {
   assistantSchedulePolicySnapshotHash,
   assistantSchedulePolicySnapshotMatches,
 } from "./assistant-schedule-policy";
-import type { AssistantScheduleComposition } from "./assistant-schedule-protocol";
+import {
+  assistantScheduleCompositionSchema,
+  type AssistantScheduleComposition,
+} from "./assistant-schedule-protocol";
 
 describe("Assistant Schedule policy commitment", () => {
   it("commits exact bindings while remaining independent of assignment order", () => {
@@ -36,9 +39,112 @@ describe("Assistant Schedule policy commitment", () => {
       budgetLimitMicrousd: 2,
     })).toBe(false);
   });
+
+  it("preserves the v1 parse bytes and policy hash contract", () => {
+    const composition = fixture();
+    const serialized = JSON.stringify(composition);
+
+    expect(JSON.stringify(assistantScheduleCompositionSchema.parse(composition)))
+      .toBe(serialized);
+    expect(assistantSchedulePolicySnapshotHash(composition))
+      .toBe("3722b2d3ecbf3cb3d20d80b8d88e58dfba2888e0e659f25964e306c0d6220d3b");
+  });
+
+  it("uses a separate v2 authority domain and excludes display identities", () => {
+    const composition = fixtureV2();
+    composition.policySnapshotHash =
+      assistantSchedulePolicySnapshotHash(composition);
+    const renamed = {
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity) => ({
+            ...identity,
+            agentDisplayName: `${identity.agentDisplayName} renamed`,
+            ownerDisplayName: `${identity.ownerDisplayName} renamed`,
+            modelDisplayName: `${identity.modelDisplayName} renamed`,
+          }),
+        ),
+      },
+    };
+
+    expect(assistantSchedulePolicySnapshotHash(renamed))
+      .toBe(composition.policySnapshotHash);
+    expect(assistantSchedulePolicySnapshotMatches(renamed)).toBe(true);
+    expect(assistantSchedulePolicySnapshotHash({
+      ...fixture(),
+      assignments: composition.assignments,
+    })).not.toBe(composition.policySnapshotHash);
+  });
+
+  it("rejects duplicate or mismatched roles and unsafe v2 labels", () => {
+    const legacy = fixture();
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...legacy,
+      assignments: legacy.assignments.map((binding) => ({
+        ...binding,
+        role: "main",
+      })),
+    }).success).toBe(false);
+
+    const composition = fixtureV2();
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: [...composition.publicIdentitySnapshot.assignments]
+          .reverse(),
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity, index) => index === 0
+            ? { ...identity, agentDisplayName: "Unsafe\nAgent" }
+            : identity,
+        ),
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity, index) => index === 0
+            ? { ...identity, modelDisplayName: "safe\u202Egpj.exe" }
+            : identity,
+        ),
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity, index) => index === 0
+            ? { ...identity, ownerDisplayName: "unsafe\u0085name" }
+            : identity,
+        ),
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleCompositionSchema.safeParse({
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity, index) => index === 0
+            ? { ...identity, ownerKind: "runtime" as const }
+            : identity,
+        ),
+      },
+    }).success).toBe(false);
+  });
 });
 
-function fixture(): AssistantScheduleComposition {
+function fixture(): Extract<AssistantScheduleComposition, { schemaVersion: 1 }> {
   const binding = (role: string, digit: string) => ({
     role,
     agentDefinitionId: `agent:${role}`,
@@ -66,5 +172,23 @@ function fixture(): AssistantScheduleComposition {
       binding("researcher", "c"),
     ],
     capturedAt: "2026-08-05T00:00:00.000Z",
+  };
+}
+
+function fixtureV2(): Extract<AssistantScheduleComposition, { schemaVersion: 2 }> {
+  const legacy = fixture();
+  return {
+    ...legacy,
+    schemaVersion: 2,
+    publicIdentitySnapshot: {
+      schemaVersion: 1,
+      assignments: legacy.assignments.map((binding) => ({
+        role: binding.role,
+        agentDisplayName: `${binding.role} Agent`,
+        ownerKind: "provider",
+        ownerDisplayName: `${binding.role} Provider`,
+        modelDisplayName: `${binding.role} Model`,
+      })),
+    },
   };
 }

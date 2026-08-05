@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 안전한 Agent/model 요약·구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -181,10 +181,12 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   `(createdAt, scheduleId)` keyset cursor는 같은 생성시각과 재시작 뒤에도 순서를 유지하며
   Project/state 조건에, history cursor는 exact Schedule과 version 순서에 결합된다. cursor는
   pagination token일 뿐 권한 경계가 아니며 모든 필터는 cursor와 별도로 다시 검증한다.
-- Host read model과 Web public projection은 request blob/hash/count/reference, frozen composition
-  binding, Provider/runtime/model, queue job/event identity와 절대 경로를 반환하지 않는다.
-  composition은 `captured|missing` 상태만 공개한다. 없는 Schedule의 detail/history는 고정
-  `404`이며 모든 성공·오류 응답은 `no-store`다.
+- Host read model은 request blob/hash/count/reference, frozen composition의 내부 ID·hash,
+  queue job/event identity와 절대 경로를 반환하지 않는다. composition v2는 캡처 시점의
+  bounded Agent·Provider/Runtime·model 표시 이름과 revision만 안전 요약으로 투영한다.
+  Web 목록과 mutation 응답은 기존 `captured|missing` 상태만 유지하고, 상세 GET만 명시적
+  화이트리스트로 `available|legacy|missing` 요약 상태와 안전 요약을 공개한다. 없는
+  Schedule의 detail/history는 고정 `404`이며 모든 성공·오류 응답은 `no-store`다.
 - same-origin loopback API는 빈 값·중복·미지원 query를 거절하고 최대 50개만 허용한다.
   Web cursor는 Project/states 또는 path의 Schedule ID와 일치하지 않으면 Host 호출 전에
   `400`으로 닫힌다.
@@ -286,7 +288,7 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 
 ## 아직 활성화하지 않는 기능
 
-- 민감 정보를 제외한 Agent/model/revision 구성 요약과 명시적 rebind
+- 명시적 Agent/model 구성 재고정(rebind)
 - 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
@@ -463,6 +465,24 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   Playwright 9 cases는 desktop/768px/360px에서 trigger-only 요청, 결과 표시·초안 변경 무효화,
   footer/overflow, keyboard/axe와 기존 목록·상세·장애 격리를 함께 통과했다.
 
+## AC-10F-S4 고정 Agent/model 구성 요약 evidence
+
+- 신규 composition v2는 exact authority assignment와 같은 순서로 Agent,
+  Provider/Runtime, model 표시 이름을 캡처한다. 한 Registry snapshot에서 모든 ID와 revision,
+  model owner를 정확히 대조하고 drift·owner 불일치·C0/C1·Unicode format 문자를 fail closed한다.
+- v1 parse bytes와 기존 policy hash를 유지하며 기존 예약을 자동 변환하지 않는다. v2는 별도
+  policy domain을 쓰고 표시 이름은 실행 권한 hash에서 제외한다. SQLite journal hash와
+  v2 schema가 표시 snapshot 무결성을 지키며 v1/v2 모두 재시작 round-trip을 통과했다.
+- exact health negotiation의 Host version은 `0.4.4-ac10f-s4`, global RPC protocol은 v4다.
+  v3 이하 envelope와 RPC 결과 형상이 다른 구형 Host/Web 조합은 Schedule 응답을 해석하기
+  전에 health compatibility에서 거절한다.
+- Web 목록과 mutation 응답은 계속 compact하다. 상세 GET만 `available|legacy|missing`과
+  Agent/owner/model 이름, revision, reasoning을 화이트리스트로 공개하며 내부 ID, package,
+  catalog/digest, policy, request/blob와 path는 브라우저 응답과 DOM에 없다.
+- 상세 응답을 받기 전에는 목록 row로 수정·상태 전이를 실행하지 않는다. mutation 성공 뒤
+  상세를 재조회하고, 긴 이름과 legacy/missing 상태를 desktop/768px/360px에서 검증했다.
+  통합 Vitest 13 files / 141 tests와 Schedule Playwright 9 cases가 통과했다.
+
 ## AC-10G-2 lifecycle fence evidence
 
 - Host scope journal의 restart-persistent prepare/commit/abort exact replay, target mismatch pending,
@@ -503,3 +523,6 @@ adapter 또는 검증된 backup restore가 먼저 필요하다. DB 이동·동�
 AC-10G-2 rollback은 pending scope aggregate나 operation history를 삭제하지 않는다. lifecycle
 write route를 이전 코드로 되돌리기 전에 pending recovery를 끝내고, 기존 Schedule의
 scope commitment를 이해하는 read/dispatch compatibility를 유지해야 한다.
+composition v2 Schedule이 한 번이라도 기록된 뒤에는 v1-only Host를 같은 DB에 바로 기동하지
+않는다. v2를 이해하는 compatibility reader를 유지하거나 v2 생성 전 검증 backup으로
+복원해야 하며, rollback을 위해 기존 aggregate를 임의 재작성하지 않는다.

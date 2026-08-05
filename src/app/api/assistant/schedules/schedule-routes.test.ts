@@ -48,6 +48,7 @@ describe("AC-10F-S1 assistant Schedule read routes", () => {
     expect(text).not.toContain("request-secret");
     expect(text).not.toContain("packageDigestSha256");
     expect(text).not.toContain("lastJobId");
+    expect(text).not.toContain("compositionSummary");
   });
 
   it("defaults to non-archived states so archive cannot starve current work", async () => {
@@ -117,13 +118,27 @@ describe("AC-10F-S1 assistant Schedule read routes", () => {
     ), context);
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toMatchObject({
-      schedule: {
-        scheduleId,
-        projectId,
-        compositionStatus: "captured",
+    const detail = await response.json();
+    expect(detail.schedule).toMatchObject({
+      scheduleId,
+      projectId,
+      compositionStatus: "captured",
+      compositionSummaryStatus: "available",
+      compositionSummary: {
+        assignments: [{
+          role: "main",
+          agentDisplayName: "Ari Main",
+          ownerKind: "runtime",
+          ownerDisplayName: "Codex CLI",
+          modelDisplayName: "GPT-5.6 Terra",
+        }],
       },
     });
+    const detailText = JSON.stringify(detail);
+    expect(detailText).not.toContain("agent:internal");
+    expect(detailText).not.toContain("runtime:internal");
+    expect(detailText).not.toContain("package-secret");
+    expect(detailText).not.toContain("request-secret");
 
     host.getAssistantSchedule.mockResolvedValueOnce({});
     const missing = await getSchedule(request(
@@ -256,6 +271,25 @@ function schedule() {
     lastEvaluatedFor: "2026-08-05T00:00:00.000Z",
     lastOutcome: "dispatched" as const,
     compositionStatus: "captured" as const,
+    compositionSummaryStatus: "available" as const,
+    compositionSummary: {
+      schemaVersion: 1 as const,
+      capturedAt: "2026-08-01T00:00:00.000Z",
+      routingPolicy: "balanced" as const,
+      assignments: [{
+        role: "main",
+        agentDisplayName: "Ari Main",
+        agentDefinitionRevision: 7,
+        ownerKind: "runtime" as const,
+        ownerDisplayName: "Codex CLI",
+        ownerRevision: 4,
+        modelDisplayName: "GPT-5.6 Terra",
+        modelProfileRevision: 9,
+        reasoningEffort: "medium" as const,
+        agentDefinitionId: "agent:internal",
+        runtimeProfileId: "runtime:internal",
+      }],
+    },
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-08-05T00:00:01.000Z",
     request: { blobRef: "request-secret", sha256: "request-secret" },

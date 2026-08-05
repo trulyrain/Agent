@@ -19,6 +19,13 @@ const timeZoneSchema = z.string().trim().min(1).max(100).superRefine((value, con
 const reasoningEffortSchema = z.enum([
   "auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ]);
+const safeDisplayNameSchema = z.string()
+  .refine(
+    (value) => !/[\u0000-\u001f\u007f-\u009f\p{Cf}]/u.test(value),
+    "Schedule display names must not contain control or format characters.",
+  )
+  .transform((value) => value.trim())
+  .pipe(z.string().min(1).max(160));
 
 export const assistantScheduleAgentBindingSchema = z.object({
   role: idSchema,
@@ -42,17 +49,77 @@ export const assistantScheduleAgentBindingSchema = z.object({
   }
 });
 
-export const assistantScheduleCompositionSchema = z.object({
-  schemaVersion: z.literal(1),
+const assistantScheduleCompositionFields = {
   snapshotId: idSchema,
   policySnapshotHash: digestSchema,
   routingPolicy: z.enum(["economy", "balanced", "quality", "fast"]),
   budgetLimitMicrousd: z.number().int().nonnegative().safe().optional(),
   assignments: z.array(assistantScheduleAgentBindingSchema).min(1).max(30),
   capturedAt: timestampSchema,
-}).strict().superRefine((value, context) => {
+};
+
+const assistantScheduleCompositionV1Schema =
+  z.object({
+    schemaVersion: z.literal(1),
+    ...assistantScheduleCompositionFields,
+  }).strict();
+
+export const assistantSchedulePublicIdentityAssignmentSchema = z.object({
+  role: idSchema,
+  agentDisplayName: safeDisplayNameSchema,
+  ownerKind: z.enum(["provider", "runtime"]),
+  ownerDisplayName: safeDisplayNameSchema,
+  modelDisplayName: safeDisplayNameSchema,
+}).strict();
+
+export const assistantSchedulePublicIdentitySnapshotSchema = z.object({
+  schemaVersion: z.literal(1),
+  assignments: z.array(assistantSchedulePublicIdentityAssignmentSchema)
+    .min(1)
+    .max(30),
+}).strict();
+
+const assistantScheduleCompositionV2Schema =
+  z.object({
+    schemaVersion: z.literal(2),
+    ...assistantScheduleCompositionFields,
+    publicIdentitySnapshot: assistantSchedulePublicIdentitySnapshotSchema,
+  }).strict();
+
+export const assistantScheduleCompositionSchema = z.discriminatedUnion(
+  "schemaVersion",
+  [assistantScheduleCompositionV1Schema, assistantScheduleCompositionV2Schema],
+).superRefine((value, context) => {
   if (new Set(value.assignments.map((item) => item.role)).size !== value.assignments.length) {
     context.addIssue({ code: "custom", message: "Scheduled Agent roles must be unique.", path: ["assignments"] });
+  }
+  if (value.schemaVersion === 2) {
+    const publicAssignments = value.publicIdentitySnapshot.assignments;
+    if (
+      publicAssignments.length !== value.assignments.length ||
+      publicAssignments.some((item, index) =>
+        item.role !== value.assignments[index]?.role)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Scheduled Agent public identities must match assignment roles and order.",
+        path: ["publicIdentitySnapshot", "assignments"],
+      });
+    }
+    publicAssignments.forEach((identity, index) => {
+      const binding = value.assignments[index];
+      if (
+        binding &&
+        (identity.ownerKind === "runtime") !==
+          (binding.runtimeProfileId !== undefined)
+      ) {
+        context.addIssue({
+          code: "custom",
+          message: "Scheduled Agent public owner kind must match its frozen binding.",
+          path: ["publicIdentitySnapshot", "assignments", index, "ownerKind"],
+        });
+      }
+    });
   }
 });
 
@@ -164,6 +231,35 @@ export const assistantScheduleSchema = z.object({
 
 export type AssistantSchedule = z.infer<typeof assistantScheduleSchema>;
 
+export const assistantScheduleCompositionSummaryAssignmentSchema = z.object({
+  role: idSchema,
+  agentDisplayName: safeDisplayNameSchema,
+  agentDefinitionRevision: z.number().int().positive().safe(),
+  ownerKind: z.enum(["provider", "runtime"]),
+  ownerDisplayName: safeDisplayNameSchema,
+  ownerRevision: z.number().int().positive().safe(),
+  modelDisplayName: safeDisplayNameSchema,
+  modelProfileRevision: z.number().int().positive().safe(),
+  reasoningEffort: reasoningEffortSchema,
+}).strict();
+
+export const assistantScheduleCompositionSummarySchema = z.object({
+  schemaVersion: z.literal(1),
+  capturedAt: timestampSchema,
+  routingPolicy: z.enum(["economy", "balanced", "quality", "fast"]),
+  assignments: z.array(assistantScheduleCompositionSummaryAssignmentSchema)
+    .min(1)
+    .max(30),
+}).strict().superRefine((value, context) => {
+  if (new Set(value.assignments.map((item) => item.role)).size !== value.assignments.length) {
+    context.addIssue({
+      code: "custom",
+      message: "Schedule composition summary roles must be unique.",
+      path: ["assignments"],
+    });
+  }
+});
+
 /**
  * Content-safe Schedule projection used by read-only Host RPCs. Request blob
  * references, composition bindings and queue job identities deliberately stay
@@ -192,9 +288,30 @@ export const assistantScheduleReadModelSchema = z.object({
     "scope-blocked",
   ]).optional(),
   compositionStatus: z.enum(["captured", "missing"]),
+  compositionSummaryStatus: z.enum(["available", "legacy", "missing"]),
+  compositionSummary: assistantScheduleCompositionSummarySchema.optional(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
-}).strict();
+}).strict().superRefine((value, context) => {
+  const summaryAvailable = value.compositionSummaryStatus === "available";
+  if (summaryAvailable !== (value.compositionSummary !== undefined)) {
+    context.addIssue({
+      code: "custom",
+      message: "Only available schedule compositions may include a public summary.",
+      path: ["compositionSummary"],
+    });
+  }
+  if (
+    (value.compositionStatus === "missing") !==
+    (value.compositionSummaryStatus === "missing")
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Schedule composition and summary status must agree.",
+      path: ["compositionSummaryStatus"],
+    });
+  }
+});
 
 export type AssistantScheduleReadModel = z.infer<
   typeof assistantScheduleReadModelSchema

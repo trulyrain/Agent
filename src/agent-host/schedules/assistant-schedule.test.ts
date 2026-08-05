@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentHostDatabase } from "../database";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
-import { assistantScheduleTriggerSchema } from "./assistant-schedule-protocol";
+import {
+  assistantScheduleReadModelSchema,
+  assistantScheduleTriggerSchema,
+} from "./assistant-schedule-protocol";
 import { assistantSchedulePolicySnapshotHash } from "./assistant-schedule-policy";
 import { nextScheduleOccurrence } from "./assistant-schedule-recurrence";
 
@@ -52,6 +55,36 @@ const COMPOSITION_CORE = {
 const COMPOSITION = {
   ...COMPOSITION_CORE,
   policySnapshotHash: assistantSchedulePolicySnapshotHash(COMPOSITION_CORE),
+};
+const COMPOSITION_V2_ASSIGNMENTS = COMPOSITION_CORE.assignments.map(
+  (binding, index) => index === 0
+    ? {
+        ...binding,
+        runtimeProfileId: "runtime:codex-cli",
+        runtimeProfileRevision: 3,
+      }
+    : binding,
+);
+const COMPOSITION_V2_CORE = {
+  ...COMPOSITION_CORE,
+  schemaVersion: 2 as const,
+  assignments: COMPOSITION_V2_ASSIGNMENTS,
+  publicIdentitySnapshot: {
+    schemaVersion: 1 as const,
+    assignments: COMPOSITION_V2_ASSIGNMENTS.map((binding) => ({
+      role: binding.role,
+      agentDisplayName: `${binding.role} Agent`,
+      ownerKind: "runtimeProfileId" in binding
+        ? "runtime" as const
+        : "provider" as const,
+      ownerDisplayName: "Codex subscription",
+      modelDisplayName: "GPT 5.6 Terra",
+    })),
+  },
+};
+const COMPOSITION_V2 = {
+  ...COMPOSITION_V2_CORE,
+  policySnapshotHash: assistantSchedulePolicySnapshotHash(COMPOSITION_V2_CORE),
 };
 
 afterEach(async () => {
@@ -466,6 +499,103 @@ describe("AC-10A assistant schedule journal", () => {
       limit: 2,
       cursor: first.nextCursor,
     })).toThrow(/cursor/iu);
+    restartedDatabase.close();
+  });
+
+  it("projects only frozen v2 display identities and preserves legacy status across restart", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-summary-"));
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    const database = new AgentHostDatabase(databasePath);
+    const journal = new AssistantScheduleJournal(database);
+    journal.create({
+      idempotencyKey: "schedule:create:summary-v2",
+      scheduleId: "schedule:summary-v2",
+      displayName: "Frozen identities",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      composition: COMPOSITION_V2,
+      trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:30:00.000Z",
+    });
+    journal.create({
+      idempotencyKey: "schedule:create:summary-v1",
+      scheduleId: "schedule:summary-v1",
+      displayName: "Legacy identities",
+      projectId: PROJECT_ID,
+      request: REQUEST,
+      scopeCommitment: PROJECT_SCOPE_COMMITMENT,
+      composition: COMPOSITION,
+      trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:31:00.000Z",
+    });
+
+    const summary = journal.getReadModel("schedule:summary-v2")!;
+    expect(summary).toMatchObject({
+      compositionStatus: "captured",
+      compositionSummaryStatus: "available",
+      compositionSummary: {
+        schemaVersion: 1,
+        capturedAt: COMPOSITION_V2.capturedAt,
+        routingPolicy: "balanced",
+        assignments: expect.arrayContaining([{
+          role: "main",
+          agentDisplayName: "main Agent",
+          agentDefinitionRevision: 1,
+          ownerKind: "runtime",
+          ownerDisplayName: "Codex subscription",
+          ownerRevision: 3,
+          modelDisplayName: "GPT 5.6 Terra",
+          modelProfileRevision: 1,
+          reasoningEffort: "medium",
+        }]),
+      },
+    });
+    const json = JSON.stringify(summary);
+    for (const forbidden of [
+      REQUEST.blobRef,
+      REQUEST.sha256,
+      COMPOSITION_V2.snapshotId,
+      COMPOSITION_V2.policySnapshotHash,
+      COMPOSITION_V2.assignments[0]!.agentDefinitionId,
+      COMPOSITION_V2.assignments[0]!.packageId,
+      COMPOSITION_V2.assignments[0]!.packageDigestSha256,
+      COMPOSITION_V2.assignments[0]!.providerConnectionId,
+      "runtime:codex-cli",
+      COMPOSITION_V2.assignments[0]!.modelProfileId,
+      COMPOSITION_V2.assignments[0]!.permissionPolicyId,
+      COMPOSITION_V2.assignments[0]!.permissionPolicyHash,
+    ]) {
+      expect(json).not.toContain(forbidden);
+    }
+    expect(assistantScheduleReadModelSchema.safeParse({
+      ...summary,
+      compositionSummaryStatus: "legacy",
+    }).success).toBe(false);
+    const missingSummary = { ...summary };
+    delete missingSummary.compositionSummary;
+    expect(assistantScheduleReadModelSchema.safeParse(missingSummary).success)
+      .toBe(false);
+    expect(journal.getReadModel("schedule:summary-v1")).toMatchObject({
+      compositionStatus: "captured",
+      compositionSummaryStatus: "legacy",
+    });
+    expect(journal.getReadModel("schedule:summary-v1"))
+      .not.toHaveProperty("compositionSummary");
+    database.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    expect(restarted.getReadModel("schedule:summary-v2"))
+      .toEqual(summary);
+    expect(restarted.getReadModel("schedule:summary-v1")).toMatchObject({
+      compositionStatus: "captured",
+      compositionSummaryStatus: "legacy",
+    });
     restartedDatabase.close();
   });
 

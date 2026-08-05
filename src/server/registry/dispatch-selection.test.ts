@@ -211,7 +211,7 @@ describe("registered model dispatch selection", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const request = JSON.parse(String(init?.body));
       return Response.json({
-        protocolVersion: 3,
+        protocolVersion: 4,
         requestId: request.requestId,
         ok: true,
         result: {
@@ -327,7 +327,7 @@ describe("registered model dispatch selection", () => {
         status,
       });
       return Response.json({
-        protocolVersion: 3,
+        protocolVersion: 4,
         requestId: request.requestId,
         ok: true,
         result: {

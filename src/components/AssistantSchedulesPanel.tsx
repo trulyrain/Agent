@@ -28,6 +28,7 @@ import {
 
 import type {
   PublicAssistantSchedule,
+  PublicAssistantScheduleDetail,
   PublicAssistantScheduleHistoryEntry,
 } from "@/server/assistant-schedules/public";
 import { AssistantScheduleEditorDialog } from "./AssistantScheduleEditorDialog";
@@ -63,10 +64,10 @@ type ThreadOption = {
 type DetailTab = "overview" | "history";
 type EditorState =
   | { mode: "create" }
-  | { mode: "edit"; schedule: PublicAssistantSchedule };
+  | { mode: "edit"; schedule: PublicAssistantScheduleDetail };
 type TransitionState = {
   kind: AssistantScheduleTransitionKind;
-  schedule: PublicAssistantSchedule;
+  schedule: PublicAssistantScheduleDetail;
   operationId: string;
 };
 
@@ -92,7 +93,7 @@ export function AssistantSchedulesPanel({
   const [schedules, setSchedules] = useState<PublicAssistantSchedule[]>([]);
   const [nextCursor, setNextCursor] = useState<string>();
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>();
-  const [detail, setDetail] = useState<PublicAssistantSchedule>();
+  const [detail, setDetail] = useState<PublicAssistantScheduleDetail>();
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [historyEntries, setHistoryEntries] = useState<
     PublicAssistantScheduleHistoryEntry[]
@@ -160,7 +161,7 @@ export function AssistantSchedulesPanel({
     }
 
     setDetailLoading(true);
-    void requestJson<{ schedule: PublicAssistantSchedule }>(
+    void requestJson<{ schedule: PublicAssistantScheduleDetail }>(
       `/api/assistant/schedules/${encodeURIComponent(scheduleId)}`,
     ).then((result) => {
       if (
@@ -390,13 +391,7 @@ export function AssistantSchedulesPanel({
     historyGeneration.current += 1;
 
     if (scheduleMatchesCurrentList(schedule)) {
-      selectedScheduleIdRef.current = schedule.scheduleId;
-      setSelectedScheduleId(schedule.scheduleId);
-      setDetail(schedule);
-      setDetailError(undefined);
-      setDetailTab("overview");
-      mobileDetailOpenRef.current = true;
-      setMobileDetailOpen(true);
+      beginDetailLoad(schedule.scheduleId, true);
       queueMicrotask(() => detailHeading.current?.focus());
       return;
     }
@@ -414,7 +409,7 @@ export function AssistantSchedulesPanel({
     options: { deferRemovalFocus?: boolean } = {},
   ) {
     try {
-      const result = await requestJson<{ schedule: PublicAssistantSchedule }>(
+      const result = await requestJson<{ schedule: PublicAssistantScheduleDetail }>(
         `/api/assistant/schedules/${encodeURIComponent(scheduleId)}`,
       );
       const matchesCurrentList = scheduleMatchesCurrentList(result.schedule);
@@ -474,7 +469,7 @@ export function AssistantSchedulesPanel({
 
   function openTransition(
     kind: AssistantScheduleTransitionKind,
-    schedule: PublicAssistantSchedule,
+    schedule: PublicAssistantScheduleDetail,
   ) {
     setMutationError(undefined);
     setTransition({ kind, schedule, operationId: crypto.randomUUID() });
@@ -751,7 +746,7 @@ export function AssistantSchedulesPanel({
               </header>
 
               <div className="schedule-action-bar" aria-label="예약 업무 작업">
-                {displayedDetail.state === "paused" && (
+                {detail?.state === "paused" && (
                   <>
                     <button
                       type="button"
@@ -759,7 +754,7 @@ export function AssistantSchedulesPanel({
                         deferredEditorFocus.current = undefined;
                         setEditor({
                           mode: "edit",
-                          schedule: displayedDetail,
+                          schedule: detail,
                         });
                       }}
                     >
@@ -768,22 +763,22 @@ export function AssistantSchedulesPanel({
                     <button
                       type="button"
                       className="primary"
-                      disabled={displayedDetail.compositionStatus !== "captured"}
-                      aria-describedby={displayedDetail.compositionStatus !== "captured"
+                      disabled={detail.compositionStatus !== "captured"}
+                      aria-describedby={detail.compositionStatus !== "captured"
                         ? `${domId}-schedule-activation-reason`
                         : undefined}
-                      onClick={() => openTransition("activate", displayedDetail)}
+                      onClick={() => openTransition("activate", detail)}
                     >
                       <Play size={14} /> 활성화
                     </button>
                     <button
                       type="button"
                       className="schedule-archive-action"
-                      onClick={() => openTransition("archive", displayedDetail)}
+                      onClick={() => openTransition("archive", detail)}
                     >
                       <Archive size={14} /> 보관
                     </button>
-                    {displayedDetail.compositionStatus !== "captured" && (
+                    {detail.compositionStatus !== "captured" && (
                       <small id={`${domId}-schedule-activation-reason`}>
                         실행 구성이 없어 활성화할 수 없습니다. 수정에서 Agent 역할을
                         선택해도 기존 구성은 조용히 대체되지 않습니다.
@@ -791,29 +786,32 @@ export function AssistantSchedulesPanel({
                     )}
                   </>
                 )}
-                {displayedDetail.state === "active" && (
+                {detail?.state === "active" && (
                   <>
                     <button
                       type="button"
                       className="primary"
-                      onClick={() => openTransition("pause", displayedDetail)}
+                      onClick={() => openTransition("pause", detail)}
                     >
                       <Pause size={14} /> 일시정지
                     </button>
                     <small>수정과 보관은 일시정지한 뒤 가능합니다.</small>
                   </>
                 )}
-                {displayedDetail.state === "completed" && (
+                {detail?.state === "completed" && (
                   <button
                     type="button"
                     className="schedule-archive-action"
-                    onClick={() => openTransition("archive", displayedDetail)}
+                    onClick={() => openTransition("archive", detail)}
                   >
                     <Archive size={14} /> 보관
                   </button>
                 )}
-                {displayedDetail.state === "archived" && (
+                {detail?.state === "archived" && (
                   <small>보관된 일정은 읽기 전용입니다. 복원 기능은 아직 제공하지 않습니다.</small>
+                )}
+                {!detail && detailLoading && (
+                  <small role="status">최신 상세 상태를 확인한 뒤 작업할 수 있습니다.</small>
                 )}
               </div>
 
@@ -936,6 +934,13 @@ export function AssistantSchedulesPanel({
                     )}
                   />
                 </dl>
+                {detail && (
+                  <ScheduleCompositionSummary
+                    schedule={detail}
+                    locale={locale}
+                    timeZone={timeZone}
+                  />
+                )}
                 <p className="schedule-run-note">
                   <ShieldCheck size={14} />
                   “실행 요청 전달”은 Work 완료를 뜻하지 않습니다. 실제 성공·실패와
@@ -1068,6 +1073,143 @@ export function AssistantSchedulesPanel({
 
 function Fact({ label, value }: { label: string; value: string }) {
   return <div><dt>{label}</dt><dd>{value}</dd></div>;
+}
+
+function ScheduleCompositionSummary({
+  schedule,
+  locale,
+  timeZone,
+}: {
+  schedule: PublicAssistantScheduleDetail;
+  locale?: string;
+  timeZone?: string;
+}) {
+  const summary = schedule.compositionSummary;
+  if (schedule.compositionSummaryStatus === "available" && summary) {
+    return (
+      <section className="schedule-composition" aria-label="고정된 Agent 구성">
+        <header>
+          <span>
+            <strong>고정된 Agent 구성</strong>
+            <small>저장 시점의 이름과 revision입니다.</small>
+          </span>
+          <span className="schedule-composition-status available">고정됨</span>
+        </header>
+        <div className="schedule-composition-meta">
+          <span>고정 시각 {formatDateTime(summary.capturedAt, locale ?? "ko-KR", timeZone)}</span>
+          <span>라우팅 {routingPolicyLabel(summary.routingPolicy)}</span>
+        </div>
+        <ol className="schedule-composition-list">
+          {[...summary.assignments]
+            .sort((left, right) => roleOrder(left.role) - roleOrder(right.role))
+            .map((assignment) => (
+              <li key={assignment.role}>
+                <strong>{agentRoleLabel(assignment.role)}</strong>
+                <dl>
+                  <div>
+                    <dt>Agent</dt>
+                    <dd>{assignment.agentDisplayName} <small>r{assignment.agentDefinitionRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>{assignment.ownerKind === "runtime" ? "Runtime" : "공급자"}</dt>
+                    <dd>{assignment.ownerDisplayName} <small>r{assignment.ownerRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>모델</dt>
+                    <dd>{assignment.modelDisplayName} <small>r{assignment.modelProfileRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>추론 강도</dt>
+                    <dd>{reasoningEffortLabel(assignment.reasoningEffort)}</dd>
+                  </div>
+                </dl>
+              </li>
+            ))}
+        </ol>
+      </section>
+    );
+  }
+
+  const legacy = schedule.compositionSummaryStatus === "legacy";
+  return (
+    <section className={`schedule-composition empty ${legacy ? "legacy" : "missing"}`} aria-label="고정된 Agent 구성">
+      <header>
+        <span>
+          <strong>고정된 Agent 구성</strong>
+          <small>{legacy
+            ? "기존 예약은 실행 구성 이름을 저장하지 않았습니다."
+            : "실행 구성이 없어 활성화할 수 없습니다."}</small>
+        </span>
+        <span className={`schedule-composition-status ${legacy ? "legacy" : "missing"}`}>
+          {legacy ? "기존 예약 · 이름 요약 없음" : "구성 누락"}
+        </span>
+      </header>
+    </section>
+  );
+}
+
+const scheduleRoleOrder: Record<string, number> = {
+  main: 0,
+  planner: 10,
+  researcher: 20,
+  coder: 30,
+  tester: 40,
+  architect: 50,
+  deployer: 60,
+  "usage-monitor": 70,
+  analyst: 80,
+  synthesizer: 90,
+  custom: 100,
+  verifier: 110,
+};
+
+function roleOrder(role: string) {
+  return scheduleRoleOrder[role] ?? 100;
+}
+
+const scheduleRoleLabels: Record<string, string> = {
+  main: "Main",
+  planner: "기획",
+  researcher: "Research",
+  coder: "Code",
+  tester: "Test",
+  architect: "Architecture",
+  deployer: "Deployment",
+  "usage-monitor": "Usage monitoring",
+  analyst: "Analysis",
+  verifier: "품질 점검",
+  synthesizer: "Synthesis",
+  custom: "Custom",
+};
+
+function agentRoleLabel(role: string) {
+  return scheduleRoleLabels[role] ?? role;
+}
+
+const scheduleReasoningLabels: Record<string, string> = {
+  auto: "자동",
+  minimal: "최소",
+  low: "낮음",
+  medium: "보통",
+  high: "높음",
+  xhigh: "매우 높음",
+  max: "최대",
+  ultra: "울트라",
+};
+
+function reasoningEffortLabel(value: string) {
+  return scheduleReasoningLabels[value] ?? value;
+}
+
+const scheduleRoutingPolicyLabels: Record<string, string> = {
+  economy: "경제성 우선",
+  balanced: "균형",
+  quality: "품질 우선",
+  fast: "속도 우선",
+};
+
+function routingPolicyLabel(value: string) {
+  return scheduleRoutingPolicyLabels[value] ?? value;
 }
 
 function ScheduleStateIcon({

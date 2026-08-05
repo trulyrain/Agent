@@ -40,9 +40,9 @@ const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
 const TIMESTAMP = "2026-07-17T01:02:03.000Z";
 
-describe("Agent Host protocol v3 runtime contract", () => {
+describe("Agent Host protocol v4 runtime contract", () => {
   it("preserves existing RPC methods and adds runtime session and terminal projection methods", () => {
-    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(3);
+    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(4);
     expect(AGENT_HOST_SCHEMA_VERSION).toBe(9);
     expect(rpcMethodSchema.options).toEqual(
       expect.arrayContaining([
@@ -111,7 +111,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
     );
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-remote-authorization",
         method: "remote.operation.authorize",
         params,
@@ -133,7 +133,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
       expectedVersion: 2,
     };
     const request = {
-      protocolVersion: 3 as const,
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
       requestId: "request-schedule-pause",
       method: "assistant.schedule.pause" as const,
       idempotencyKey,
@@ -370,7 +370,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
 
     expect(
       rpcRequestSchema.parse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-start",
         method: "runtime.session.start",
         idempotencyKey: "runtime-start-key",
@@ -383,7 +383,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
 
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-start",
         method: "runtime.session.start",
         params,
@@ -400,7 +400,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
     };
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-cancel",
         method: "runtime.session.cancel",
         params: cancelParams,
@@ -408,7 +408,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
     ).toBe(false);
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-cancel",
         method: "runtime.session.cancel",
         idempotencyKey: "runtime-cancel-key",
@@ -489,7 +489,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
     ]) {
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 3,
+          protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
           requestId: "request-idempotency-validation",
           method: "runtime.session.start",
           idempotencyKey,
@@ -523,7 +523,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
     );
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: `request-smuggle-${field}`,
         method: "runtime.session.start",
         idempotencyKey: "runtime-start-key",
@@ -763,7 +763,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
   });
 });
 
-describe("Agent Host protocol v3 outbox RPC contract", () => {
+describe("Agent Host protocol v4 outbox RPC contract", () => {
   it("defaults bounded list params and keeps list and ack requests strict", () => {
     expect(outboxListParamsSchema.parse({})).toEqual({
       afterSequence: 0,
@@ -792,7 +792,7 @@ describe("Agent Host protocol v3 outbox RPC contract", () => {
 
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-outbox-list",
         method: "outbox.list",
         params: { limit: 501 },
@@ -800,7 +800,7 @@ describe("Agent Host protocol v3 outbox RPC contract", () => {
     ).toBe(false);
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-outbox-ack",
         method: "outbox.ack",
         params: { sequence: 1, extra: true },
@@ -808,7 +808,7 @@ describe("Agent Host protocol v3 outbox RPC contract", () => {
     ).toBe(false);
     expect(
       rpcRequestSchema.parse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-terminal-outbox",
         method: "runtime.outbox.listTerminal",
         params: { afterSequence: 10, limit: 25 },
@@ -819,7 +819,7 @@ describe("Agent Host protocol v3 outbox RPC contract", () => {
     });
     expect(
       rpcRequestSchema.safeParse({
-        protocolVersion: 3,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: "request-runtime-terminal-outbox-invalid",
         method: "runtime.outbox.listTerminal",
         params: { afterSequence: -1 },
@@ -895,7 +895,7 @@ describe("Agent Host protocol v3 outbox RPC contract", () => {
   });
 });
 
-describe("Agent Host protocol v3 terminal-consumer contract", () => {
+describe("Agent Host protocol v4 terminal-consumer contract", () => {
   const tuple = {
     consumerId: "ari-runtime-chat-v1" as const,
     outboxSequence: 9,
@@ -1065,7 +1065,7 @@ describe("Agent Host protocol v3 terminal-consumer contract", () => {
     });
   });
 
-  it("negotiates protocol v3 and rejects old envelopes for every terminal method", () => {
+  it("negotiates protocol v4 and rejects v3 envelopes for every terminal method", () => {
     for (const [method, params] of [
       [
         "runtime.terminal.claimDue",
@@ -1086,7 +1086,7 @@ describe("Agent Host protocol v3 terminal-consumer contract", () => {
     ] as const) {
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 3,
+          protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
           requestId: `request-${method}`,
           method,
           params,
@@ -1094,7 +1094,7 @@ describe("Agent Host protocol v3 terminal-consumer contract", () => {
       ).toBe(true);
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 2,
+          protocolVersion: 3,
           requestId: `request-old-${method}`,
           method,
           params,

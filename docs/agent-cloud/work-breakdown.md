@@ -563,8 +563,18 @@ Host-clock one-off mutation guard를 구현했다. focused Vitest 5 files / 77 t
 230 files / 1,616 tests 중 229 files·1,613 tests 통과, 1 file·3 tests 의도된 skip과 Schedule
 Playwright desktop/768px/360px 9 cases가 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, 안전한 Agent/model 요약,
-구성 재고정, pause→resume의
+AC-10F-S4는 신규 composition v2에 캡처 시점의 bounded Agent·Provider/Runtime·model 표시
+이름을 exact authority assignment와 1:1로 동결한다. v1 parse bytes와 정책 hash는 유지하고
+v2는 별도 authority hash domain을 사용하되 표시 이름 자체는 실행 권한 hash에서 제외한다.
+RPC 응답 계약 변경은 exact health negotiation의 Host version `0.4.4-ac10f-s4`로 구형
+Host/Web 조합을 본문 파싱 전에 거절하며 C0/C1 및 Unicode format 문자는 표시 이름에서
+fail closed한다.
+Host read model은 내부 ID·package·policy·request/path 없이 revision과 표시 이름만 요약하며,
+Web 목록/mutation은 compact 상태를 유지하고 상세 GET만 화이트리스트 요약을 제공한다.
+기존 v1은 자동 재작성하지 않고 `legacy`, 구성 없음은 `missing`으로 구분한다.
+통합 Vitest 13 files / 141 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, 구성 재고정, pause→resume의
 전용 provenance/history는 아직 없다. cross-process stale lock은
 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
 temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.

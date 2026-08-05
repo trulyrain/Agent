@@ -365,7 +365,7 @@ async function rpc(baseUrl, method, params) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      protocolVersion: 3,
+      protocolVersion: 4,
       requestId: randomUUID(),
       method,
       params,

@@ -79,7 +79,7 @@ describe("AC-08E package evaluation", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const request = JSON.parse(String(init?.body)) as { requestId: string; method: string };
       return Response.json({
-        protocolVersion: 3,
+        protocolVersion: 4,
         requestId: request.requestId,
         ok: true,
         result: request.method === "agent.package.get"

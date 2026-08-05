@@ -123,7 +123,7 @@ describe("Agent Cloud launcher contract", () => {
     expect(source).toContain(
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
-    expect(source).toContain("$expectedProtocolVersion = 3");
+    expect(source).toContain("$expectedProtocolVersion = 4");
     expect(source).toContain("$expectedSchemaVersion = 9");
   });
 

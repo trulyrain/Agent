@@ -64,6 +64,15 @@ test("Schedules reads list, detail and history with state-accurate controls", as
   await expect(panel.getByText("실행 요청 전달", { exact: true }))
     .toBeVisible();
   await expect(panel.getByText("고정된 실행 구성 있음")).toBeVisible();
+  const composition = panel.getByRole("region", { name: "고정된 Agent 구성" });
+  await expect(composition).toBeVisible();
+  await expect(composition.getByText("Ari Main Agent", { exact: false }).first()).toBeVisible();
+  await expect(composition.getByText("Codex CLI", { exact: false }).first()).toBeVisible();
+  await expect(composition.getByText("GPT-5.6-Terra", { exact: false }).first()).toBeVisible();
+  await expect(composition.getByText("품질 점검", { exact: true })).toBeVisible();
+  await expect(composition.getByText("보통", { exact: true }).first()).toBeVisible();
+  await expect(composition).not.toContainText("agent:main-internal");
+  await expect(composition).not.toContainText("model:terra-internal");
 
   await panel.getByRole("tab", { name: "이력" }).click();
   await expect(panel.getByText("일정 활성화", { exact: true })).toBeVisible();
@@ -116,13 +125,30 @@ test("Schedules reads list, detail and history with state-accurate controls", as
     ),
   ).toEqual([]);
 
+  const responsiveBack = panel.getByRole("button", {
+    name: "예약 업무로 돌아가기",
+  });
+  if (await responsiveBack.isVisible()) await responsiveBack.click();
+  await panel.getByRole("button", { name: /주간 보고서/ }).click();
+  await expect(panel.getByText("구성 누락", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "활성화", exact: true }))
+    .toBeDisabled();
+  if (await responsiveBack.isVisible()) await responsiveBack.click();
+
   await selectProject(page, transitionProject.name);
   await expect(panel).toBeVisible();
   const transitionName = `${transitionProject.name} 일정`;
-  await expect(panel.getByRole("button", { name: new RegExp(transitionName) }))
-    .toBeVisible();
+  const transitionItem = panel.getByRole("button", {
+    name: new RegExp(transitionName),
+  });
+  await expect(transitionItem).toBeVisible();
+  if (!await panel.getByRole("heading", { name: transitionName }).isVisible()) {
+    await transitionItem.click();
+  }
   await expect(panel.getByRole("combobox", { name: "프로젝트" }))
     .toHaveValue(transitionProject.id);
+  await expect(panel.getByText("기존 예약 · 이름 요약 없음", { exact: true }))
+    .toBeVisible();
   await expect.poll(() => observedProjectFilters.at(-1))
     .toBe(transitionProject.id);
 });
@@ -248,9 +274,13 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     specialistRoles: ["researcher"],
   });
   expect(mock.requests.create[0]).not.toHaveProperty("requestedAt");
+  expect(mock.detailReads).toBeGreaterThanOrEqual(1);
 
   await panel.getByRole("button", { name: "수정", exact: true }).click();
   editor = page.getByRole("dialog", { name: "예약 업무 수정" });
+  await expect(editor.getByText("저장된 구성은 자동 대체되지 않습니다.", { exact: false }))
+    .toBeVisible();
+  await expect(editor.getByText("Ari Main Agent", { exact: false }).first()).toBeVisible();
   await expect(editor.getByLabel("Work 지시 교체")).toHaveValue("");
   await editor.getByLabel("이름").fill("매일 검증 리서치");
   await editor.getByRole("button", { name: "변경사항 저장" }).click();
@@ -260,6 +290,7 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   expect(mock.requests.update[0]).not.toHaveProperty("instruction");
   expect(mock.requests.update[0]).not.toHaveProperty("specialistRoles");
   expect(mock.requests.update[0]).not.toHaveProperty("requestedAt");
+  expect(mock.detailReads).toBeGreaterThanOrEqual(2);
 
   const activate = panel.getByRole("button", { name: "활성화", exact: true });
   await activate.click();
@@ -433,6 +464,7 @@ async function mockScheduleMutationApi(
     requests,
     conflictOnNextUpdate: false,
     archiveOnNextConflict: false,
+    detailReads: 0,
   };
   let schedule: ReturnType<typeof mutationSchedule> | undefined;
 
@@ -482,8 +514,9 @@ async function mockScheduleMutationApi(
       return;
     }
     if (method === "GET") {
+      control.detailReads += 1;
       await respond(schedule ? 200 : 404, schedule
-        ? { schedule }
+        ? { schedule: scheduleDetail(schedule) }
         : { error: "예약 업무를 찾을 수 없습니다." });
       return;
     }
@@ -630,10 +663,10 @@ async function mockScheduleApi(page: Page, options: {
         headers: { "cache-control": "no-store" },
         body: JSON.stringify({
           schedule: id === "schedule:weekly"
-            ? weeklySchedule(options.sourceProjectId)
+            ? scheduleDetail(weeklySchedule(options.sourceProjectId), "missing")
             : id === transition.scheduleId
-              ? transition
-              : researchSchedule(options.sourceProjectId),
+              ? scheduleDetail(transition, "legacy")
+              : scheduleDetail(researchSchedule(options.sourceProjectId)),
         }),
       });
       return;
@@ -722,5 +755,61 @@ function transitionSchedule(project: ProjectRecord) {
     ...researchSchedule(project.id),
     scheduleId: `schedule:project-${project.id}`,
     displayName: `${project.name} 일정`,
+  };
+}
+
+function scheduleDetail<T extends object>(
+  schedule: T,
+  status: "available" | "legacy" | "missing" = "available",
+) {
+  if (status !== "available") {
+    return {
+      ...schedule,
+      compositionSummaryStatus: status,
+    };
+  }
+  return {
+    ...schedule,
+    compositionSummaryStatus: "available" as const,
+    compositionSummary: {
+      schemaVersion: 1 as const,
+      capturedAt: "2026-08-01T00:00:00.000Z",
+      routingPolicy: "balanced" as const,
+      assignments: [
+        {
+          role: "main",
+          agentDisplayName: "Ari Main Agent",
+          agentDefinitionRevision: 7,
+          ownerKind: "runtime" as const,
+          ownerDisplayName: "Codex CLI",
+          ownerRevision: 4,
+          modelDisplayName: "GPT-5.6-Terra",
+          modelProfileRevision: 3,
+          reasoningEffort: "medium" as const,
+        },
+        {
+          role: "researcher",
+          agentDisplayName: "Official Source Research Agent",
+          agentDefinitionRevision: 5,
+          ownerKind: "provider" as const,
+          ownerDisplayName: "all4land LLM",
+          ownerRevision: 2,
+          modelDisplayName: "Research Model",
+          modelProfileRevision: 8,
+          reasoningEffort: "high" as const,
+        },
+        {
+          role: "verifier",
+          agentDisplayName: "Quality Verification Agent",
+          agentDefinitionRevision: 6,
+          ownerKind: "runtime" as const,
+          ownerDisplayName: "Codex CLI",
+          ownerRevision: 4,
+          modelDisplayName: "GPT-5.6-Terra",
+          modelProfileRevision: 3,
+          reasoningEffort: "medium" as const,
+        },
+      ],
+    },
   };
 }

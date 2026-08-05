@@ -16,7 +16,10 @@ import {
   encodeAssistantScheduleInstruction,
   sha256Bytes,
 } from "@/server/assistant-schedules/mutations";
-import { publicAssistantSchedule } from "@/server/assistant-schedules/public";
+import {
+  publicAssistantSchedule,
+  publicAssistantScheduleDetail,
+} from "@/server/assistant-schedules/public";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
 import { StoreConflictError } from "@/server/store";
@@ -36,7 +39,7 @@ export async function GET(request: Request, context: RouteContext) {
       .getAssistantSchedule(input.scheduleId);
     if (!result.schedule) return notFound();
     return NextResponse.json({
-      schedule: publicAssistantSchedule(result.schedule),
+      schedule: publicAssistantScheduleDetail(result.schedule),
     }, {
       headers: { "cache-control": "no-store" },
     });

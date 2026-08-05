@@ -10,6 +10,7 @@ import {
 import type {
   AssistantScheduleScopeCommitment,
 } from "@/agent-host/schedules/assistant-schedule-scope-protocol";
+import type { RegistryCollections } from "@/core/registry";
 import type { AriStoreData, Project, Role, Thread } from "@/core/types";
 import {
   requireAgentHostClient,
@@ -52,6 +53,7 @@ const specialistRolesSchema = z.array(specialistRoleSchema)
 
 const operationIdSchema = z.string().uuid().toLowerCase();
 const displayNameSchema = z.string().trim().min(1).max(160);
+const UNSAFE_FROZEN_DISPLAY_NAME = /[\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
 
 export const assistantScheduleCreateWebSchema = z.object({
   operationId: operationIdSchema,
@@ -234,6 +236,10 @@ export async function captureAssistantScheduleComposition(
     );
   }
 
+  // Capture one immutable Registry view for every public identity label. The
+  // resolver may only select IDs/revisions that exist in this exact view;
+  // current Registry names must never be joined onto an old Schedule later.
+  const registry = await dependencies.runtime.store.registrySnapshot();
   const roles: Role[] = ["main", ...input.specialistRoles, "verifier"];
   const selections = await Promise.all(roles.map(async (role) => ({
     role,
@@ -249,13 +255,18 @@ export async function captureAssistantScheduleComposition(
     );
   }
 
-  const assignments = await Promise.all(selections.map(async ({
+  const capturedAssignments = await Promise.all(selections.map(async ({
     role,
     selection: candidate,
   }) => {
     const selection = candidate as ResolvedAgentModelSelection & {
       packageBinding: NonNullable<ResolvedAgentModelSelection["packageBinding"]>;
     };
+    const publicIdentity = freezePublicIdentity(
+      role,
+      selection,
+      registry,
+    );
     const catalog = (await dependencies.client.getAgentPackage(
       selection.packageBinding.packageId,
     )).catalog;
@@ -271,42 +282,124 @@ export async function captureAssistantScheduleComposition(
       );
     }
     return {
-      role,
-      agentDefinitionId: selection.agentDefinitionId,
-      agentDefinitionRevision: selection.agentDefinitionRevision,
-      packageId: selection.packageBinding.packageId,
-      packageCatalogVersion: catalog.catalogVersion,
-      packageDigestSha256: selection.packageBinding.digestSha256,
-      providerConnectionId: selection.ownerProfileId,
-      providerConnectionRevision: selection.ownerProfileRevision,
-      modelProfileId: selection.modelProfileId,
-      modelProfileRevision: selection.modelProfileRevision,
-      ...(selection.runtimeProfileId
-        ? {
-            runtimeProfileId: selection.runtimeProfileId,
-            runtimeProfileRevision: selection.runtimeProfileRevision!,
-          }
-        : {}),
-      reasoningEffort: selection.reasoningEffort,
-      permissionPolicyId: selection.permissionPolicyId,
-      permissionPolicyHash: scheduledBindingPermissionPolicyHash({
-        ...selection,
-        packageBinding: selection.packageBinding,
-      }),
+      binding: {
+        role,
+        agentDefinitionId: selection.agentDefinitionId,
+        agentDefinitionRevision: selection.agentDefinitionRevision,
+        packageId: selection.packageBinding.packageId,
+        packageCatalogVersion: catalog.catalogVersion,
+        packageDigestSha256: selection.packageBinding.digestSha256,
+        providerConnectionId: selection.ownerProfileId,
+        providerConnectionRevision: selection.ownerProfileRevision,
+        modelProfileId: selection.modelProfileId,
+        modelProfileRevision: selection.modelProfileRevision,
+        ...(selection.runtimeProfileId
+          ? {
+              runtimeProfileId: selection.runtimeProfileId,
+              runtimeProfileRevision: selection.runtimeProfileRevision!,
+            }
+          : {}),
+        reasoningEffort: selection.reasoningEffort,
+        permissionPolicyId: selection.permissionPolicyId,
+        permissionPolicyHash: scheduledBindingPermissionPolicyHash({
+          ...selection,
+          packageBinding: selection.packageBinding,
+        }),
+      },
+      publicIdentity,
     };
   }));
 
   const composition = assistantScheduleCompositionSchema.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     snapshotId: `snapshot:schedule:${input.operationId}`,
     policySnapshotHash: "0".repeat(64),
     routingPolicy: "balanced",
-    assignments,
+    assignments: capturedAssignments.map((item) => item.binding),
+    publicIdentitySnapshot: {
+      schemaVersion: 1,
+      assignments: capturedAssignments.map((item) => item.publicIdentity),
+    },
     capturedAt: dependencies.now(),
   });
   composition.policySnapshotHash =
     assistantSchedulePolicySnapshotHash(composition);
   return assistantScheduleCompositionSchema.parse(composition);
+}
+
+function freezePublicIdentity(
+  role: Role,
+  selection: ResolvedAgentModelSelection,
+  registry: RegistryCollections,
+) {
+  const agent = registry.agentDefinitions.find((item) =>
+    item.id === selection.agentDefinitionId &&
+    item.revision === selection.agentDefinitionRevision);
+  const model = registry.modelProfiles.find((item) =>
+    item.id === selection.modelProfileId &&
+    item.revision === selection.modelProfileRevision);
+  if (!agent || !model) throwRegistryCompositionDrift();
+
+  if (selection.runtimeProfileId) {
+    const runtimeRevision = selection.runtimeProfileRevision;
+    const runtime = registry.runtimeProfiles.find((item) =>
+      item.id === selection.runtimeProfileId &&
+      item.revision === runtimeRevision);
+    if (
+      runtimeRevision === undefined ||
+      !runtime ||
+      selection.ownerProfileId !== selection.runtimeProfileId ||
+      selection.ownerProfileRevision !== runtimeRevision ||
+      model.runtimeProfileId !== runtime.id ||
+      model.providerConnectionId !== undefined
+    ) {
+      throwRegistryCompositionDrift();
+    }
+    return {
+      role,
+      agentDisplayName: frozenDisplayName(agent.displayName),
+      ownerKind: "runtime" as const,
+      ownerDisplayName: frozenDisplayName(runtime.displayName),
+      modelDisplayName: frozenDisplayName(model.displayName),
+    };
+  }
+
+  const provider = registry.providerConnections.find((item) =>
+    item.id === selection.ownerProfileId &&
+    item.revision === selection.ownerProfileRevision);
+  if (
+    selection.runtimeProfileRevision !== undefined ||
+    !provider ||
+    model.providerConnectionId !== provider.id ||
+    model.runtimeProfileId !== undefined
+  ) {
+    throwRegistryCompositionDrift();
+  }
+  return {
+    role,
+    agentDisplayName: frozenDisplayName(agent.displayName),
+    ownerKind: "provider" as const,
+    ownerDisplayName: frozenDisplayName(provider.displayName),
+    modelDisplayName: frozenDisplayName(model.displayName),
+  };
+}
+
+function frozenDisplayName(value: string) {
+  if (
+    value !== value.trim() ||
+    value.length < 1 ||
+    value.length > 160 ||
+    UNSAFE_FROZEN_DISPLAY_NAME.test(value)
+  ) {
+    throwRegistryCompositionDrift();
+  }
+  return value;
+}
+
+function throwRegistryCompositionDrift(): never {
+  throw new StoreConflictError(
+    "예약 업무 Agent 구성을 고정하는 동안 Registry가 변경되었거나 표시 이름이 유효하지 않습니다. 다시 시도하세요.",
+  );
 }
 
 export async function captureAssistantScheduleScopeCommitment(

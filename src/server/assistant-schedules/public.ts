@@ -43,6 +43,44 @@ export function publicAssistantSchedule(schedule: AssistantScheduleReadModel) {
   };
 }
 
+/**
+ * Detail-only projection of the immutable public identity snapshot. The list
+ * and mutation responses intentionally stay compact, while this projection
+ * repeats an explicit whitelist so authority IDs, hashes and request refs can
+ * never cross the browser boundary with a future Host schema addition.
+ */
+export function publicAssistantScheduleDetail(
+  schedule: AssistantScheduleReadModel,
+) {
+  return {
+    ...publicAssistantSchedule(schedule),
+    compositionSummaryStatus: schedule.compositionSummaryStatus,
+    ...(schedule.compositionSummary
+      ? {
+          compositionSummary: {
+            schemaVersion: schedule.compositionSummary.schemaVersion,
+            capturedAt: schedule.compositionSummary.capturedAt,
+            routingPolicy: schedule.compositionSummary.routingPolicy,
+            assignments: schedule.compositionSummary.assignments.map(
+              (assignment) => ({
+                role: assignment.role,
+                agentDisplayName: assignment.agentDisplayName,
+                agentDefinitionRevision:
+                  assignment.agentDefinitionRevision,
+                ownerKind: assignment.ownerKind,
+                ownerDisplayName: assignment.ownerDisplayName,
+                ownerRevision: assignment.ownerRevision,
+                modelDisplayName: assignment.modelDisplayName,
+                modelProfileRevision: assignment.modelProfileRevision,
+                reasoningEffort: assignment.reasoningEffort,
+              }),
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
 export function publicAssistantScheduleHistoryEntry(
   entry: AssistantScheduleHistoryEntry,
 ) {
@@ -82,6 +120,9 @@ function publicTrigger(trigger: AssistantScheduleReadModel["trigger"]) {
 
 export type PublicAssistantSchedule = ReturnType<
   typeof publicAssistantSchedule
+>;
+export type PublicAssistantScheduleDetail = ReturnType<
+  typeof publicAssistantScheduleDetail
 >;
 export type PublicAssistantScheduleHistoryEntry = ReturnType<
   typeof publicAssistantScheduleHistoryEntry

@@ -97,6 +97,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
           state: "paused",
           version: 1,
           compositionStatus: "captured",
+          compositionSummaryStatus: "legacy",
           createdAt: "2026-08-05T12:00:00.000Z",
         },
       });

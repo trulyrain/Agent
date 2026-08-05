@@ -15,7 +15,9 @@ export function assistantSchedulePolicySnapshotHash(
   composition: SchedulePolicySnapshot,
 ): string {
   return payloadHash({
-    domain: "ari-assistant-schedule-policy-v1",
+    domain: composition.schemaVersion === 1
+      ? "ari-assistant-schedule-policy-v1"
+      : "ari-assistant-schedule-policy-v2",
     schemaVersion: composition.schemaVersion,
     routingPolicy: composition.routingPolicy,
     budgetLimitMicrousd: composition.budgetLimitMicrousd ?? null,

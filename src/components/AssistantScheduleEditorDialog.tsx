@@ -16,7 +16,7 @@ import {
   type FormEvent,
 } from "react";
 
-import type { PublicAssistantSchedule } from "@/server/assistant-schedules/public";
+import type { PublicAssistantScheduleDetail } from "@/server/assistant-schedules/public";
 import { AccessibleDialog } from "./AccessibleDialog";
 import {
   assistantScheduleDraftFingerprint,
@@ -78,7 +78,7 @@ export function AssistantScheduleEditorDialog({
   onClose,
 }: {
   mode: AssistantScheduleEditorMode;
-  schedule?: PublicAssistantSchedule;
+  schedule?: PublicAssistantScheduleDetail;
   projects: ProjectOption[];
   threads: ThreadOption[];
   activeProjectId?: string;
@@ -681,7 +681,11 @@ export function AssistantScheduleEditorDialog({
             ) : (
               <div className="schedule-editor-locked">
                 <LockKeyhole aria-hidden="true" size={18} />
-                <span><strong>저장된 실행 구성을 유지합니다</strong><small>Agent와 모델을 조용히 대체하지 않습니다. 구성 재고정은 별도 검증 흐름이 준비된 뒤 제공합니다.</small></span>
+                <div>
+                  <strong>저장된 실행 구성을 유지합니다</strong>
+                  <small>저장된 구성은 자동 대체되지 않습니다. 구성 재고정은 별도 검증 흐름이 준비된 뒤 제공합니다.</small>
+                  {schedule && <EditorCompositionSummary schedule={schedule} />}
+                </div>
               </div>
             )}
           </fieldset>
@@ -710,6 +714,126 @@ export function AssistantScheduleEditorDialog({
       </form>
     </AccessibleDialog>
   );
+}
+
+function EditorCompositionSummary({
+  schedule,
+}: {
+  schedule: PublicAssistantScheduleDetail;
+}) {
+  const summary = schedule.compositionSummary;
+  if (schedule.compositionSummaryStatus === "available" && summary) {
+    return (
+      <div className="schedule-editor-composition" aria-label="저장된 고정 Agent 구성">
+        <p>
+          <span>{editorRoutingPolicyLabel(summary.routingPolicy)}</span>
+          <span>{new Intl.DateTimeFormat(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+          }).format(new Date(summary.capturedAt))} 고정</span>
+        </p>
+        <ol className="schedule-composition-list compact">
+          {[...summary.assignments]
+            .sort((left, right) => editorRoleOrder(left.role) - editorRoleOrder(right.role))
+            .map((assignment) => (
+              <li key={assignment.role}>
+                <strong>{editorRoleLabel(assignment.role)}</strong>
+                <dl>
+                  <div>
+                    <dt>Agent</dt>
+                    <dd>{assignment.agentDisplayName} <small>r{assignment.agentDefinitionRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>{assignment.ownerKind === "runtime" ? "Runtime" : "공급자"}</dt>
+                    <dd>{assignment.ownerDisplayName} <small>r{assignment.ownerRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>모델</dt>
+                    <dd>{assignment.modelDisplayName} <small>r{assignment.modelProfileRevision}</small></dd>
+                  </div>
+                  <div>
+                    <dt>추론 강도</dt>
+                    <dd>{editorReasoningLabel(assignment.reasoningEffort)}</dd>
+                  </div>
+                </dl>
+              </li>
+            ))}
+        </ol>
+      </div>
+    );
+  }
+
+  return (
+    <p className={`schedule-editor-composition-state ${schedule.compositionSummaryStatus}`}>
+      {schedule.compositionSummaryStatus === "legacy"
+        ? "기존 예약 · 이름 요약 없음"
+        : "구성 누락 · 활성화 불가"}
+    </p>
+  );
+}
+
+const editorRoleRanks: Record<string, number> = {
+  main: 0,
+  planner: 10,
+  researcher: 20,
+  coder: 30,
+  tester: 40,
+  architect: 50,
+  deployer: 60,
+  "usage-monitor": 70,
+  analyst: 80,
+  synthesizer: 90,
+  custom: 100,
+  verifier: 110,
+};
+
+function editorRoleOrder(role: string) {
+  return editorRoleRanks[role] ?? 100;
+}
+
+const editorRoleLabels: Record<string, string> = {
+  main: "Main",
+  planner: "기획",
+  researcher: "Research",
+  coder: "Code",
+  tester: "Test",
+  architect: "Architecture",
+  deployer: "Deployment",
+  "usage-monitor": "Usage monitoring",
+  analyst: "Analysis",
+  verifier: "품질 점검",
+  synthesizer: "Synthesis",
+  custom: "Custom",
+};
+
+function editorRoleLabel(role: string) {
+  return editorRoleLabels[role] ?? role;
+}
+
+const editorReasoningLabels: Record<string, string> = {
+  auto: "자동",
+  minimal: "최소",
+  low: "낮음",
+  medium: "보통",
+  high: "높음",
+  xhigh: "매우 높음",
+  max: "최대",
+  ultra: "울트라",
+};
+
+function editorReasoningLabel(value: string) {
+  return editorReasoningLabels[value] ?? value;
+}
+
+const editorRoutingPolicyLabels: Record<string, string> = {
+  economy: "경제성 우선",
+  balanced: "균형 라우팅",
+  quality: "품질 우선",
+  fast: "속도 우선",
+};
+
+function editorRoutingPolicyLabel(value: string) {
+  return editorRoutingPolicyLabels[value] ?? value;
 }
 
 function messageFromError(error: unknown) {
