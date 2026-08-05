@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정·pause→resume provenance, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정·pause→resume provenance, AC-10G-1 request stage lease/reference-aware GC·AC-10G-2 durable Project/Thread lifecycle fence·startup recovery와 AC-10G-3 schema v10 bounded history query 구현. 보관 복원(S7)·승인 알림·native/closed-page delivery·실제 Provider 운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -287,6 +287,30 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   전달한다. deterministic binding ID와 operation replay로 commit 응답 유실을 복구하고,
   파일시스템 오류나 linked path를 browser 오류에 노출하지 않는다.
 
+### AC-10G-3 bounded history query와 schema v10
+
+- schema v10은 `outbox_events`에서 `aggregate_type = 'assistant-schedule'`인 행에만
+  `(aggregate_id, aggregate_version, sequence)` partial index를 추가한다. history의 head와
+  cursor page query 및 provenance query는 exact Schedule ID와 version/sequence를 이 index로
+  찾으며 unrelated aggregate 전체를 scan하지 않는다.
+- provenance query는 lifecycle ledger 전체의 version 연속성·유일성과 activation/pause 경계를
+  SQL에서 검증하되 Node에는 summary 1행과 현재 page가 요청한 `(sequence, aggregateVersion)`의
+  activation detail만 반환한다. page 밖의 손상된 pause/scope-blocked payload도 fail closed하지만
+  raw payload는 결과나 오류에 싣지 않는다.
+- 코드 계약은 global RPC protocol v5, Host `0.4.6-ac10g3`, DB schema v10이다. 기존 v9 DB를
+  암묵적으로 열거나 online migration하지 않는다. Host를 중지한 상태의 exact v9 image만
+  `npm run upgrade:agent-host:v10`으로 명시적으로 올린다.
+- offline upgrade는 sidecar·live writer·hard-linked source·artifact collision을 먼저 거절하고,
+  source/backup/target의 byte identity, migration manifest/checksum과 schema fingerprint를 검증한다.
+  backup과 receipt는 owned file identity를 추적하는 no-replace hard-link publication을 사용해
+  경합 중 생긴 외부 경로를 덮어쓰거나 삭제하지 않는다.
+- `npm run rollback:agent-host:v10`은 receipt와 backup에 정확히 대응하고 migration 이후 write가
+  없는 v10 image만 byte-exact v9로 복원한다. post-migration write, fingerprint drift, dangling
+  path와 publish/restore race는 fail closed하고 가능한 모든 image와 외부 artifact를 보존한다.
+- 단계별 injected failure와 같은 프로세스의 재실행 수렴은 검증했지만, 실제 process hard-kill로
+  남은 stale maintenance lock이나 hard-link 교체 사이 link-gap의 자동 복구는 아직 검증하지
+  않았다. 이 항목은 AC-10G 후속 운영 gate이며 완료로 간주하지 않는다.
+
 ## 아직 활성화하지 않는 기능
 
 - 보관된 Schedule 복원
@@ -294,11 +318,10 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
   → ack를 한 번에 검증하는 결합 canary
-- history query의 unrelated global outbox scan과 전체 activation 내부 materialization을
-  제거하는 별도 query/index migration
 - `public`/`confidential` Project sensitivity snapshot과 migration
-- cross-process stale lock의 PID reuse 오인으로 인한 가용성 저하 방지, crash 뒤 metadata
-  temporary hardlink 정리 강화, DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차
+- cross-process stale lock의 PID reuse 오인으로 인한 가용성 저하 방지, 실제 process hard-kill 뒤
+  maintenance lock과 hard-link 교체 link-gap 자동 복구, DB 이동·동일 경로 교체 시 sidecar
+  namespace 이관/복원 절차
 - 둘 이상의 Web process를 지원할 경우 startup recovery와 lifecycle prepare를 process 외부에서
   직렬화하는 Host-owned gate
 
@@ -562,12 +585,36 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   결합, clock/budget/secret/accessibility 장기 canary와 multi-Web-process 직렬화는 통과했다고
   주장하지 않는다.
 
+## AC-10G-3 bounded history·offline migration evidence
+
+- schema v10 partial index의 exact SQL, migration checksum/fingerprint와 required object를 고정했다.
+  global RPC protocol v5는 유지하고 exact Host version을 `0.4.6-ac10g3`, DB schema를 v10으로
+  올려 launcher와 restart health negotiation이 stale Host 또는 v9 DB를 fail closed한다.
+- 600 activation segment fixture에서 head와 cursor 각각 `limit=1`을 조회했을 때 provenance DB
+  결과는 summary 1행 + 요청 activation detail 1행, 총 2행이었다. 동시에 600개 segment와
+  aggregate version 1,200까지의 누적 integrity 검증은 유지했다.
+- unrelated outbox 100,000건을 넣고 실제 production head/cursor/provenance SQL을 캡처해
+  `EXPLAIN QUERY PLAN`을 수행했다. 세 query 모두
+  `outbox_events_assistant_schedule_history_v10`의 `SEARCH`를 사용했고
+  `outbox_events` 또는 event alias의 global `SCAN`은 0이었다.
+- exact offline v9→v10 upgrade와 unchanged v10→byte-exact v9 rollback을 격리 fixture에서
+  검증했다. sidecar/live writer/hard link/dangling link/receipt·backup·displaced path collision,
+  post-write rollback과 schema fingerprint drift를 거절하며, owned no-replace publication race에서
+  외부 파일을 덮어쓰거나 삭제하지 않음을 확인했다. upgrade/rollback의 단계별 orderly failure는
+  재실행으로 수렴한다.
+- 이 evidence는 실제 사용자 DB migration, process hard-kill 뒤 stale lock/link-gap 자동 복구,
+  보관 복원(S7) 또는 실제 Provider 예약 Work canary를 포함하지 않는다.
+
 ## Rollback
 
 AC-10A~E, AC-10F notification/Schedule read model/mutation Web과 AC-10G-1 retention,
-AC-10G-2 lifecycle fence slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
-`durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
-기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
+AC-10G-2 lifecycle fence slice 자체는 기존 `aggregate_states`, `durable_commands`,
+`outbox_events`, `queue_jobs`를 사용한다. AC-10G-3는 schema v10 migration manifest와
+Schedule history partial index를 추가하므로 v9-only Host로 코드만 되돌려 같은 DB를 열지 않는다.
+Host를 멈춘 뒤 exact upgrade receipt와 backup을 검증하는 `npm run rollback:agent-host:v10`을
+먼저 사용해야 하며, migration 이후 write가 있으면 rollback을 거절하고 v9/v10 image를 모두
+보존한다. 실제 hard-kill 뒤 stale lock/link-gap은 자동 복구됐다고 간주하지 않고 별도 복구
+절차가 고정될 때까지 수동 삭제·재작성하지 않는다. 미지원
 `assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지
 않는다. AC-10E 코드를 rollback하면 notification aggregate/outbox와 browser/desktop job은
 삭제하거나 성공으로 위장하지 않고 inert durable record로 남겨야 한다.

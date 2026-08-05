@@ -30,9 +30,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$expectedHostVersion = "0.4.5-ac10f-s6"
+$expectedHostVersion = "0.4.6-ac10g3"
 $expectedProtocolVersion = 5
-$expectedSchemaVersion = 9
+$expectedSchemaVersion = 10
 $launcherShutdownPath = "/internal/launcher/shutdown"
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $hostOutput = Join-Path $repositoryRoot ".tmp-agent-host.out.log"
@@ -511,7 +511,7 @@ try {
     for ($attempt = 0; $attempt -lt 40; $attempt += 1) {
         $hostProcess.Refresh()
         if ($hostProcess.HasExited) {
-            throw "Agent Host exited before becoming ready. Check the private Agent Host error log. For an existing schema-v8 database, stop Ari and run 'npm run upgrade:agent-host:v9' once."
+            throw "Agent Host exited before becoming ready. Check the private Agent Host error log. For an existing schema-v9 database, stop Ari and run 'npm run upgrade:agent-host:v10' once. A schema-v8 database must be upgraded to v9 first, then v10."
         }
         try {
             $health = Invoke-RestMethod `

@@ -30,6 +30,9 @@ import {
   assistantScheduleScopeBlockedHistoryPayloadSchema,
 } from "./schedules/assistant-schedule-protocol";
 import {
+  ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL,
+} from "./schedules/assistant-schedule-history-schema-v10";
+import {
   assistantScheduleScopeAggregateId,
   assistantScheduleScopeSchema,
   type AssistantScheduleScopeCommitment,
@@ -103,6 +106,28 @@ const ASSISTANT_SCHEDULE_REQUEST_BLOB_REFERENCE =
 const ASSISTANT_SCHEDULE_REQUEST_DIGEST = /^[a-f0-9]{64}$/u;
 const MAX_ASSISTANT_SCHEDULE_REQUEST_BYTES = 1_048_576;
 const LEGACY_COORDINATED_TARGET_SCHEMA_VERSION = 4 as const;
+
+function assistantSchedulePauseBoundaryValid(
+  eventType: unknown,
+  payloadJson: unknown,
+): 0 | 1 {
+  if (typeof eventType !== "string" || typeof payloadJson !== "string") {
+    return 0;
+  }
+  try {
+    const payload: unknown = JSON.parse(payloadJson);
+    const result = eventType === "assistant.schedule.paused"
+      ? assistantSchedulePausedHistoryPayloadSchema.safeParse(payload)
+      : eventType === "assistant.schedule.scope-blocked"
+        ? assistantScheduleScopeBlockedHistoryPayloadSchema.safeParse(payload)
+        : undefined;
+    return result?.success ? 1 : 0;
+  } catch {
+    // SQL callers receive a bounded integrity bit; raw payloads and parser
+    // failures must never escape through SQLite or error text.
+    return 0;
+  }
+}
 
 const REQUIRED_SCHEMA_FOUR_OBJECTS = [
   {
@@ -670,9 +695,14 @@ const MIGRATIONS = [
     sql: REMOTE_ACCESS_SCHEMA_V9_SQL,
     checksum: sha256(REMOTE_ACCESS_SCHEMA_V9_SQL),
   },
+  {
+    version: 10,
+    sql: ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL,
+    checksum: sha256(ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL),
+  },
 ] as const;
 
-export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
 
 export interface AgentHostMigrationChecksumEntry {
   readonly id: AgentHostMigrationId;
@@ -1547,6 +1577,16 @@ export interface AgentHostDatabaseOptions {
   testTargetSchemaVersion?: AgentHostMigrationId;
 }
 
+interface AssistantScheduleHistoryQueryMetrics {
+  pageQueryKind: "head" | "cursor";
+  pageRowCount: number;
+  provenanceRowCount: number;
+  provenanceSummaryRowCount: number;
+  provenanceDetailRowCount: number;
+  validatedActivationSegmentCount: number | null;
+  validatedThroughVersion: number | null;
+}
+
 export class AgentHostDatabase {
   private readonly database: Database.Database;
   private readonly databaseLock:
@@ -1563,6 +1603,8 @@ export class AgentHostDatabase {
   private durableOrchestrationJournal?: DurableOrchestrationJournalV8;
   private durableForgeJournal?: DurableForgeJournalV8;
   private remoteAccessJournal?: RemoteAccessJournalV9;
+  private lastAssistantScheduleHistoryQueryMetrics?:
+    AssistantScheduleHistoryQueryMetrics;
   readonly schemaVersion: number;
 
   constructor(
@@ -1616,6 +1658,11 @@ export class AgentHostDatabase {
       }
       this.database = new Database(resolved);
       try {
+        this.database.function(
+          "ari_assistant_schedule_pause_boundary_valid",
+          { deterministic: true, directOnly: true },
+          assistantSchedulePauseBoundaryValid,
+        );
         this.database.pragma("foreign_keys = ON");
         this.database.pragma("busy_timeout = 5000");
         this.database.pragma("synchronous = FULL");
@@ -1645,6 +1692,13 @@ export class AgentHostDatabase {
 
   journalMode(): string {
     return String(this.database.pragma("journal_mode", { simple: true }));
+  }
+
+  get assistantScheduleHistoryQueryMetricsForTest():
+    AssistantScheduleHistoryQueryMetrics | undefined {
+    return this.lastAssistantScheduleHistoryQueryMetrics
+      ? { ...this.lastAssistantScheduleHistoryQueryMetrics }
+      : undefined;
   }
 
   /**
@@ -5813,37 +5867,60 @@ export class AgentHostDatabase {
       2,
       Math.min(501, Math.trunc(input.limit ?? 100) + 1),
     );
-    const rows = this.database
-      .prepare(
-        `SELECT aggregate_version, event_type, payload_json,
-                created_at
-         FROM outbox_events
-         WHERE aggregate_type = 'assistant-schedule'
-           AND aggregate_id = ?
-           AND (? IS NULL OR aggregate_version < ?)
-         ORDER BY aggregate_version DESC
-         LIMIT ?`,
-      )
-      .all(
-        input.scheduleId,
-        input.beforeVersion ?? null,
-        input.beforeVersion ?? null,
-        limit,
-      ) as Array<{
+    const pageQueryKind = input.beforeVersion === undefined
+      ? "head" as const
+      : "cursor" as const;
+    const rows = (input.beforeVersion === undefined
+      ? this.database.prepare(
+          `SELECT sequence, aggregate_version, event_type, payload_json, created_at
+           FROM outbox_events
+           WHERE aggregate_type = 'assistant-schedule'
+             AND aggregate_id = ?
+           ORDER BY aggregate_version DESC, sequence DESC
+           LIMIT ?`,
+        ).all(input.scheduleId, limit)
+      : this.database.prepare(
+          `SELECT sequence, aggregate_version, event_type, payload_json, created_at
+           FROM outbox_events
+           WHERE aggregate_type = 'assistant-schedule'
+             AND aggregate_id = ?
+             AND aggregate_version < ?
+           ORDER BY aggregate_version DESC, sequence DESC
+           LIMIT ?`,
+        ).all(input.scheduleId, input.beforeVersion, limit)) as Array<{
+        sequence: number;
         aggregate_version: number;
         event_type: string;
         payload_json: string;
         created_at: string;
       }>;
-    const records = rows.map((row) => ({
-      aggregateVersion: row.aggregate_version,
-      eventType: row.event_type,
-      payload: JSON.parse(row.payload_json),
-      createdAt: row.created_at,
-    }));
-    const activatedVersions = records
-      .filter((record) => record.eventType === "assistant.schedule.activated")
-      .map((record) => record.aggregateVersion);
+    const records = rows.map((row) => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        // JSON.parse error messages can include a prefix of the source text.
+        // Keep corrupted durable payload bytes out of errors and logs.
+        throw new AgentHostIntegrityError(
+          "An assistant schedule history payload is invalid.",
+        );
+      }
+      return {
+        aggregateVersion: row.aggregate_version,
+        eventType: row.event_type,
+        payload,
+        createdAt: row.created_at,
+      };
+    });
+    const requestedActivations = rows
+      .filter((row) => row.event_type === "assistant.schedule.activated")
+      .map((row) => ({
+        sequence: row.sequence,
+        aggregateVersion: row.aggregate_version,
+      }));
+    const activatedVersions = requestedActivations.map(
+      (activation) => activation.aggregateVersion,
+    );
     const activatedVersionSet = new Set(activatedVersions);
 
     // A pause boundary or a corrupt activation segment may live on an older
@@ -5855,22 +5932,26 @@ export class AgentHostDatabase {
     // segment validation. This remains two set reads total (page + provenance),
     // independent of activation count.
     //
-    // Schema v9 has no index led by (aggregate_type, aggregate_id,
-    // aggregate_version), so this statement still performs one global outbox
-    // scan. Keep it set-based until a separately reviewed schema migration can
-    // add a supporting index without changing the schema-v9 baseline.
+    // Schema v10's partial history index keeps both this complete-ledger read
+    // and the split head/cursor page reads scoped to one Schedule. The SQL may
+    // inspect every segment for integrity, but only one summary row plus the
+    // requested page activation details cross the SQLite/Node boundary.
     const provenanceRows = this.database.prepare(
-      `WITH target(aggregate_id) AS (
-         VALUES (?)
+      `WITH requested_versions AS MATERIALIZED (
+         SELECT DISTINCT
+                json_extract(value, '$.sequence') AS sequence,
+                json_extract(value, '$.aggregateVersion') AS aggregate_version
+         FROM json_each(?)
+         WHERE json_type(value, '$.sequence') = 'integer'
+           AND json_type(value, '$.aggregateVersion') IN ('integer', 'real')
        ),
        current_schedule AS MATERIALIZED (
          SELECT COUNT(state.version) AS current_schedule_count,
                 MAX(state.version) AS current_version,
                 MAX(typeof(state.version)) AS current_version_storage_class
-         FROM target
-         LEFT JOIN aggregate_states AS state
-           ON state.aggregate_type = 'assistant-schedule'
-          AND state.aggregate_id = target.aggregate_id
+         FROM aggregate_states AS state
+         WHERE state.aggregate_type = 'assistant-schedule'
+           AND state.aggregate_id = ?
        ),
        schedule_events AS MATERIALIZED (
          SELECT event.sequence,
@@ -5880,8 +5961,8 @@ export class AgentHostDatabase {
                 event.payload_json,
                 event.created_at
          FROM outbox_events AS event
-         INNER JOIN target ON target.aggregate_id = event.aggregate_id
          WHERE event.aggregate_type = 'assistant-schedule'
+           AND event.aggregate_id = ?
        ),
        ordered AS MATERIALIZED (
          SELECT schedule_events.*,
@@ -6088,35 +6169,117 @@ export class AgentHostDatabase {
                        AND created_event_count = 0
                        AND previous_activation_version < pause_version
                        AND pause_version < aggregate_version
+                       AND ari_assistant_schedule_pause_boundary_valid(
+                         pause_event_type,
+                         pause_payload_json
+                       ) = 1
                       THEN 0 ELSE 1
                     END
                   ELSE 1
                 END AS invalid_segment_count
          FROM activation_segments
        ),
-       cumulative_segments AS MATERIALIZED (
+       integrity_summary AS MATERIALIZED (
+         SELECT current_schedule.current_schedule_count,
+                current_schedule.current_version,
+                current_schedule.current_version_storage_class,
+                ledger_summary.ledger_event_count,
+                ledger_summary.ledger_min_version,
+                ledger_summary.ledger_max_version,
+                ledger_summary.ledger_duplicate_version_row_count,
+                ledger_summary.ledger_invalid_version_row_count,
+                COUNT(validated_segments.sequence) AS activation_segment_count,
+                COALESCE(
+                  SUM(validated_segments.invalid_segment_count),
+                  0
+                ) AS invalid_activation_segment_count
+         FROM current_schedule
+         CROSS JOIN ledger_summary
+         LEFT JOIN validated_segments ON TRUE
+         GROUP BY current_schedule.current_schedule_count,
+                  current_schedule.current_version,
+                  current_schedule.current_version_storage_class,
+                  ledger_summary.ledger_event_count,
+                  ledger_summary.ledger_min_version,
+                  ledger_summary.ledger_max_version,
+                  ledger_summary.ledger_duplicate_version_row_count,
+                  ledger_summary.ledger_invalid_version_row_count
+       ),
+       requested_segments AS MATERIALIZED (
          SELECT validated_segments.*,
-                SUM(invalid_segment_count) OVER (
-                  ORDER BY aggregate_version, sequence
-                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                ) AS cumulative_invalid_segment_count
+                0 AS cumulative_invalid_segment_count
          FROM validated_segments
+         INNER JOIN requested_versions USING (sequence, aggregate_version)
        )
-       SELECT cumulative_segments.*,
-              ledger_summary.ledger_event_count,
-              ledger_summary.ledger_min_version,
-              ledger_summary.ledger_max_version,
-              ledger_summary.ledger_duplicate_version_row_count,
-              ledger_summary.ledger_invalid_version_row_count,
-              current_schedule.current_schedule_count,
-              current_schedule.current_version,
-              current_schedule.current_version_storage_class
-       FROM current_schedule
-       CROSS JOIN ledger_summary
-       LEFT JOIN cumulative_segments ON TRUE
-       ORDER BY cumulative_segments.aggregate_version ASC,
-                cumulative_segments.sequence ASC`,
-    ).all(input.scheduleId) as Array<{
+       SELECT 0 AS row_order,
+              'summary' AS row_kind,
+              NULL AS sequence,
+              NULL AS aggregate_version,
+              NULL AS activation_ordinal,
+              NULL AS previous_activation_version,
+              NULL AS prefix_event_count,
+              NULL AS prefix_min_version,
+              NULL AS duplicate_version_row_count,
+              NULL AS prefix_invalid_version_row_count,
+              NULL AS pause_boundary_count,
+              NULL AS pause_version,
+              NULL AS pause_event_type,
+              NULL AS pause_payload_json,
+              NULL AS paused_at,
+              NULL AS invalid_interval_event_count,
+              NULL AS created_event_count,
+              NULL AS invalid_segment_count,
+              NULL AS cumulative_invalid_segment_count,
+              integrity_summary.ledger_event_count,
+              integrity_summary.ledger_min_version,
+              integrity_summary.ledger_max_version,
+              integrity_summary.ledger_duplicate_version_row_count,
+              integrity_summary.ledger_invalid_version_row_count,
+              integrity_summary.current_schedule_count,
+              integrity_summary.current_version,
+              integrity_summary.current_version_storage_class,
+              integrity_summary.activation_segment_count,
+              integrity_summary.invalid_activation_segment_count
+       FROM integrity_summary
+       UNION ALL
+       SELECT 1 AS row_order,
+              'activation' AS row_kind,
+              requested_segments.sequence,
+              requested_segments.aggregate_version,
+              requested_segments.activation_ordinal,
+              requested_segments.previous_activation_version,
+              requested_segments.prefix_event_count,
+              requested_segments.prefix_min_version,
+              requested_segments.duplicate_version_row_count,
+              requested_segments.prefix_invalid_version_row_count,
+              requested_segments.pause_boundary_count,
+              requested_segments.pause_version,
+              requested_segments.pause_event_type,
+              requested_segments.pause_payload_json,
+              requested_segments.paused_at,
+              requested_segments.invalid_interval_event_count,
+              requested_segments.created_event_count,
+              requested_segments.invalid_segment_count,
+              requested_segments.cumulative_invalid_segment_count,
+              NULL AS ledger_event_count,
+              NULL AS ledger_min_version,
+              NULL AS ledger_max_version,
+              NULL AS ledger_duplicate_version_row_count,
+              NULL AS ledger_invalid_version_row_count,
+              NULL AS current_schedule_count,
+              NULL AS current_version,
+              NULL AS current_version_storage_class,
+              NULL AS activation_segment_count,
+              NULL AS invalid_activation_segment_count
+       FROM requested_segments
+       ORDER BY row_order ASC, aggregate_version ASC, sequence ASC`,
+    ).all(
+      JSON.stringify(requestedActivations),
+      input.scheduleId,
+      input.scheduleId,
+    ) as Array<{
+      row_order: 0 | 1;
+      row_kind: "summary" | "activation";
       aggregate_version: number | null;
       sequence: number | null;
       activation_ordinal: number | null;
@@ -6137,19 +6300,39 @@ export class AgentHostDatabase {
       created_event_count: number | null;
       invalid_segment_count: number | null;
       cumulative_invalid_segment_count: number | null;
-      ledger_event_count: number;
-      ledger_min_version: number;
-      ledger_max_version: number;
-      ledger_duplicate_version_row_count: number;
-      ledger_invalid_version_row_count: number;
-      current_schedule_count: number;
+      ledger_event_count: number | null;
+      ledger_min_version: number | null;
+      ledger_max_version: number | null;
+      ledger_duplicate_version_row_count: number | null;
+      ledger_invalid_version_row_count: number | null;
+      current_schedule_count: number | null;
       current_version: number | null;
-      current_version_storage_class: string;
+      current_version_storage_class: string | null;
+      activation_segment_count: number | null;
+      invalid_activation_segment_count: number | null;
     }>;
-    const summary = provenanceRows[0];
+    const summaryRows = provenanceRows.filter(
+      (row) => row.row_kind === "summary",
+    );
+    const detailRows = provenanceRows.filter(
+      (row) => row.row_kind === "activation",
+    );
+    const summary = summaryRows[0];
+    this.lastAssistantScheduleHistoryQueryMetrics = {
+      pageQueryKind,
+      pageRowCount: rows.length,
+      provenanceRowCount: provenanceRows.length,
+      provenanceSummaryRowCount: summaryRows.length,
+      provenanceDetailRowCount: detailRows.length,
+      validatedActivationSegmentCount:
+        summary?.activation_segment_count ?? null,
+      validatedThroughVersion: summary?.current_version ?? null,
+    };
     const currentVersion = summary?.current_version;
     const ledgerVersionSequenceValid =
+      summaryRows.length === 1 &&
       summary !== undefined &&
+      detailRows.length === requestedActivations.length &&
       summary.current_schedule_count === 1 &&
       summary.current_version_storage_class === "integer" &&
       currentVersion !== null &&
@@ -6159,7 +6342,8 @@ export class AgentHostDatabase {
       summary.ledger_min_version === 1 &&
       summary.ledger_max_version === currentVersion &&
       summary.ledger_duplicate_version_row_count === 0 &&
-      summary.ledger_invalid_version_row_count === 0;
+      summary.ledger_invalid_version_row_count === 0 &&
+      summary.invalid_activation_segment_count === 0;
     if (!ledgerVersionSequenceValid) {
       throw new AgentHostIntegrityError(
         "An assistant schedule activation history boundary is invalid.",
@@ -6182,7 +6366,7 @@ export class AgentHostDatabase {
         payload: unknown;
       };
     }>();
-    for (const provenance of provenanceRows) {
+    for (const provenance of detailRows) {
       if (provenance.aggregate_version === null) continue;
       const versionSequenceValid =
         provenance.prefix_event_count === provenance.aggregate_version &&

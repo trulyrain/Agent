@@ -127,10 +127,10 @@ describe("Agent Cloud launcher contract", () => {
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
     expect(source).toContain(
-      '$expectedHostVersion = "0.4.5-ac10f-s6"',
+      '$expectedHostVersion = "0.4.6-ac10g3"',
     );
     expect(source).toContain("$expectedProtocolVersion = 5");
-    expect(source).toContain("$expectedSchemaVersion = 9");
+    expect(source).toContain("$expectedSchemaVersion = 10");
   });
 
   it("makes the Gateway restart canary fail closed on an exact Host version mismatch", async () => {
@@ -140,7 +140,7 @@ describe("Agent Cloud launcher contract", () => {
     );
 
     expect(restartSource).toContain(
-      'const expectedHostVersion = "0.4.5-ac10f-s6";',
+      'const expectedHostVersion = "0.4.6-ac10g3";',
     );
     expect(restartSource).toContain(
       "health?.hostVersion === expectedHostVersion",

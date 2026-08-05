@@ -24,6 +24,8 @@
     "rollback:agent-host:v8": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v8.ps1",
     "upgrade:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade-agent-host-schema-v9.ps1",
     "rollback:agent-host:v9": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v9.ps1",
+    "upgrade:agent-host:v10": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/upgrade-agent-host-schema-v10.ps1",
+    "rollback:agent-host:v10": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-agent-host-schema-v10.ps1",
     "start": "node scripts/ari-web-server.mjs --hostname 127.0.0.1",
     "start:remote-canary": "node scripts/ari-web-server.mjs",
     "prepare:ac07:remote-canary:certificate": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/new-ac07-remote-canary-certificate.ps1",

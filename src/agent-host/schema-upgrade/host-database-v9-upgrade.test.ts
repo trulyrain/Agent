@@ -30,7 +30,9 @@ describe("Host database v8 to v9 offline upgrade", () => {
       targetSchemaVersion: 9,
     });
     expect(schemaVersion(databasePath)).toBe(9);
-    const migrated = new AgentHostDatabase(databasePath);
+    const migrated = new AgentHostDatabase(databasePath, {
+      testTargetSchemaVersion: 9,
+    });
     expect(migrated.remoteAccessJournalV9().listDevices()).toEqual([]);
     migrated.close();
     await expect(

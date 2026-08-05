@@ -1,10 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import RawDatabase from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentHostDatabase } from "../database";
+import { ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL } from
+  "./assistant-schedule-history-schema-v10";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import {
   assistantScheduleHistoryEntrySchema,
@@ -997,11 +1000,236 @@ describe("AC-10A assistant schedule journal", () => {
       );
       expect(outboxReads).toHaveLength(2);
       expect(outboxReads[1]?.[0]).toContain("ledger_summary AS MATERIALIZED");
+      expect(database.assistantScheduleHistoryQueryMetricsForTest).toEqual({
+        pageQueryKind: "head",
+        pageRowCount: 2,
+        provenanceRowCount: 1,
+        provenanceSummaryRowCount: 1,
+        provenanceDetailRowCount: 0,
+        validatedActivationSegmentCount: 0,
+        validatedThroughVersion: 3,
+      });
     } finally {
       prepare.mockRestore();
       database.close();
     }
   });
+
+  it("returns bounded provenance rows for six hundred activation segments", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:history-bounded-provenance",
+    );
+    const current = journal.get("schedule:history-bounded-provenance")!;
+    const sqlite = (database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    const insert = sqlite.prepare(
+      `INSERT INTO outbox_events(
+         event_id, aggregate_type, aggregate_id, aggregate_version,
+         event_type, payload_json, created_at
+       ) VALUES (?, 'assistant-schedule', ?, ?, ?, ?, ?)`,
+    );
+    sqlite.transaction(() => {
+      let version = current.version;
+      for (let ordinal = 2; ordinal <= 600; ordinal += 1) {
+        version += 1;
+        insert.run(
+          `event:history-bounded-pause:${ordinal}`,
+          current.scheduleId,
+          version,
+          "assistant.schedule.paused",
+          "{}",
+          "2026-08-04T01:00:00.000Z",
+        );
+        version += 1;
+        insert.run(
+          `event:history-bounded-activate:${ordinal}`,
+          current.scheduleId,
+          version,
+          "assistant.schedule.activated",
+          JSON.stringify({ nextRunAt: current.nextRunAt }),
+          "2026-08-04T01:01:00.000Z",
+        );
+      }
+      sqlite.prepare(
+        `UPDATE aggregate_states
+         SET version = ?, payload_json = ?, updated_at = ?
+         WHERE aggregate_type = 'assistant-schedule' AND aggregate_id = ?`,
+      ).run(
+        1_200,
+        JSON.stringify({
+          ...current,
+          version: 1_200,
+          updatedAt: "2026-08-04T01:01:00.000Z",
+        }),
+        "2026-08-04T01:01:00.000Z",
+        current.scheduleId,
+      );
+    })();
+
+    try {
+      const first = journal.historyPage({
+        scheduleId: current.scheduleId,
+        limit: 1,
+      });
+      expect(first.entries).toMatchObject([{
+        scheduleVersion: 1_200,
+        activation: { kind: "resume", activationOrdinal: 600 },
+      }]);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      expect(database.assistantScheduleHistoryQueryMetricsForTest).toEqual({
+        pageQueryKind: "head",
+        pageRowCount: 2,
+        provenanceRowCount: 2,
+        provenanceSummaryRowCount: 1,
+        provenanceDetailRowCount: 1,
+        validatedActivationSegmentCount: 600,
+        validatedThroughVersion: 1_200,
+      });
+
+      journal.historyPage({
+        scheduleId: current.scheduleId,
+        limit: 1,
+        cursor: first.nextCursor,
+      });
+      expect(database.assistantScheduleHistoryQueryMetricsForTest).toEqual({
+        pageQueryKind: "cursor",
+        pageRowCount: 2,
+        provenanceRowCount: 2,
+        provenanceSummaryRowCount: 1,
+        provenanceDetailRowCount: 1,
+        validatedActivationSegmentCount: 600,
+        validatedThroughVersion: 1_200,
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("uses the partial history index for captured head, cursor, and provenance SQL", async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-schedule-history-query-plan-"),
+    );
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"), {
+      testTargetSchemaVersion: 9,
+    });
+    expect(database.schemaVersion).toBe(9);
+    const sqlite = (database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    sqlite.exec(ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL);
+    const journal = new AssistantScheduleJournal(database);
+    const created = journal.create({
+      idempotencyKey: "schedule:create:history-query-plan",
+      scheduleId: "schedule:history-query-plan",
+      displayName: "History query plan",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      composition: COMPOSITION,
+      trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:00:00.000Z",
+    });
+    const active = journal.activate({
+      idempotencyKey: "schedule:activate:history-query-plan:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      timestamp: "2026-08-04T00:01:00.000Z",
+    });
+    const paused = journal.pause({
+      idempotencyKey: "schedule:pause:history-query-plan",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: active.schedule.version,
+      timestamp: "2026-08-04T00:02:00.000Z",
+    });
+    journal.activate({
+      idempotencyKey: "schedule:activate:history-query-plan:second",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: paused.schedule.version,
+      timestamp: "2026-08-04T00:03:00.000Z",
+    });
+    const insertNoise = sqlite.prepare(
+      `INSERT INTO outbox_events(
+         event_id, aggregate_type, aggregate_id, aggregate_version,
+         event_type, payload_json, created_at
+       ) VALUES (?, 'history-plan-noise', ?, ?,
+                 'history.plan.noise', '{}', ?)`,
+    );
+    sqlite.transaction(() => {
+      for (let index = 1; index <= 100_000; index += 1) {
+        insertNoise.run(
+          `event:history-plan-noise:${index}`,
+          `history-plan-noise:${index % 100}`,
+          index,
+          "2026-08-04T00:00:00.000Z",
+        );
+      }
+    })();
+
+    const prepare = vi.spyOn(sqlite, "prepare");
+    try {
+      database.listAssistantScheduleHistory({
+        scheduleId: created.schedule.scheduleId,
+        limit: 1,
+      });
+      database.listAssistantScheduleHistory({
+        scheduleId: created.schedule.scheduleId,
+        limit: 1,
+        beforeVersion: 4,
+      });
+      const sources = prepare.mock.calls.map(([source]) => source);
+      const headSql = sources.find((source) =>
+        source.includes("ORDER BY aggregate_version DESC, sequence DESC") &&
+        !source.includes("AND aggregate_version < ?")
+      );
+      const cursorSql = sources.find((source) =>
+        source.includes("ORDER BY aggregate_version DESC, sequence DESC") &&
+        source.includes("AND aggregate_version < ?")
+      );
+      const provenanceSql = sources.find((source) =>
+        source.includes("WITH requested_versions AS MATERIALIZED")
+      );
+      expect(headSql).toEqual(expect.any(String));
+      expect(cursorSql).toEqual(expect.any(String));
+      expect(provenanceSql).toEqual(expect.any(String));
+
+      const explain = (source: string, ...params: Array<string | number>) =>
+        sqlite.prepare(`EXPLAIN QUERY PLAN ${source}`).all(...params) as Array<{
+          detail: string;
+        }>;
+      const plans = [
+        explain(headSql!, created.schedule.scheduleId, 2),
+        explain(cursorSql!, created.schedule.scheduleId, 4, 2),
+        explain(
+          provenanceSql!,
+          JSON.stringify([{ sequence: 4, aggregateVersion: 4 }]),
+          created.schedule.scheduleId,
+          created.schedule.scheduleId,
+        ),
+      ];
+      for (const plan of plans) {
+        expect(plan.some((entry) =>
+          entry.detail.includes("SEARCH") &&
+          entry.detail.includes(
+            "USING INDEX outbox_events_assistant_schedule_history_v10",
+          )
+        )).toBe(true);
+        expect(plan.some((entry) =>
+          /\bSCAN (?:outbox_events|event)\b/iu.test(entry.detail)
+        )).toBe(false);
+      }
+      expect(sqlite.prepare(
+        `SELECT COUNT(*) AS count FROM outbox_events
+         WHERE aggregate_type = 'history-plan-noise'`,
+      ).get()).toEqual({ count: 100_000 });
+    } finally {
+      prepare.mockRestore();
+      database.close();
+    }
+  }, 60_000);
 
   it("finds an old corrupt activation behind a non-activation lookahead", async () => {
     const { database, journal } = await activeDailySchedule(
@@ -1229,6 +1457,89 @@ describe("AC-10A assistant schedule journal", () => {
     }
   });
 
+  it("summarizes an old malformed pause payload without returning its segment", async () => {
+    const fixture = await resumeHistoryFixture("bounded-old-payload");
+    const journal = new AssistantScheduleJournal(fixture.database);
+    const paused = journal.pause({
+      idempotencyKey: "schedule:pause:bounded-old-payload:latest",
+      scheduleId: fixture.scheduleId,
+      expectedVersion: fixture.resumeVersion,
+      timestamp: "2026-08-04T00:05:00.000Z",
+    });
+    journal.activate({
+      idempotencyKey: "schedule:activate:bounded-old-payload:latest",
+      scheduleId: fixture.scheduleId,
+      expectedVersion: paused.schedule.version,
+      timestamp: "2026-08-04T00:06:00.000Z",
+    });
+    const sqlite = (fixture.database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    sqlite.prepare(
+      `UPDATE outbox_events SET payload_json = ?
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = ?`,
+    ).run("{malformed-json", fixture.scheduleId, fixture.pauseVersion);
+
+    try {
+      expect(() => journal.historyPage({
+        scheduleId: fixture.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+      expect(
+        fixture.database.assistantScheduleHistoryQueryMetricsForTest,
+      ).toEqual({
+        pageQueryKind: "head",
+        pageRowCount: 2,
+        provenanceRowCount: 2,
+        provenanceSummaryRowCount: 1,
+        provenanceDetailRowCount: 1,
+        validatedActivationSegmentCount: 3,
+        validatedThroughVersion: 7,
+      });
+    } finally {
+      fixture.database.close();
+    }
+  });
+
+  it("redacts a malformed payload on the requested history page", async () => {
+    const canary = "secret-page-payload-canary";
+    const canaryPrefix = canary.slice(0, 10);
+    const { database, journal } = await activeDailySchedule(
+      "schedule:history-malformed-page-payload",
+    );
+    const current = journal.get("schedule:history-malformed-page-payload")!;
+    const sqlite = (database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    sqlite.prepare(
+      `UPDATE outbox_events SET payload_json = ?
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = ?`,
+    ).run(`${canary}{`, current.scheduleId, current.version);
+
+    try {
+      let thrown: unknown;
+      try {
+        journal.historyPage({ scheduleId: current.scheduleId, limit: 1 });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe(
+        "An assistant schedule history payload is invalid.",
+      );
+      expect((thrown as Error & { cause?: unknown }).cause).toBeUndefined();
+      const rendered = inspect(thrown, { depth: 5 });
+      expect(rendered).not.toContain(canary);
+      expect(rendered).not.toContain(canaryPrefix);
+      expect((thrown as Error).stack ?? "").not.toContain(canary);
+      expect((thrown as Error).stack ?? "").not.toContain(canaryPrefix);
+    } finally {
+      database.close();
+    }
+  });
+
   it("fails closed when an older corrupt activation precedes a valid latest resume", async () => {
     const { database, journal } = await activeDailySchedule(
       "schedule:history-corrupt-middle-activation",
@@ -1364,7 +1675,7 @@ describe("AC-10A assistant schedule journal", () => {
   });
 
   it("keeps a pre-S6-compatible schema-v9 ledger byte-stable across v2 history and replay reads", async () => {
-    const fixture = await resumeHistoryFixture("legacy-v4-shape");
+    const fixture = await resumeHistoryFixture("legacy-v4-shape", 9);
     fixture.database.close();
     const before = durableScheduleSnapshot(fixture.databasePath);
     expect(before.schemaMigrations.at(-1)?.version).toBe(9);
@@ -1378,7 +1689,9 @@ describe("AC-10A assistant schedule journal", () => {
       ]),
     );
 
-    const reopenedDatabase = new AgentHostDatabase(fixture.databasePath);
+    const reopenedDatabase = new AgentHostDatabase(fixture.databasePath, {
+      testTargetSchemaVersion: 9,
+    });
     const reopened = new AssistantScheduleJournal(reopenedDatabase);
     expect(reopened.historyPage({
       scheduleId: fixture.scheduleId,
@@ -1676,13 +1989,16 @@ type ResumeHistoryFixture = {
 
 async function resumeHistoryFixture(
   suffix: string,
+  targetSchemaVersion: 9 | 10 = 10,
 ): Promise<ResumeHistoryFixture> {
   const directory = await mkdtemp(
     path.join(os.tmpdir(), `ari-schedule-history-${suffix}-`),
   );
   directories.push(directory);
   const databasePath = path.join(directory, "host.sqlite");
-  const database = new AgentHostDatabase(databasePath);
+  const database = new AgentHostDatabase(databasePath, {
+    testTargetSchemaVersion: targetSchemaVersion,
+  });
   const journal = new AssistantScheduleJournal(database);
   const scheduleId = `schedule:history-${suffix}`;
   const created = journal.create({

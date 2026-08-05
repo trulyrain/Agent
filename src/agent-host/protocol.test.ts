@@ -44,8 +44,8 @@ const TIMESTAMP = "2026-07-17T01:02:03.000Z";
 describe("Agent Host protocol v5 runtime contract", () => {
   it("preserves existing RPC methods and adds runtime session and terminal projection methods", () => {
     expect(AGENT_HOST_PROTOCOL_VERSION).toBe(5);
-    expect(AGENT_HOST_VERSION).toBe("0.4.5-ac10f-s6");
-    expect(AGENT_HOST_SCHEMA_VERSION).toBe(9);
+    expect(AGENT_HOST_VERSION).toBe("0.4.6-ac10g3");
+    expect(AGENT_HOST_SCHEMA_VERSION).toBe(10);
     expect(rpcMethodSchema.options).toEqual(
       expect.arrayContaining([
         "host.status",

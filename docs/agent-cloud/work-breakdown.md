@@ -431,9 +431,11 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 5. AC-10E notification ledger와 quiet hours
 6. AC-10F Scheduled UI와 history
 7. AC-10G-1 request stage lease/reference-aware GC와 임시/만료 Thread 사전 차단
-8. AC-10G-2 restart/DST/clock/budget/secret/accessibility 운영 canary와 durable scope fence
+8. AC-10G-2 durable Project/Thread lifecycle fence와 startup recovery
+9. AC-10G-3 schema v10 bounded history query와 exact offline upgrade/rollback
+10. 나머지 AC-10G restart/DST/clock/budget/secret/accessibility 운영 canary
 
-### AC-10A~G-2 lifecycle slice 현재 판정
+### AC-10A~G-3 history query slice 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -599,14 +601,31 @@ requested-row query, 별도 schema migration 및 query-plan/row-count canary 후
 같은 S6 최종 트리의 전체 gate는 Vitest 231 files / 1,661 tests 중 230 files·1,658 tests 통과,
 1 file·3 tests 의도된 skip과 production build·exact Host v5/schema v9 restart recovery까지 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, 보관 복원은 아직 없다.
-cross-process stale lock은
-PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
-temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.
+AC-10G-3는 S6에서 남긴 성능 P2를 별도 schema v10 migration으로 닫았다. `assistant-schedule`
+outbox에만 적용되는 `(aggregate_id, aggregate_version, sequence)` partial index를 추가하고,
+history provenance는 전체 lifecycle integrity를 SQL에서 누적 검증하되 Node에는 summary 1행과
+현재 page가 요청한 activation detail만 반환한다. 600 activation fixture의 `limit=1` head/cursor는
+각각 provenance 2행(summary 1 + detail 1)만 반환하면서 600 segment와 version 1,200까지 검증했다.
+unrelated outbox 100,000건을 포함한 실제 head/cursor/provenance SQL plan은 모두 v10 index
+`SEARCH`를 사용했고 global outbox `SCAN`은 0이었다.
+
+코드 계약은 protocol v5, Host `0.4.6-ac10g3`, DB schema v10이다. 기존 v9 DB는 자동 또는 online으로
+바꾸지 않는다. exact offline v9→v10 upgrade와 unchanged v10→byte-exact v9 rollback은 migration
+manifest/checksum·source/target fingerprint·byte identity를 확인한다. sidecar/live writer/hard-linked
+source/dangling path와 artifact collision을 거절하고 owned no-replace hard-link publication으로
+backup·receipt·displaced path race에서 외부 파일을 덮어쓰거나 삭제하지 않는다. orderly injected
+failure의 재실행 수렴은 검증했지만 실제 process hard-kill 뒤 stale maintenance lock 또는
+hard-link 교체 link-gap 자동 복구는 아직 미검증이다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, 보관 복원(S7)은 아직 없다.
+cross-process stale lock은 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있다. 실제
+process hard-kill 뒤 maintenance lock과 link 교체 중단을 자동 복구하는 절차, DB 이동·동일 경로
+교체 시 sidecar namespace 이관/복원 절차도 남는다.
 둘 이상의 Web process를 지원하려면 startup recovery와 lifecycle prepare의 process 외부
 직렬화도 추가해야 한다.
-따라서 AC10-07/08/09는 각각 부분 충족이며, 이 후속과 나머지 AC-10G 및 AC-10D 운영
-결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지 않는다.
+따라서 AC10-07/08/09는 각각 부분 충족이며, S7 보관 복원, 위 hard-kill 복구 후속과 나머지
+AC-10G 및 AC-10D 실제 Provider 운영 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지
+않는다.
 
 ## 첫 구현 묶음
 

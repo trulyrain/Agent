@@ -583,7 +583,7 @@ export function RemoteAccessSettings() {
           <div className="remote-panel-heading">
             <div>
               <h4>등록 장치</h4>
-              <p>Host schema v9의 안전한 공개 정보만 표시합니다.</p>
+              <p>현재 Host가 허용한 안전한 공개 정보만 표시합니다.</p>
             </div>
             <span>{inventory?.devices.length ?? 0}</span>
           </div>
