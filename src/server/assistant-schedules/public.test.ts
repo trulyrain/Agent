@@ -120,12 +120,37 @@ describe("AC-10F-S6 Schedule activation history projection", () => {
         pauseCause: "manual",
       },
     },
+    {
+      historySchemaVersion: 3 as const,
+      activation: {
+        schemaVersion: 2 as const,
+        kind: "archive-restore" as const,
+        activationOrdinal: 3,
+        activatedFromVersion: 7,
+        archiveVersion: 4,
+        archivedAt: "2026-08-05T00:30:00.000Z",
+        restoreVersion: 5,
+        restoredAt: "2026-08-05T01:30:00.000Z",
+        privateScopeHash: "private-scope-hash",
+      },
+      expected: {
+        schemaVersion: 2,
+        kind: "archive-restore",
+        activationOrdinal: 3,
+        activatedFromVersion: 7,
+        archiveVersion: 4,
+        archivedAt: "2026-08-05T00:30:00.000Z",
+        restoreVersion: 5,
+        restoredAt: "2026-08-05T01:30:00.000Z",
+      },
+    },
   ])("whitelists $activation.kind provenance without internal fields", ({
     activation,
     expected,
+    historySchemaVersion = 2,
   }) => {
     const projected = publicAssistantScheduleHistoryEntry({
-      schemaVersion: 2,
+      schemaVersion: historySchemaVersion,
       scheduleId: "schedule:test",
       scheduleVersion: 8,
       action: "activated",
@@ -136,7 +161,7 @@ describe("AC-10F-S6 Schedule activation history projection", () => {
     } as never);
     expect(projected).toMatchObject({ activation: expected });
     expect(JSON.stringify(projected)).not.toMatch(
-      /agent:internal|blobs\/sha256|private-workspace/u,
+      /agent:internal|blobs\/sha256|private-workspace|private-scope/u,
     );
   });
 
@@ -149,6 +174,25 @@ describe("AC-10F-S6 Schedule activation history projection", () => {
       occurredAt: "2026-08-05T01:00:00.000Z",
     } as never);
     expect(projected).not.toHaveProperty("activation");
+  });
+
+  it("projects restored history without internal archive metadata", () => {
+    const projected = publicAssistantScheduleHistoryEntry({
+      schemaVersion: 3,
+      scheduleId: "schedule:test",
+      scheduleVersion: 5,
+      action: "restored",
+      occurredAt: "2026-08-05T01:30:00.000Z",
+      internalScopeHash: "private-scope-hash",
+    } as never);
+    expect(projected).toEqual({
+      schemaVersion: 3,
+      scheduleId: "schedule:test",
+      scheduleVersion: 5,
+      action: "restored",
+      occurredAt: "2026-08-05T01:30:00.000Z",
+    });
+    expect(JSON.stringify(projected)).not.toContain("private-scope");
   });
 });
 

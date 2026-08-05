@@ -148,7 +148,13 @@ export function assistantScheduleId(operationId: string) {
 }
 
 export function assistantScheduleIdempotencyKey(
-  action: "create" | "update" | "activate" | "pause" | "archive",
+  action:
+    | "create"
+    | "update"
+    | "activate"
+    | "pause"
+    | "archive"
+    | "restore",
   operationId: string,
 ) {
   return `assistant-schedule-${action}:web:${operationId}`;

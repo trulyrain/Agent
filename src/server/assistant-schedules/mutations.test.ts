@@ -525,6 +525,82 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       client: { getAssistantScheduleScopeStatus: pendingStatus } as never,
     })).rejects.toThrow(/수명주기/iu);
   });
+
+  it("rejects missing, archived, temporary and otherwise ineligible current restore scopes before Host status reads", async () => {
+    const cases = [
+      {
+        label: "missing project",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.projects = [];
+          return snapshot;
+        },
+      },
+      {
+        label: "archived project",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.projects[0]!.status = "archived";
+          return snapshot;
+        },
+      },
+      {
+        label: "missing thread",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.threads = [];
+          return snapshot;
+        },
+      },
+      {
+        label: "archived thread",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.threads[0]!.status = "archived";
+          return snapshot;
+        },
+      },
+      {
+        label: "temporary thread",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.threads[0]!.temporary = true;
+          return snapshot;
+        },
+      },
+      {
+        label: "expiry-bearing thread",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.threads[0]!.expiresAt = "2026-08-06T00:00:00.000Z";
+          return snapshot;
+        },
+      },
+      {
+        label: "chat thread",
+        snapshot: () => {
+          const snapshot = structuredClone(scopeStoreSnapshot());
+          snapshot.threads[0]!.mode = "chat";
+          return snapshot;
+        },
+      },
+    ];
+
+    for (const candidate of cases) {
+      const getAssistantScheduleScopeStatus = vi.fn();
+      await expect(captureAssistantScheduleScopeCommitment({
+        projectId,
+        threadId,
+      }, {
+        runtime: {
+          store: { snapshot: vi.fn(async () => candidate.snapshot()) },
+        } as never,
+        client: { getAssistantScheduleScopeStatus } as never,
+      }), candidate.label).rejects.toThrow();
+      expect(getAssistantScheduleScopeStatus, candidate.label)
+        .not.toHaveBeenCalled();
+    }
+  });
 });
 
 function scopeStoreSnapshot() {
@@ -547,6 +623,7 @@ function scopeStoreSnapshot() {
       mode: "work",
       status: "active",
       temporary: false,
+      expiresAt: undefined as string | undefined,
       createdAt: now,
       updatedAt: now,
     }],
@@ -565,7 +642,7 @@ function scopeStoreSnapshot() {
       createdAt: now,
       updatedAt: now,
     }],
-  } as never;
+  };
 }
 
 function selection(

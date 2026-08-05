@@ -73,6 +73,7 @@ export function assistantScheduleHistoryLabel(
     activated: "일정 활성화",
     paused: "일정 일시정지",
     archived: "일정 보관",
+    restored: "보관에서 복원",
     dispatched: "실행 요청 전달",
     "misfire-skipped": "지연되어 건너뜀",
     "overlap-skipped": "이전 실행 중이라 건너뜀",
@@ -84,7 +85,7 @@ export type AssistantScheduleHistoryPresentation = {
   label: string;
   details: string[];
   icon: "history" | "initial" | "resume" | "pause" | "archive" |
-    "dispatch" | "blocked";
+    "restore" | "dispatch" | "blocked";
 };
 
 export function assistantScheduleHistoryPresentation(
@@ -104,6 +105,18 @@ export function assistantScheduleHistoryPresentation(
         ],
       };
     }
+    if (activation.kind === "archive-restore") {
+      return {
+        label: "보관 복원 후 활성화",
+        icon: "restore",
+        details: [
+          `보관 버전 ${activation.archiveVersion} · ${formatDateTime(activation.archivedAt, locale, timeZone)}`,
+          `복원 버전 ${activation.restoreVersion} · ${formatDateTime(activation.restoredAt, locale, timeZone)}`,
+          `활성화 ${activation.activationOrdinal}회차 · 버전 ${activation.activatedFromVersion} 설정에서 활성화 · 기존 실행 이력 유지`,
+          activationResultDetail(entry, locale, timeZone),
+        ],
+      };
+    }
     const pauseCause = activation.pauseCause === "manual"
       ? "직접 일시정지"
       : "실행 범위 검증으로 일시정지";
@@ -114,6 +127,17 @@ export function assistantScheduleHistoryPresentation(
         `${pauseCause} · 버전 ${activation.pauseVersion} · ${formatDateTime(activation.pausedAt, locale, timeZone)}`,
         `활성화 ${activation.activationOrdinal}회차 · 버전 ${activation.resumedFromVersion} 설정에서 재개 · 기존 실행 이력 유지`,
         activationResultDetail(entry, locale, timeZone),
+      ],
+    };
+  }
+
+  if (entry.action === "restored") {
+    return {
+      label: "보관에서 복원",
+      icon: "restore",
+      details: [
+        `버전 ${entry.scheduleVersion} · 일시정지 상태로 복원`,
+        "자동 실행 없음 · 실행하려면 별도 활성화",
       ],
     };
   }
@@ -155,6 +179,7 @@ function historyIcon(
 ): AssistantScheduleHistoryPresentation["icon"] {
   if (action === "paused") return "pause";
   if (action === "archived") return "archive";
+  if (action === "restored") return "restore";
   if (action === "dispatched") return "dispatch";
   if (action === "scope-blocked") return "blocked";
   return "history";

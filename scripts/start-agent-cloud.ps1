@@ -30,8 +30,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$expectedHostVersion = "0.4.6-ac10g3"
-$expectedProtocolVersion = 5
+$expectedHostVersion = "0.4.7-ac10f-s7"
+$expectedProtocolVersion = 6
 $expectedSchemaVersion = 10
 $launcherShutdownPath = "/internal/launcher/shutdown"
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path

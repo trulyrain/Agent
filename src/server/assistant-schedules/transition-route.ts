@@ -15,9 +15,16 @@ import {
 import { publicAssistantSchedule } from "@/server/assistant-schedules/public";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
-import { StoreConflictError } from "@/server/store";
+import {
+  StoreConflictError,
+  StoreNotFoundError,
+} from "@/server/store";
 
-type AssistantScheduleTransitionAction = "activate" | "pause" | "archive";
+type AssistantScheduleTransitionAction =
+  | "activate"
+  | "pause"
+  | "archive"
+  | "restore";
 
 export async function assistantScheduleTransitionRoute(
   request: Request,
@@ -39,9 +46,9 @@ export async function assistantScheduleTransitionRoute(
       action,
       input.operationId,
     );
-    if (action === "activate") {
+    if (action === "activate" || action === "restore") {
       const replay = await client.replayAssistantScheduleMutation({
-        action: "activated",
+        action: action === "activate" ? "activated" : "restored",
         idempotencyKey,
         scheduleId,
         expectedVersion: input.expectedVersion,
@@ -54,14 +61,36 @@ export async function assistantScheduleTransitionRoute(
         );
       }
     }
-    const existing = action === "activate"
+    const existing = action === "activate" || action === "restore"
       ? (await client.getAssistantSchedule(scheduleId)).schedule
       : undefined;
-    if (action === "activate" && !existing) {
+    if ((action === "activate" || action === "restore") && !existing) {
       throw new StoreConflictError("예약 업무를 찾을 수 없습니다.");
     }
-    const scopeCommitment = action === "activate"
-      ? await captureActivationScope(existing!)
+    if (
+      action === "restore" &&
+      (existing!.version !== input.expectedVersion ||
+        existing!.state !== "archived")
+    ) {
+      const racedReplay = await client.replayAssistantScheduleMutation({
+        action: "restored",
+        idempotencyKey,
+        scheduleId,
+        expectedVersion: input.expectedVersion,
+      });
+      if (racedReplay.found) {
+        const current = await client.getAssistantSchedule(scheduleId);
+        return scheduleTransitionResponse(
+          current.schedule ?? racedReplay.schedule,
+          true,
+        );
+      }
+      throw new StoreConflictError(
+        "예약 업무가 변경되었거나 보관 상태가 아닙니다. 최신 상태를 다시 확인하세요.",
+      );
+    }
+    const scopeCommitment = action === "activate" || action === "restore"
+      ? await captureRunnableScope(existing!, action)
       : undefined;
     const params = {
       idempotencyKey,
@@ -73,7 +102,14 @@ export async function assistantScheduleTransitionRoute(
       ? await client.activateAssistantSchedule(params)
       : action === "pause"
         ? await client.pauseAssistantSchedule(params)
-        : await client.archiveAssistantSchedule(params);
+        : action === "archive"
+          ? await client.archiveAssistantSchedule(params)
+          : await client.restoreAssistantSchedule({
+              idempotencyKey,
+              scheduleId,
+              expectedVersion: input.expectedVersion,
+              scopeCommitment: scopeCommitment!,
+            });
     const current = await client.getAssistantSchedule(scheduleId);
     const schedule = current.schedule ?? result.schedule;
     return scheduleTransitionResponse(schedule, result.replayed);
@@ -94,17 +130,28 @@ function scheduleTransitionResponse(
   });
 }
 
-async function captureActivationScope(schedule: {
+async function captureRunnableScope(schedule: {
   projectId: string;
   threadId?: string;
-}) {
+}, action: "activate" | "restore") {
   if (!schedule.threadId) {
     throw new StoreConflictError(
-      "Work 대화가 고정되지 않은 기존 예약 업무는 활성화할 수 없습니다.",
+      action === "activate"
+        ? "Work 대화가 고정되지 않은 기존 예약 업무는 활성화할 수 없습니다."
+        : "Work 대화가 고정되지 않은 기존 예약 업무는 복원할 수 없습니다.",
     );
   }
-  return captureAssistantScheduleScopeCommitment({
-    projectId: schedule.projectId,
-    threadId: schedule.threadId,
-  });
+  try {
+    return await captureAssistantScheduleScopeCommitment({
+      projectId: schedule.projectId,
+      threadId: schedule.threadId,
+    });
+  } catch (error) {
+    if (error instanceof StoreNotFoundError) {
+      throw new StoreConflictError(
+        "예약 업무에 연결된 Project 또는 Work 대화를 사용할 수 없습니다.",
+      );
+    }
+    throw error;
+  }
 }

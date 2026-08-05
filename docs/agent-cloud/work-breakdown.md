@@ -433,14 +433,15 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 7. AC-10G-1 request stage lease/reference-aware GC와 임시/만료 Thread 사전 차단
 8. AC-10G-2 durable Project/Thread lifecycle fence와 startup recovery
 9. AC-10G-3 schema v10 bounded history query와 exact offline upgrade/rollback
-10. 나머지 AC-10G restart/DST/clock/budget/secret/accessibility 운영 canary
+10. AC-10F-S7 archived Schedule의 paused-only 복원과 durable/public provenance
+11. 나머지 AC-10G restart/DST/clock/budget/secret/accessibility 운영 canary
 
-### AC-10A~G-3 history query slice 현재 판정
+### AC-10A~G-3 history query·S7 restore slice 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
 occurrence fence를 구현했다. Schedule state에는 request 원문 대신 content-addressed
-blob reference, SHA-256과 byte count만 둔다. 기존 schema v9와 generic durable table을
+blob reference, SHA-256과 byte count만 둔다. AC-10A 당시 schema v9와 generic durable table을
 유지하고 private Host RPC와 same-origin Web UI를 연결했다. 집중 테스트는 timezone/DST,
 idempotent create, stale occurrence,
 one-off completion과 DB 재시작 복구를 통과했다. AC-10B request store는 1 MiB 이하
@@ -617,13 +618,35 @@ backup·receipt·displaced path race에서 외부 파일을 덮어쓰거나 삭�
 failure의 재실행 수렴은 검증했지만 실제 process hard-kill 뒤 stale maintenance lock 또는
 hard-link 교체 link-gap 자동 복구는 아직 미검증이다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, 보관 복원(S7)은 아직 없다.
+AC-10F-S7은 archived Schedule을 `paused`로만 복원한다. 서버는 Schedule에 저장된
+Project/Thread로 current runnable scope를 재캡처하고 Host transaction이 open scope를 다시
+확인한다. trigger/request/frozen composition/last dispatch metadata는 보존하지만 `nextRunAt`을
+계산하거나 dispatch/execution queue를 만들지 않는다. browser body는 `operationId +
+expectedVersion`만 허용하며 completed replay를 scope recapture보다 먼저 확인해 lost response와
+concurrent completion을 exact result로 수렴시킨다.
+
+Host는 `restored`를 durable event로 기록하고 public history에 안전하게 투영한다. 복원 뒤
+활성화는 history schema v3와 activation provenance v2 `archive-restore`로 archive/restore 및
+activated-from version을 표시한다. 전체 aggregate version, 모든 archive/restored pair와 interval을
+누적 검증해 page 밖 누락·중복·역전·손상도 fail closed한다. 현재 계약은 protocol v6, Host
+`0.4.7-ac10f-s7`, DB schema v10이다. AC-10G-3의 protocol v5/Host `0.4.6-ac10g3`은 당시
+migration evidence로 보존한다.
+
+focused API/server 6 files / 67 tests, Host/runtime 4 files / 98 tests(실제 임시 DB
+AgentHostServer restore client round-trip 포함), UI state 9 tests와 Schedule E2E 9건이 통과했다. 강화 restore
+시나리오는 desktop/768px/360px에서 통과했다. 강화 전체 실행 중 복원과 무관한 모바일 Host
+장애 격리 시나리오가 한 번 timeout됐으나 동일 빌드 단독 재실행은 통과했다. 이어 현재 트리의
+`npm run check`도 secret scan, typecheck, Agent Host build, full lint, Vitest 235 files / 1,712
+tests 중 234 files·1,709 tests 통과(1 file·3 tests 의도된 skip), production build와 exact Host
+`0.4.7-ac10f-s7`/protocol v6/schema v10 restart recovery까지 통과했다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push는 아직 없다.
 cross-process stale lock은 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있다. 실제
 process hard-kill 뒤 maintenance lock과 link 교체 중단을 자동 복구하는 절차, DB 이동·동일 경로
 교체 시 sidecar namespace 이관/복원 절차도 남는다.
 둘 이상의 Web process를 지원하려면 startup recovery와 lifecycle prepare의 process 외부
 직렬화도 추가해야 한다.
-따라서 AC10-07/08/09는 각각 부분 충족이며, S7 보관 복원, 위 hard-kill 복구 후속과 나머지
+따라서 AC10-07/08/09는 각각 부분 충족이며, 위 hard-kill 복구 후속과 나머지
 AC-10G 및 AC-10D 실제 Provider 운영 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지
 않는다.
 

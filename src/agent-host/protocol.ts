@@ -85,6 +85,7 @@ import {
   assistantScheduleListParamsSchema,
   assistantSchedulePreviewParamsSchema,
   assistantScheduleReplayParamsSchema,
+  assistantScheduleRestoreRpcParamsSchema,
   assistantScheduleTransitionRpcParamsSchema,
   assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
@@ -249,11 +250,11 @@ export {
   remoteSessionRotateResultSchema,
 } from "./remote/remote-auth-protocol";
 
-export const AGENT_HOST_PROTOCOL_VERSION = 5 as const;
+export const AGENT_HOST_PROTOCOL_VERSION = 6 as const;
 export const AGENT_HOST_SCHEMA_VERSION = 10 as const;
 // Exact Host version participates in health negotiation. Bump it when an
 // existing RPC result shape changes so stale Host/Web pairs fail before use.
-export const AGENT_HOST_VERSION = "0.4.6-ac10g3";
+export const AGENT_HOST_VERSION = "0.4.7-ac10f-s7";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -1264,6 +1265,7 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.activate",
   "assistant.schedule.pause",
   "assistant.schedule.archive",
+  "assistant.schedule.restore",
   "assistant.schedule.replay",
   "assistant.schedule.scope.prepare",
   "assistant.schedule.scope.commit",
@@ -1562,6 +1564,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
     case "assistant.schedule.pause":
     case "assistant.schedule.archive":
       return assistantScheduleTransitionRpcParamsSchema;
+    case "assistant.schedule.restore":
+      return assistantScheduleRestoreRpcParamsSchema;
     case "assistant.schedule.replay":
       return assistantScheduleReplayParamsSchema;
     case "assistant.schedule.scope.prepare":
@@ -1722,6 +1726,7 @@ function scheduleMutationMethod(method: RpcMethod): boolean {
     method === "assistant.schedule.activate" ||
     method === "assistant.schedule.pause" ||
     method === "assistant.schedule.archive" ||
+    method === "assistant.schedule.restore" ||
     method === "assistant.schedule.replay" ||
     method === "assistant.schedule.scope.prepare" ||
     method === "assistant.schedule.scope.commit" ||

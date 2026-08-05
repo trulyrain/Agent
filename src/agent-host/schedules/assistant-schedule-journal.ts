@@ -10,6 +10,8 @@ import {
 } from "../errors";
 import {
   assistantScheduleCreateParamsSchema,
+  assistantScheduleActivatedHistoryPayloadSchema,
+  assistantScheduleDispatchedHistoryPayloadSchema,
   assistantScheduleDispatchJobSchema,
   assistantScheduleDispatchParamsSchema,
   assistantScheduleDueDispatchParamsSchema,
@@ -17,10 +19,13 @@ import {
   assistantScheduleHistoryActionSchema,
   assistantScheduleHistoryEntrySchema,
   assistantScheduleHistoryParamsSchema,
+  assistantScheduleEmptyHistoryPayloadSchema,
   assistantScheduleListParamsSchema,
   assistantScheduleReadModelSchema,
   assistantScheduleReplayParamsSchema,
+  assistantScheduleRestoreParamsSchema,
   assistantScheduleSchema,
+  assistantScheduleSkippedHistoryPayloadSchema,
   assistantScheduleTransitionParamsSchema,
   assistantScheduleUpdateParamsSchema,
   type AssistantSchedule,
@@ -31,6 +36,7 @@ import {
   type AssistantScheduleListParams,
   type AssistantScheduleReadModel,
   type AssistantScheduleReplayParams,
+  type AssistantScheduleRestoreParams,
   type AssistantScheduleTransitionParams,
   type AssistantScheduleUpdateParams,
 } from "./assistant-schedule-protocol";
@@ -67,19 +73,6 @@ const historyCursorCoreSchema = z.object({
 }).strict();
 const historyCursorPayloadSchema = historyCursorCoreSchema.extend({
   integrity: z.string().regex(/^[a-f0-9]{64}$/u),
-}).strict();
-const emptyHistoryPayloadSchema = z.object({}).strict();
-const activatedHistoryPayloadSchema = z.object({
-  nextRunAt: timestampSchema,
-}).strict();
-const dispatchedHistoryPayloadSchema = z.object({
-  scheduledFor: timestampSchema,
-  nextRunAt: z.union([timestampSchema, z.literal("none")]),
-  jobId: scheduleIdSchema.optional(),
-}).strict();
-const skippedHistoryPayloadSchema = z.object({
-  scheduledFor: timestampSchema,
-  nextRunAt: z.union([timestampSchema, z.literal("none")]),
 }).strict();
 
 type ListCursorPosition = z.infer<typeof listCursorCoreSchema>;
@@ -388,6 +381,38 @@ export class AssistantScheduleJournal {
       action: "archived",
       eventPayload: {},
       commandPayload: transitionCommandPayload("archived", input),
+    });
+  }
+
+  restore(raw: AssistantScheduleRestoreParams) {
+    const input = assistantScheduleRestoreParamsSchema.parse(raw);
+    const current = this.requireExisting(input.scheduleId);
+    const exact = current.version === input.expectedVersion;
+    if (exact && current.state !== "archived") {
+      throw scheduleStateConflict();
+    }
+    const schedule = exact
+      ? assistantScheduleSchema.parse({
+          ...current,
+          version: current.version + 1,
+          state: "paused",
+          scopeCommitment: input.scopeCommitment,
+          nextRunAt: undefined,
+          updatedAt: input.timestamp,
+        })
+      : current;
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: input.expectedVersion,
+      schedule,
+      action: "restored",
+      eventPayload: {},
+      commandPayload: {
+        action: "restored",
+        scheduleId: input.scheduleId,
+        expectedVersion: input.expectedVersion,
+      },
+      requireOpenScope: true,
     });
   }
 
@@ -770,7 +795,7 @@ function scheduleReplayCommandPayload(input: AssistantScheduleReplayParams) {
         operationIntentHash: input.operationIntentHash,
       }
       : {
-          action: "activated",
+          action: input.action,
           scheduleId: input.scheduleId,
           expectedVersion: input.expectedVersion,
         };
@@ -874,6 +899,7 @@ function scheduleHistoryEntry(
       versionSequenceValid: boolean;
       cumulativeInvalidSegmentCount: number;
       pauseBoundaryCount: number;
+      archiveRestorePairCount: number;
       invalidIntervalEventCount: number;
       createdEventCount: number;
       pauseBoundary?: {
@@ -883,6 +909,12 @@ function scheduleHistoryEntry(
           | "assistant.schedule.scope-blocked";
         createdAt: string;
         payload: unknown;
+      };
+      archiveRestoreBoundary?: {
+        archiveVersion: number;
+        archivedAt: string;
+        restoreVersion: number;
+        restoredAt: string;
       };
     };
   },
@@ -906,7 +938,10 @@ function scheduleHistoryEntry(
     ? safeScheduleActivationProvenance(record)
     : undefined;
   return assistantScheduleHistoryEntrySchema.parse({
-    schemaVersion: 2,
+    schemaVersion:
+      action.data === "restored" || activation?.schemaVersion === 2
+        ? 3
+        : 2,
     scheduleId,
     scheduleVersion: record.aggregateVersion,
     action: action.data,
@@ -930,6 +965,7 @@ function safeScheduleActivationProvenance(record: {
     versionSequenceValid: boolean;
     cumulativeInvalidSegmentCount: number;
     pauseBoundaryCount: number;
+    archiveRestorePairCount: number;
     invalidIntervalEventCount: number;
     createdEventCount: number;
     pauseBoundary?: {
@@ -939,6 +975,12 @@ function safeScheduleActivationProvenance(record: {
         | "assistant.schedule.scope-blocked";
       createdAt: string;
       payload: unknown;
+    };
+    archiveRestoreBoundary?: {
+      archiveVersion: number;
+      archivedAt: string;
+      restoreVersion: number;
+      restoredAt: string;
     };
   };
 }) {
@@ -954,6 +996,49 @@ function safeScheduleActivationProvenance(record: {
     throw integrityError();
   }
   const sourceVersion = record.aggregateVersion - 1;
+  const archiveRestoreBoundary = facts.archiveRestoreBoundary;
+  if (
+    facts.archiveRestorePairCount > 0 ||
+    archiveRestoreBoundary !== undefined
+  ) {
+    if (
+      !Number.isSafeInteger(facts.activationOrdinal) ||
+      facts.activationOrdinal < 1 ||
+      facts.archiveRestorePairCount < 1 ||
+      archiveRestoreBoundary === undefined ||
+      archiveRestoreBoundary.archiveVersion >=
+        archiveRestoreBoundary.restoreVersion ||
+      archiveRestoreBoundary.restoreVersion > sourceVersion ||
+      (facts.activationOrdinal === 1
+        ? facts.previousActivationVersion !== undefined
+        : facts.previousActivationVersion === undefined ||
+          facts.previousActivationVersion >=
+            archiveRestoreBoundary.archiveVersion)
+    ) {
+      throw integrityError();
+    }
+    if (facts.pauseBoundary) {
+      safeScheduleHistoryPayload(
+        facts.pauseBoundary.eventType === "assistant.schedule.paused"
+          ? "paused"
+          : "scope-blocked",
+        facts.pauseBoundary.payload,
+      );
+    }
+    const parsed = assistantScheduleActivationProvenanceSchema.safeParse({
+      schemaVersion: 2,
+      kind: "archive-restore",
+      activationOrdinal: facts.activationOrdinal,
+      activatedFromVersion: sourceVersion,
+      archiveVersion: archiveRestoreBoundary.archiveVersion,
+      archivedAt: archiveRestoreBoundary.archivedAt,
+      restoreVersion: archiveRestoreBoundary.restoreVersion,
+      restoredAt: archiveRestoreBoundary.restoredAt,
+    });
+    if (!parsed.success) throw integrityError();
+    return parsed.data;
+  }
+  if (facts.archiveRestorePairCount !== 0) throw integrityError();
   if (facts.activationOrdinal === 1) {
     if (
       facts.previousActivationVersion !== undefined ||
@@ -1020,15 +1105,16 @@ function safeScheduleHistoryPayload(
       case "updated":
       case "paused":
       case "archived":
-        return emptyHistoryPayloadSchema.safeParse(payload);
+      case "restored":
+        return assistantScheduleEmptyHistoryPayloadSchema.safeParse(payload);
       case "activated":
-        return activatedHistoryPayloadSchema.safeParse(payload);
+        return assistantScheduleActivatedHistoryPayloadSchema.safeParse(payload);
       case "dispatched":
-        return dispatchedHistoryPayloadSchema.safeParse(payload);
+        return assistantScheduleDispatchedHistoryPayloadSchema.safeParse(payload);
       case "misfire-skipped":
       case "overlap-skipped":
       case "scope-blocked":
-        return skippedHistoryPayloadSchema.safeParse(payload);
+        return assistantScheduleSkippedHistoryPayloadSchema.safeParse(payload);
     }
   })();
   if (!parsed?.success) {

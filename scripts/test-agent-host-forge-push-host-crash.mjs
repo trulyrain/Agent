@@ -31,7 +31,7 @@ const actionId = "action-push-host-crash";
 const token = "h".repeat(48);
 const timestamp = "2026-07-27T05:00:00.000Z";
 const sourceSha = "b".repeat(40);
-const expectedProtocolVersion = 5;
+const expectedProtocolVersion = 6;
 const action = {
   kind: "push",
   repositoryExternalId: "example/repository",

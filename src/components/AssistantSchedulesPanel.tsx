@@ -13,6 +13,7 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
   RotateCw,
   ShieldCheck,
   X,
@@ -404,6 +405,31 @@ export function AssistantSchedulesPanel({
     focusAfterScheduleRemoval(nextSelection);
   }
 
+  function acceptRestoreResponse(schedule: PublicAssistantSchedule) {
+    const restoredWithoutRun =
+      schedule.state === "paused" && !schedule.nextRunAt;
+    const authoritativeScope: AssistantScheduleScope =
+      schedule.state === "archived" ? "archived" : "current";
+    setScope(authoritativeScope);
+    schedulesRef.current = [schedule];
+    setSchedules([schedule]);
+    setNextCursor(undefined);
+    setListError(undefined);
+    setMutationNotice(restoredWithoutRun
+      ? "예약 업무를 일시정지 상태로 복원했습니다. 자동 실행되지 않으며, 실행하려면 별도로 활성화하세요."
+      : "복원은 처리됐지만 이후 상태가 변경되어 최신 상태를 표시합니다. 자동 실행 여부와 다음 실행 시각을 다시 확인하세요.");
+    setMutationError(undefined);
+    setHistoryEntries([]);
+    setHistoryCursor(undefined);
+    setHistoryLoaded(false);
+    historyGeneration.current += 1;
+
+    beginDetailLoad(schedule.scheduleId, true);
+    setListLoading(true);
+    loadSchedules(projectFilter, authoritativeScope);
+    window.requestAnimationFrame(() => detailHeading.current?.focus());
+  }
+
   async function refreshExactSchedule(
     scheduleId: string,
     options: { deferRemovalFocus?: boolean } = {},
@@ -494,13 +520,19 @@ export function AssistantSchedulesPanel({
         },
       );
       setTransition(undefined);
+      if (pending.kind === "restore") {
+        acceptRestoreResponse(result.schedule);
+        return;
+      }
       acceptAuthoritativeSchedule(
         result.schedule,
         pending.kind === "activate"
           ? "예약 업무를 활성화했습니다. 서버가 계산한 다음 실행 시각을 확인하세요."
           : pending.kind === "pause"
             ? "예약 업무를 일시정지했습니다. 이미 시작된 Work는 취소되지 않습니다."
-            : "예약 업무를 보관했습니다. 이력은 유지됩니다.",
+            : pending.kind === "archive"
+              ? "예약 업무를 보관했습니다. 이력은 유지됩니다."
+              : "예약 업무 상태를 변경했습니다.",
       );
     } catch (error) {
       if (error instanceof ScheduleRequestError && error.status === 409) {
@@ -594,7 +626,12 @@ export function AssistantSchedulesPanel({
       </div>
 
       {mutationNotice && (
-        <div className="schedule-mutation-feedback success" role="status">
+        <div
+          className="schedule-mutation-feedback success"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
           <CheckCircle2 size={15} />
           <span>{mutationNotice}</span>
           <button type="button" onClick={() => setMutationNotice(undefined)} aria-label="예약 업무 알림 닫기"><X size={14} /></button>
@@ -810,7 +847,16 @@ export function AssistantSchedulesPanel({
                   </button>
                 )}
                 {detail?.state === "archived" && (
-                  <small>보관된 일정은 읽기 전용입니다. 복원 기능은 아직 제공하지 않습니다.</small>
+                  <>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => openTransition("restore", detail)}
+                    >
+                      <RotateCcw size={14} /> 복원
+                    </button>
+                    <small>복원해도 자동 실행되지 않으며 일시정지 상태로 돌아갑니다.</small>
+                  </>
                 )}
                 {!detail && detailLoading && (
                   <small role="status">최신 상세 상태를 확인한 뒤 작업할 수 있습니다.</small>
@@ -1253,6 +1299,7 @@ function ScheduleHistoryEventIcon({
   if (kind === "resume") return <RotateCw aria-hidden="true" size={13} />;
   if (kind === "pause") return <Pause aria-hidden="true" size={13} />;
   if (kind === "archive") return <Archive aria-hidden="true" size={13} />;
+  if (kind === "restore") return <RotateCcw aria-hidden="true" size={13} />;
   if (kind === "dispatch") return <ChevronRight aria-hidden="true" size={13} />;
   if (kind === "blocked") return <XCircle aria-hidden="true" size={13} />;
   return <History aria-hidden="true" size={13} />;

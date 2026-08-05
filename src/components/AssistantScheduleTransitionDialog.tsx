@@ -6,6 +6,7 @@ import {
   LoaderCircle,
   Pause,
   Play,
+  RotateCcw,
   X,
 } from "lucide-react";
 
@@ -16,7 +17,8 @@ import { assistantScheduleTriggerLabel } from "./assistant-schedule-state";
 export type AssistantScheduleTransitionKind =
   | "activate"
   | "pause"
-  | "archive";
+  | "archive"
+  | "restore";
 
 const copy = {
   activate: {
@@ -37,8 +39,15 @@ const copy = {
     title: "예약 업무 보관",
     heading: "이 예약 업무를 보관할까요?",
     confirm: "예약 업무 보관",
-    detail: "일정과 이력은 비파괴적으로 보존됩니다. 이 버전에서는 보관한 일정을 복원할 수 없습니다.",
+    detail: "일정과 이력은 비파괴적으로 보존됩니다. 복원하기 전까지 실행되지 않습니다.",
     Icon: Archive,
+  },
+  restore: {
+    title: "예약 업무 복원",
+    heading: "이 예약 업무를 복원할까요?",
+    confirm: "일시정지 상태로 복원",
+    detail: "보관 이력을 유지한 채 현재 일정으로 되돌립니다. 복원 직후에는 일시정지 상태이며 자동 실행되지 않습니다.",
+    Icon: RotateCcw,
   },
 } satisfies Record<AssistantScheduleTransitionKind, {
   title: string;
@@ -98,6 +107,12 @@ export function AssistantScheduleTransitionDialog({
         <div className="schedule-transition-note" role="note">
           <CalendarClock aria-hidden="true" size={16} />
           <span>저장된 실행 구성은 자동으로 다른 Agent나 모델로 바뀌지 않습니다. 실제 다음 실행 시각은 활성화 응답에서 확인합니다.</span>
+        </div>
+      )}
+      {kind === "restore" && (
+        <div className="schedule-transition-note" role="note">
+          <CalendarClock aria-hidden="true" size={16} />
+          <span>복원할 때 다음 실행 시각을 계산하거나 Work를 큐에 넣지 않습니다. 실행 구성을 확인한 뒤 별도로 활성화하세요.</span>
         </div>
       )}
       {error && <div className="schedule-editor-alert" role="alert">{error}</div>}

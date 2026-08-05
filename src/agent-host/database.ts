@@ -25,8 +25,12 @@ import {
 } from "../offline-maintenance-lock";
 import { canonicalJson, payloadHash, sha256 } from "./canonical";
 import {
+  assistantScheduleActivatedHistoryPayloadSchema,
+  assistantScheduleDispatchedHistoryPayloadSchema,
+  assistantScheduleEmptyHistoryPayloadSchema,
   assistantSchedulePausedHistoryPayloadSchema,
   assistantScheduleSchema,
+  assistantScheduleSkippedHistoryPayloadSchema,
   assistantScheduleScopeBlockedHistoryPayloadSchema,
 } from "./schedules/assistant-schedule-protocol";
 import {
@@ -126,6 +130,78 @@ function assistantSchedulePauseBoundaryValid(
     // SQL callers receive a bounded integrity bit; raw payloads and parser
     // failures must never escape through SQLite or error text.
     return 0;
+  }
+}
+
+function assistantScheduleLifecycleNextState(
+  eventType: unknown,
+  payloadJson: unknown,
+  previousState: unknown,
+): "paused" | "active" | "completed" | "archived" | "invalid" {
+  if (
+    typeof eventType !== "string" ||
+    typeof payloadJson !== "string" ||
+    typeof previousState !== "string"
+  ) {
+    return "invalid";
+  }
+  if (previousState === "invalid") return "invalid";
+  try {
+    const payload: unknown = JSON.parse(payloadJson);
+    const empty = () =>
+      assistantScheduleEmptyHistoryPayloadSchema.safeParse(payload).success;
+    switch (eventType) {
+      case "assistant.schedule.created":
+        return previousState === "none" && empty() ? "paused" : "invalid";
+      case "assistant.schedule.updated":
+        return previousState === "paused" && empty() ? "paused" : "invalid";
+      case "assistant.schedule.activated":
+        return previousState === "paused" &&
+            assistantScheduleActivatedHistoryPayloadSchema.safeParse(payload)
+              .success
+          ? "active"
+          : "invalid";
+      case "assistant.schedule.paused":
+        return previousState === "active" && empty() ? "paused" : "invalid";
+      case "assistant.schedule.scope-blocked":
+        return previousState === "active" &&
+            assistantScheduleScopeBlockedHistoryPayloadSchema.safeParse(payload)
+              .success
+          ? "paused"
+          : "invalid";
+      case "assistant.schedule.archived":
+        return (previousState === "paused" || previousState === "completed") &&
+            empty()
+          ? "archived"
+          : "invalid";
+      case "assistant.schedule.restored":
+        return previousState === "archived" && empty()
+          ? "paused"
+          : "invalid";
+      case "assistant.schedule.dispatched": {
+        const parsed = assistantScheduleDispatchedHistoryPayloadSchema.safeParse(
+          payload,
+        );
+        return previousState === "active" && parsed.success
+          ? parsed.data.nextRunAt === "none" ? "completed" : "active"
+          : "invalid";
+      }
+      case "assistant.schedule.misfire-skipped":
+      case "assistant.schedule.overlap-skipped": {
+        const parsed = assistantScheduleSkippedHistoryPayloadSchema.safeParse(
+          payload,
+        );
+        return previousState === "active" && parsed.success
+          ? parsed.data.nextRunAt === "none" ? "completed" : "active"
+          : "invalid";
+      }
+      default:
+        return "invalid";
+    }
+  } catch {
+    // The recursive SQL integrity walk receives a bounded state only. Never
+    // surface durable payload bytes or parser diagnostics.
+    return "invalid";
   }
 }
 
@@ -1662,6 +1738,11 @@ export class AgentHostDatabase {
           "ari_assistant_schedule_pause_boundary_valid",
           { deterministic: true, directOnly: true },
           assistantSchedulePauseBoundaryValid,
+        );
+        this.database.function(
+          "ari_assistant_schedule_lifecycle_next_state",
+          { deterministic: true, directOnly: true },
+          assistantScheduleLifecycleNextState,
         );
         this.database.pragma("foreign_keys = ON");
         this.database.pragma("busy_timeout = 5000");
@@ -5850,6 +5931,7 @@ export class AgentHostDatabase {
       versionSequenceValid: boolean;
       cumulativeInvalidSegmentCount: number;
       pauseBoundaryCount: number;
+      archiveRestorePairCount: number;
       invalidIntervalEventCount: number;
       createdEventCount: number;
       pauseBoundary?: {
@@ -5859,6 +5941,12 @@ export class AgentHostDatabase {
           | "assistant.schedule.scope-blocked";
         createdAt: string;
         payload: unknown;
+      };
+      archiveRestoreBoundary?: {
+        archiveVersion: number;
+        archivedAt: string;
+        restoreVersion: number;
+        restoredAt: string;
       };
     };
   }> {
@@ -5923,10 +6011,10 @@ export class AgentHostDatabase {
     );
     const activatedVersionSet = new Set(activatedVersions);
 
-    // A pause boundary or a corrupt activation segment may live on an older
-    // history page. Materialize the complete Schedule prefix once, validate
-    // every activation segment cumulatively through the durable aggregate's
-    // current version, and mark only the requested page rows for projection.
+    // A pause/archive/restore boundary or corrupt lifecycle transition may
+    // live on an older history page. Materialize the complete Schedule prefix
+    // once, validate every state and activation segment through the durable
+    // aggregate's current version, and mark only requested rows for projection.
     // The summary row is present even when this page (or the entire ledger) has
     // no activation, so non-activation tails cannot bypass version or earlier-
     // segment validation. This remains two set reads total (page + provenance),
@@ -5937,7 +6025,7 @@ export class AgentHostDatabase {
     // inspect every segment for integrity, but only one summary row plus the
     // requested page activation details cross the SQLite/Node boundary.
     const provenanceRows = this.database.prepare(
-      `WITH requested_versions AS MATERIALIZED (
+      `WITH RECURSIVE requested_versions AS MATERIALIZED (
          SELECT DISTINCT
                 json_extract(value, '$.sequence') AS sequence,
                 json_extract(value, '$.aggregateVersion') AS aggregate_version
@@ -5948,7 +6036,8 @@ export class AgentHostDatabase {
        current_schedule AS MATERIALIZED (
          SELECT COUNT(state.version) AS current_schedule_count,
                 MAX(state.version) AS current_version,
-                MAX(typeof(state.version)) AS current_version_storage_class
+                MAX(typeof(state.version)) AS current_version_storage_class,
+                MAX(state.state) AS current_state
          FROM aggregate_states AS state
          WHERE state.aggregate_type = 'assistant-schedule'
            AND state.aggregate_id = ?
@@ -5977,6 +6066,41 @@ export class AgentHostDatabase {
                   PARTITION BY aggregate_version
                 ) AS version_multiplicity
          FROM ordered
+       ),
+       lifecycle_walk(version_row_number, derived_state) AS (
+         SELECT versioned.version_row_number,
+                ari_assistant_schedule_lifecycle_next_state(
+                  versioned.event_type,
+                  versioned.payload_json,
+                  'none'
+                ) AS derived_state
+         FROM versioned
+         WHERE versioned.version_row_number = 1
+         UNION ALL
+         SELECT next_event.version_row_number,
+                ari_assistant_schedule_lifecycle_next_state(
+                  next_event.event_type,
+                  next_event.payload_json,
+                  lifecycle_walk.derived_state
+                ) AS derived_state
+         FROM lifecycle_walk
+         INNER JOIN versioned AS next_event
+           ON next_event.version_row_number =
+              lifecycle_walk.version_row_number + 1
+       ),
+       lifecycle_summary AS MATERIALIZED (
+         SELECT COUNT(*) AS lifecycle_event_count,
+                COALESCE(
+                  SUM(CASE WHEN derived_state = 'invalid' THEN 1 ELSE 0 END),
+                  0
+                ) AS invalid_lifecycle_event_count,
+                MAX(CASE
+                      WHEN version_row_number = (
+                        SELECT MAX(version_row_number) FROM versioned
+                      )
+                      THEN derived_state
+                    END) AS final_lifecycle_state
+         FROM lifecycle_walk
        ),
        ledger_summary AS MATERIALIZED (
          SELECT COUNT(*) AS ledger_event_count,
@@ -6051,7 +6175,15 @@ export class AgentHostDatabase {
                 MAX(CASE WHEN event_type IN (
                            'assistant.schedule.paused',
                            'assistant.schedule.scope-blocked'
-                         ) THEN aggregate_version END) AS pause_version
+                         ) THEN aggregate_version END) AS pause_version,
+                SUM(CASE WHEN event_type = 'assistant.schedule.archived'
+                         THEN 1 ELSE 0 END) AS archive_boundary_count,
+                SUM(CASE WHEN event_type = 'assistant.schedule.restored'
+                         THEN 1 ELSE 0 END) AS restore_boundary_count,
+                MAX(CASE WHEN event_type = 'assistant.schedule.archived'
+                         THEN aggregate_version END) AS archive_version,
+                MAX(CASE WHEN event_type = 'assistant.schedule.restored'
+                         THEN aggregate_version END) AS restore_version
          FROM annotated
          GROUP BY activations_before
        ),
@@ -6066,6 +6198,10 @@ export class AgentHostDatabase {
                 activation.prefix_invalid_version_row_count,
                 boundary.pause_boundary_count,
                 boundary.pause_version,
+                boundary.archive_boundary_count,
+                boundary.restore_boundary_count,
+                boundary.archive_version,
+                boundary.restore_version,
                 MAX(CASE
                       WHEN member.aggregate_version = boundary.pause_version
                        AND member.event_type IN (
@@ -6090,6 +6226,16 @@ export class AgentHostDatabase {
                        )
                       THEN member.created_at
                     END) AS paused_at,
+                MAX(CASE
+                      WHEN member.aggregate_version = boundary.archive_version
+                       AND member.event_type = 'assistant.schedule.archived'
+                      THEN member.created_at
+                    END) AS archived_at,
+                MAX(CASE
+                      WHEN member.aggregate_version = boundary.restore_version
+                       AND member.event_type = 'assistant.schedule.restored'
+                      THEN member.created_at
+                    END) AS restored_at,
                 SUM(CASE
                       WHEN member.aggregate_version >= activation.aggregate_version
                         THEN 0
@@ -6135,7 +6281,11 @@ export class AgentHostDatabase {
                   activation.duplicate_version_row_count,
                   activation.prefix_invalid_version_row_count,
                   boundary.pause_boundary_count,
-                  boundary.pause_version
+                  boundary.pause_version,
+                  boundary.archive_boundary_count,
+                  boundary.restore_boundary_count,
+                  boundary.archive_version,
+                  boundary.restore_version
        ),
        validated_segments AS MATERIALIZED (
          SELECT activation_segments.*,
@@ -6145,6 +6295,19 @@ export class AgentHostDatabase {
                     OR duplicate_version_row_count <> 0
                     OR prefix_invalid_version_row_count <> 0
                     THEN 1
+                  WHEN archive_boundary_count > 0
+                    OR restore_boundary_count > 0
+                    THEN CASE
+                      WHEN archive_boundary_count = restore_boundary_count
+                       AND archive_boundary_count > 0
+                       AND archive_version IS NOT NULL
+                       AND restore_version IS NOT NULL
+                       AND archived_at IS NOT NULL
+                       AND restored_at IS NOT NULL
+                       AND archive_version < restore_version
+                       AND restore_version < aggregate_version
+                      THEN 0 ELSE 1
+                    END
                   WHEN activation_ordinal = 1
                     THEN CASE
                       WHEN previous_activation_version IS NULL
@@ -6183,6 +6346,10 @@ export class AgentHostDatabase {
          SELECT current_schedule.current_schedule_count,
                 current_schedule.current_version,
                 current_schedule.current_version_storage_class,
+                current_schedule.current_state,
+                lifecycle_summary.lifecycle_event_count,
+                lifecycle_summary.invalid_lifecycle_event_count,
+                lifecycle_summary.final_lifecycle_state,
                 ledger_summary.ledger_event_count,
                 ledger_summary.ledger_min_version,
                 ledger_summary.ledger_max_version,
@@ -6195,10 +6362,15 @@ export class AgentHostDatabase {
                 ) AS invalid_activation_segment_count
          FROM current_schedule
          CROSS JOIN ledger_summary
+         CROSS JOIN lifecycle_summary
          LEFT JOIN validated_segments ON TRUE
          GROUP BY current_schedule.current_schedule_count,
                   current_schedule.current_version,
                   current_schedule.current_version_storage_class,
+                  current_schedule.current_state,
+                  lifecycle_summary.lifecycle_event_count,
+                  lifecycle_summary.invalid_lifecycle_event_count,
+                  lifecycle_summary.final_lifecycle_state,
                   ledger_summary.ledger_event_count,
                   ledger_summary.ledger_min_version,
                   ledger_summary.ledger_max_version,
@@ -6226,6 +6398,12 @@ export class AgentHostDatabase {
               NULL AS pause_event_type,
               NULL AS pause_payload_json,
               NULL AS paused_at,
+              NULL AS archive_boundary_count,
+              NULL AS restore_boundary_count,
+              NULL AS archive_version,
+              NULL AS archived_at,
+              NULL AS restore_version,
+              NULL AS restored_at,
               NULL AS invalid_interval_event_count,
               NULL AS created_event_count,
               NULL AS invalid_segment_count,
@@ -6238,6 +6416,10 @@ export class AgentHostDatabase {
               integrity_summary.current_schedule_count,
               integrity_summary.current_version,
               integrity_summary.current_version_storage_class,
+              integrity_summary.current_state,
+              integrity_summary.lifecycle_event_count,
+              integrity_summary.invalid_lifecycle_event_count,
+              integrity_summary.final_lifecycle_state,
               integrity_summary.activation_segment_count,
               integrity_summary.invalid_activation_segment_count
        FROM integrity_summary
@@ -6257,6 +6439,12 @@ export class AgentHostDatabase {
               requested_segments.pause_event_type,
               requested_segments.pause_payload_json,
               requested_segments.paused_at,
+              requested_segments.archive_boundary_count,
+              requested_segments.restore_boundary_count,
+              requested_segments.archive_version,
+              requested_segments.archived_at,
+              requested_segments.restore_version,
+              requested_segments.restored_at,
               requested_segments.invalid_interval_event_count,
               requested_segments.created_event_count,
               requested_segments.invalid_segment_count,
@@ -6269,6 +6457,10 @@ export class AgentHostDatabase {
               NULL AS current_schedule_count,
               NULL AS current_version,
               NULL AS current_version_storage_class,
+              NULL AS current_state,
+              NULL AS lifecycle_event_count,
+              NULL AS invalid_lifecycle_event_count,
+              NULL AS final_lifecycle_state,
               NULL AS activation_segment_count,
               NULL AS invalid_activation_segment_count
        FROM requested_segments
@@ -6296,6 +6488,12 @@ export class AgentHostDatabase {
         | null;
       pause_payload_json: string | null;
       paused_at: string | null;
+      archive_boundary_count: number | null;
+      restore_boundary_count: number | null;
+      archive_version: number | null;
+      archived_at: string | null;
+      restore_version: number | null;
+      restored_at: string | null;
       invalid_interval_event_count: number | null;
       created_event_count: number | null;
       invalid_segment_count: number | null;
@@ -6308,6 +6506,10 @@ export class AgentHostDatabase {
       current_schedule_count: number | null;
       current_version: number | null;
       current_version_storage_class: string | null;
+      current_state: string | null;
+      lifecycle_event_count: number | null;
+      invalid_lifecycle_event_count: number | null;
+      final_lifecycle_state: string | null;
       activation_segment_count: number | null;
       invalid_activation_segment_count: number | null;
     }>;
@@ -6343,6 +6545,9 @@ export class AgentHostDatabase {
       summary.ledger_max_version === currentVersion &&
       summary.ledger_duplicate_version_row_count === 0 &&
       summary.ledger_invalid_version_row_count === 0 &&
+      summary.lifecycle_event_count === currentVersion &&
+      summary.invalid_lifecycle_event_count === 0 &&
+      summary.final_lifecycle_state === summary.current_state &&
       summary.invalid_activation_segment_count === 0;
     if (!ledgerVersionSequenceValid) {
       throw new AgentHostIntegrityError(
@@ -6355,6 +6560,7 @@ export class AgentHostDatabase {
       versionSequenceValid: boolean;
       cumulativeInvalidSegmentCount: number;
       pauseBoundaryCount: number;
+      archiveRestorePairCount: number;
       invalidIntervalEventCount: number;
       createdEventCount: number;
       pauseBoundary?: {
@@ -6364,6 +6570,12 @@ export class AgentHostDatabase {
           | "assistant.schedule.scope-blocked";
         createdAt: string;
         payload: unknown;
+      };
+      archiveRestoreBoundary?: {
+        archiveVersion: number;
+        archivedAt: string;
+        restoreVersion: number;
+        restoredAt: string;
       };
     }>();
     for (const provenance of detailRows) {
@@ -6442,6 +6654,43 @@ export class AgentHostDatabase {
         }
       }
       if (!activatedVersionSet.has(provenance.aggregate_version)) continue;
+      const archiveBoundaryCount = provenance.archive_boundary_count;
+      const restoreBoundaryCount = provenance.restore_boundary_count;
+      if (archiveBoundaryCount === null || restoreBoundaryCount === null) {
+        throw new AgentHostIntegrityError(
+          "An assistant schedule archive restore history boundary is incomplete.",
+        );
+      }
+      const hasArchiveRestoreBoundary =
+        archiveBoundaryCount > 0 || restoreBoundaryCount > 0;
+      let archiveRestoreBoundary: {
+        archiveVersion: number;
+        archivedAt: string;
+        restoreVersion: number;
+        restoredAt: string;
+      } | undefined;
+      if (hasArchiveRestoreBoundary) {
+        if (
+          archiveBoundaryCount !== restoreBoundaryCount ||
+          archiveBoundaryCount < 1 ||
+          provenance.archive_version === null ||
+          provenance.archived_at === null ||
+          provenance.restore_version === null ||
+          provenance.restored_at === null ||
+          provenance.archive_version >= provenance.restore_version ||
+          provenance.restore_version >= provenance.aggregate_version
+        ) {
+          throw new AgentHostIntegrityError(
+            "An assistant schedule archive restore history boundary is invalid.",
+          );
+        }
+        archiveRestoreBoundary = {
+          archiveVersion: provenance.archive_version,
+          archivedAt: provenance.archived_at,
+          restoreVersion: provenance.restore_version,
+          restoredAt: provenance.restored_at,
+        };
+      }
       factsByVersion.set(provenance.aggregate_version, {
         activationOrdinal: provenance.activation_ordinal!,
         ...(provenance.previous_activation_version === null
@@ -6454,9 +6703,11 @@ export class AgentHostDatabase {
         cumulativeInvalidSegmentCount:
           provenance.cumulative_invalid_segment_count!,
         pauseBoundaryCount: provenance.pause_boundary_count!,
+        archiveRestorePairCount: restoreBoundaryCount,
         invalidIntervalEventCount: provenance.invalid_interval_event_count!,
         createdEventCount: provenance.created_event_count!,
         ...(pauseBoundary ? { pauseBoundary } : {}),
+        ...(archiveRestoreBoundary ? { archiveRestoreBoundary } : {}),
       });
     }
     return records.map((record) => {

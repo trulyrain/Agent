@@ -127,9 +127,9 @@ describe("Agent Cloud launcher contract", () => {
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
     expect(source).toContain(
-      '$expectedHostVersion = "0.4.6-ac10g3"',
+      '$expectedHostVersion = "0.4.7-ac10f-s7"',
     );
-    expect(source).toContain("$expectedProtocolVersion = 5");
+    expect(source).toContain("$expectedProtocolVersion = 6");
     expect(source).toContain("$expectedSchemaVersion = 10");
   });
 
@@ -140,7 +140,7 @@ describe("Agent Cloud launcher contract", () => {
     );
 
     expect(restartSource).toContain(
-      'const expectedHostVersion = "0.4.6-ac10g3";',
+      'const expectedHostVersion = "0.4.7-ac10f-s7";',
     );
     expect(restartSource).toContain(
       "health?.hostVersion === expectedHostVersion",

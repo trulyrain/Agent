@@ -33,6 +33,14 @@ const SCOPE_COMMITMENT = {
     projectId: PROJECT_ID,
   },
 };
+const RESTORED_SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "1".repeat(64) },
+  thread: {
+    version: 0,
+    eligibilityHash: "2".repeat(64),
+    projectId: PROJECT_ID,
+  },
+};
 const PROJECT_SCOPE_COMMITMENT = {
   project: SCOPE_COMMITMENT.project,
 };
@@ -176,6 +184,56 @@ describe("AC-10F assistant schedule activation history contract", () => {
       },
     }).success).toBe(false);
   });
+
+  it("versions archive restore history without changing legacy entries", () => {
+    const archiveRestoreActivation = {
+      schemaVersion: 3 as const,
+      scheduleId: "schedule:history-contract",
+      scheduleVersion: 8,
+      action: "activated" as const,
+      occurredAt: "2026-08-04T00:08:00.000Z",
+      nextRunAt: "2026-08-05T00:08:00.000Z",
+      activation: {
+        schemaVersion: 2 as const,
+        kind: "archive-restore" as const,
+        activationOrdinal: 1,
+        activatedFromVersion: 7,
+        archiveVersion: 5,
+        archivedAt: "2026-08-04T00:05:00.000Z",
+        restoreVersion: 6,
+        restoredAt: "2026-08-04T00:06:00.000Z",
+      },
+    };
+    expect(
+      assistantScheduleHistoryEntrySchema.safeParse(archiveRestoreActivation)
+        .success,
+    ).toBe(true);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...archiveRestoreActivation,
+      schemaVersion: 2,
+    }).success).toBe(false);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...archiveRestoreActivation,
+      activation: {
+        ...archiveRestoreActivation.activation,
+        restoreVersion: 5,
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      schemaVersion: 3,
+      scheduleId: "schedule:history-contract",
+      scheduleVersion: 6,
+      action: "restored",
+      occurredAt: "2026-08-04T00:06:00.000Z",
+    }).success).toBe(true);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      schemaVersion: 2,
+      scheduleId: "schedule:history-contract",
+      scheduleVersion: 6,
+      action: "restored",
+      occurredAt: "2026-08-04T00:06:00.000Z",
+    }).success).toBe(false);
+  });
 });
 
 describe("AC-10A assistant schedule journal", () => {
@@ -225,6 +283,382 @@ describe("AC-10A assistant schedule journal", () => {
     expect(paused.schedule).toMatchObject({ state: "paused", version: 4 });
     expect(paused.schedule).not.toHaveProperty("nextRunAt");
     restartedDatabase.close();
+  });
+
+  it("restores archived schedules to paused with recaptured scope and exact replay", async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-schedule-restore-"),
+    );
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    const database = new AgentHostDatabase(databasePath);
+    const journal = new AssistantScheduleJournal(database);
+    const created = journal.create({
+      idempotencyKey: "schedule:create:restore",
+      scheduleId: "schedule:restore",
+      displayName: "Restore schedule",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      trigger: {
+        kind: "daily",
+        localTime: "09:00",
+        timeZone: "Asia/Seoul",
+      },
+      misfirePolicy: "run-once",
+      timestamp: "2026-08-04T00:00:00.000Z",
+    });
+    const archived = journal.archive({
+      idempotencyKey: "schedule:archive:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      timestamp: "2026-08-04T00:01:00.000Z",
+    });
+    expect(() => journal.restore({
+      idempotencyKey: "schedule:restore:restore:closed-scope",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: {
+        ...RESTORED_SCOPE_COMMITMENT,
+        project: {
+          ...RESTORED_SCOPE_COMMITMENT.project,
+          version: 1,
+        },
+      },
+      timestamp: "2026-08-04T00:02:00.000Z",
+    })).toThrow(/scope generation changed/iu);
+    expect(journal.get(created.schedule.scheduleId)).toEqual(
+      archived.schedule,
+    );
+    expect(database.listOutbox()).toHaveLength(2);
+    const restored = journal.restore({
+      idempotencyKey: "schedule:restore:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:02:00.000Z",
+    });
+    expect(restored).toMatchObject({
+      replayed: false,
+      schedule: {
+        version: 3,
+        state: "paused",
+        scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+        trigger: created.schedule.trigger,
+        request: created.schedule.request,
+        createdAt: created.schedule.createdAt,
+      },
+    });
+    expect(restored.schedule).not.toHaveProperty("nextRunAt");
+    expect(restored.schedule).not.toHaveProperty("composition");
+    expect(database.listOutbox()).toMatchObject([
+      { eventType: "assistant.schedule.created" },
+      { eventType: "assistant.schedule.archived" },
+      {
+        aggregateVersion: restored.schedule.version,
+        eventType: "assistant.schedule.restored",
+        payload: {},
+      },
+    ]);
+    const sqlite = (database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    expect((sqlite.prepare(
+      "SELECT COUNT(*) AS count FROM queue_jobs",
+    ).get() as { count: number }).count).toBe(0);
+    expect(journal.replayMutation({
+      action: "restored",
+      idempotencyKey: "schedule:restore:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+    })).toEqual({
+      found: true,
+      replayed: true,
+      schedule: restored.schedule,
+    });
+    expect(() => journal.replayMutation({
+      action: "restored",
+      idempotencyKey: "schedule:restore:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version + 1,
+    })).toThrow(/different payload/iu);
+    expect(journal.restore({
+      idempotencyKey: "schedule:restore:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T01:02:00.000Z",
+    })).toEqual({
+      replayed: true,
+      schedule: restored.schedule,
+    });
+    expect(() => journal.restore({
+      idempotencyKey: "schedule:restore:restore:stale",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T01:02:00.000Z",
+    })).toThrow(/changed/iu);
+    expect(() => journal.activate({
+      idempotencyKey: "schedule:activate:restore:missing-composition",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: restored.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:03:00.000Z",
+    })).toThrow(/frozen composition/iu);
+    expect(journal.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 10,
+    }).entries).toContainEqual(expect.objectContaining({
+      schemaVersion: 3,
+      scheduleVersion: restored.schedule.version,
+      action: "restored",
+    }));
+    database.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    expect(restarted.get(created.schedule.scheduleId)).toEqual(
+      restored.schedule,
+    );
+    expect(restarted.restore({
+      idempotencyKey: "schedule:restore:restore",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      timestamp: "2026-08-05T00:00:00.000Z",
+    })).toEqual({ replayed: true, schedule: restored.schedule });
+    restartedDatabase.close();
+  });
+
+  it("validates every archive restore pair and projects the latest boundary", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:restore-history",
+    );
+    const paused = journal.pause({
+      idempotencyKey: "schedule:pause:restore-history",
+      scheduleId: "schedule:restore-history",
+      expectedVersion: 2,
+      timestamp: "2026-08-04T00:31:00.000Z",
+    });
+    const firstArchive = journal.archive({
+      idempotencyKey: "schedule:archive:restore-history:first",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: paused.schedule.version,
+      timestamp: "2026-08-04T00:32:00.000Z",
+    });
+    const firstRestore = journal.restore({
+      idempotencyKey: "schedule:restore:restore-history:first",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: firstArchive.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:33:00.000Z",
+    });
+    const updated = journal.update({
+      idempotencyKey: "schedule:update:restore-history",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: firstRestore.schedule.version,
+      displayName: "Restore history updated",
+      timestamp: "2026-08-04T00:34:00.000Z",
+    });
+    const secondArchive = journal.archive({
+      idempotencyKey: "schedule:archive:restore-history:second",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: updated.schedule.version,
+      timestamp: "2026-08-04T00:35:00.000Z",
+    });
+    const secondRestore = journal.restore({
+      idempotencyKey: "schedule:restore:restore-history:second",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: secondArchive.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      // Wall-clock order is display-only; aggregate versions own ordering.
+      timestamp: "2026-08-04T00:20:00.000Z",
+    });
+    const activated = journal.activate({
+      idempotencyKey: "schedule:activate:restore-history:second",
+      scheduleId: paused.schedule.scheduleId,
+      expectedVersion: secondRestore.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:21:00.000Z",
+    });
+    const completeHistory = journal.historyPage({
+      scheduleId: paused.schedule.scheduleId,
+      limit: 100,
+    }).entries;
+    const history = completeHistory.find(
+      (entry) => entry.scheduleVersion === activated.schedule.version,
+    );
+    expect(history).toMatchObject({
+      schemaVersion: 3,
+      scheduleVersion: activated.schedule.version,
+      action: "activated",
+      activation: {
+        schemaVersion: 2,
+        kind: "archive-restore",
+        activationOrdinal: 2,
+        activatedFromVersion: secondRestore.schedule.version,
+        archiveVersion: secondArchive.schedule.version,
+        archivedAt: completeHistory.find(
+          (entry) => entry.scheduleVersion === secondArchive.schedule.version,
+        )?.occurredAt,
+        restoreVersion: secondRestore.schedule.version,
+        restoredAt: completeHistory.find(
+          (entry) => entry.scheduleVersion === secondRestore.schedule.version,
+        )?.occurredAt,
+      },
+    });
+    expect(history?.activation?.kind).toBe("archive-restore");
+
+    const sqlite = (database as unknown as {
+      database: RawDatabase.Database;
+    }).database;
+    const canary = "archive-restore-payload-canary";
+    sqlite.prepare(
+      `UPDATE outbox_events
+       SET payload_json = ?
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ?
+         AND aggregate_version = ?`,
+    ).run(
+      JSON.stringify({ unexpected: canary }),
+      paused.schedule.scheduleId,
+      firstRestore.schedule.version,
+    );
+    let failure: unknown;
+    try {
+      journal.historyPage({
+        scheduleId: paused.schedule.scheduleId,
+        limit: 1,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect(String((failure as Error).message)).toMatch(/history boundary/iu);
+    expect(inspect(failure)).not.toContain(canary);
+    database.close();
+  });
+
+  it("uses the latest restore boundary before a schedule has ever activated", async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-schedule-restore-before-activation-"),
+    );
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+    const journal = new AssistantScheduleJournal(database);
+    const created = journal.create({
+      idempotencyKey: "schedule:create:restore-before-activation",
+      scheduleId: "schedule:restore-before-activation",
+      displayName: "Restore before activation",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      composition: COMPOSITION,
+      scopeCommitment: SCOPE_COMMITMENT,
+      trigger: {
+        kind: "daily",
+        localTime: "09:00",
+        timeZone: "Asia/Seoul",
+      },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:00:00.000Z",
+    });
+    const firstArchive = journal.archive({
+      idempotencyKey: "schedule:archive:restore-before-activation:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      timestamp: "2026-08-04T00:01:00.000Z",
+    });
+    const firstRestore = journal.restore({
+      idempotencyKey: "schedule:restore:restore-before-activation:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: firstArchive.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:02:00.000Z",
+    });
+    const latestArchive = journal.archive({
+      idempotencyKey: "schedule:archive:restore-before-activation:latest",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: firstRestore.schedule.version,
+      timestamp: "2026-08-04T00:03:00.000Z",
+    });
+    const latestRestore = journal.restore({
+      idempotencyKey: "schedule:restore:restore-before-activation:latest",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: latestArchive.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:04:00.000Z",
+    });
+    const activated = journal.activate({
+      idempotencyKey: "schedule:activate:restore-before-activation",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: latestRestore.schedule.version,
+      scopeCommitment: SCOPE_COMMITMENT,
+      timestamp: "2026-08-04T00:05:00.000Z",
+    });
+    expect(journal.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 1,
+    }).entries[0]).toMatchObject({
+      schemaVersion: 3,
+      scheduleVersion: activated.schedule.version,
+      activation: {
+        schemaVersion: 2,
+        kind: "archive-restore",
+        activationOrdinal: 1,
+        activatedFromVersion: latestRestore.schedule.version,
+        archiveVersion: latestArchive.schedule.version,
+        restoreVersion: latestRestore.schedule.version,
+      },
+    });
+    database.close();
+  });
+
+  it("preserves trigger, request, composition and prior dispatch metadata on restore", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:restore-preserves-metadata",
+    );
+    const active = journal.get("schedule:restore-preserves-metadata")!;
+    const dispatched = journal.recordDispatch({
+      idempotencyKey: "schedule:dispatch:restore-preserves-metadata",
+      scheduleId: active.scheduleId,
+      expectedVersion: active.version,
+      scheduledFor: active.nextRunAt!,
+      timestamp: "2026-08-05T00:00:01.000Z",
+    });
+    const paused = journal.pause({
+      idempotencyKey: "schedule:pause:restore-preserves-metadata",
+      scheduleId: active.scheduleId,
+      expectedVersion: dispatched.schedule.version,
+      timestamp: "2026-08-05T00:01:00.000Z",
+    });
+    const archived = journal.archive({
+      idempotencyKey: "schedule:archive:restore-preserves-metadata",
+      scheduleId: active.scheduleId,
+      expectedVersion: paused.schedule.version,
+      timestamp: "2026-08-05T00:02:00.000Z",
+    });
+    const restored = journal.restore({
+      idempotencyKey: "schedule:restore:restore-preserves-metadata",
+      scheduleId: active.scheduleId,
+      expectedVersion: archived.schedule.version,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+      timestamp: "2026-08-05T00:03:00.000Z",
+    }).schedule;
+    expect(restored).toMatchObject({
+      state: "paused",
+      trigger: active.trigger,
+      request: active.request,
+      composition: active.composition,
+      createdAt: active.createdAt,
+      lastScheduledFor: dispatched.schedule.lastScheduledFor,
+      lastDispatchedAt: dispatched.schedule.lastDispatchedAt,
+      scopeCommitment: RESTORED_SCOPE_COMMITMENT,
+    });
+    expect(restored).not.toHaveProperty("nextRunAt");
+    database.close();
   });
 
   it("completes a one-off schedule and rejects stale or mismatched dispatch", async () => {
@@ -1190,7 +1624,7 @@ describe("AC-10A assistant schedule journal", () => {
         source.includes("AND aggregate_version < ?")
       );
       const provenanceSql = sources.find((source) =>
-        source.includes("WITH requested_versions AS MATERIALIZED")
+        source.includes("WITH RECURSIVE requested_versions AS MATERIALIZED")
       );
       expect(headSql).toEqual(expect.any(String));
       expect(cursorSql).toEqual(expect.any(String));

@@ -376,18 +376,33 @@ export const assistantScheduleHistoryActionSchema = z.enum([
   "activated",
   "paused",
   "archived",
+  "restored",
   "dispatched",
   "misfire-skipped",
   "overlap-skipped",
   "scope-blocked",
 ]);
 
-// These raw payload schemas are also used while reconstructing activation
-// provenance from the durable outbox. Keep them strict so an older, off-page
-// pause boundary cannot be treated as valid merely because its public history
-// projection happens to omit an unexpected field.
-export const assistantSchedulePausedHistoryPayloadSchema = z.object({}).strict();
+// These raw payload schemas are also used while reconstructing lifecycle and
+// activation provenance from the durable outbox. Keep them strict so older,
+// off-page pause/archive/restore segments cannot be accepted merely because
+// their public projections omit durable payload fields.
+export const assistantScheduleEmptyHistoryPayloadSchema = z.object({}).strict();
+export const assistantSchedulePausedHistoryPayloadSchema =
+  assistantScheduleEmptyHistoryPayloadSchema;
 export const assistantScheduleScopeBlockedHistoryPayloadSchema = z.object({
+  scheduledFor: timestampSchema,
+  nextRunAt: z.union([timestampSchema, z.literal("none")]),
+}).strict();
+export const assistantScheduleActivatedHistoryPayloadSchema = z.object({
+  nextRunAt: timestampSchema,
+}).strict();
+export const assistantScheduleDispatchedHistoryPayloadSchema = z.object({
+  scheduledFor: timestampSchema,
+  nextRunAt: z.union([timestampSchema, z.literal("none")]),
+  jobId: idSchema.optional(),
+}).strict();
+export const assistantScheduleSkippedHistoryPayloadSchema = z.object({
   scheduledFor: timestampSchema,
   nextRunAt: z.union([timestampSchema, z.literal("none")]),
 }).strict();
@@ -409,14 +424,25 @@ const assistantScheduleResumeActivationProvenanceSchema = z.object({
   pauseCause: z.enum(["manual", "scope-blocked"]),
 }).strict();
 
+const assistantScheduleArchiveRestoreActivationProvenanceSchema = z.object({
+  schemaVersion: z.literal(2),
+  kind: z.literal("archive-restore"),
+  activationOrdinal: z.number().int().positive().safe(),
+  activatedFromVersion: z.number().int().positive().safe(),
+  archiveVersion: z.number().int().positive().safe(),
+  archivedAt: timestampSchema,
+  restoreVersion: z.number().int().positive().safe(),
+  restoredAt: timestampSchema,
+}).strict();
+
 export const assistantScheduleActivationProvenanceSchema =
-  z.discriminatedUnion("kind", [
+  z.union([
     assistantScheduleInitialActivationProvenanceSchema,
     assistantScheduleResumeActivationProvenanceSchema,
+    assistantScheduleArchiveRestoreActivationProvenanceSchema,
   ]);
 
-export const assistantScheduleHistoryEntrySchema = z.object({
-  schemaVersion: z.literal(2),
+const assistantScheduleHistoryEntryFields = {
   scheduleId: idSchema,
   scheduleVersion: z.number().int().positive().safe(),
   action: assistantScheduleHistoryActionSchema,
@@ -424,7 +450,54 @@ export const assistantScheduleHistoryEntrySchema = z.object({
   scheduledFor: timestampSchema.optional(),
   nextRunAt: timestampSchema.optional(),
   activation: assistantScheduleActivationProvenanceSchema.optional(),
+};
+
+const assistantScheduleHistoryEntryV2Schema = z.object({
+  schemaVersion: z.literal(2),
+  ...assistantScheduleHistoryEntryFields,
 }).strict().superRefine((entry, context) => {
+  validateAssistantScheduleHistoryEntry(entry, context);
+  if (
+    entry.action === "restored" ||
+    entry.activation?.schemaVersion === 2
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Archive restore history requires history schema version 3.",
+    });
+  }
+});
+
+const assistantScheduleHistoryEntryV3Schema = z.object({
+  schemaVersion: z.literal(3),
+  ...assistantScheduleHistoryEntryFields,
+}).strict().superRefine((entry, context) => {
+  validateAssistantScheduleHistoryEntry(entry, context);
+  if (
+    entry.action !== "restored" &&
+    entry.activation?.schemaVersion !== 2
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "History schema version 3 requires archive restore provenance.",
+    });
+  }
+});
+
+export const assistantScheduleHistoryEntrySchema = z.union([
+  assistantScheduleHistoryEntryV2Schema,
+  assistantScheduleHistoryEntryV3Schema,
+]);
+
+function validateAssistantScheduleHistoryEntry(
+  entry: {
+    scheduleVersion: number;
+    action: z.infer<typeof assistantScheduleHistoryActionSchema>;
+    nextRunAt?: string;
+    activation?: z.infer<typeof assistantScheduleActivationProvenanceSchema>;
+  },
+  context: z.RefinementCtx,
+): void {
   if (entry.action === "activated" && !entry.activation) {
     context.addIssue({
       code: "custom",
@@ -450,6 +523,26 @@ export const assistantScheduleHistoryEntrySchema = z.object({
   }
   if (!entry.activation) return;
   const sourceVersion = entry.scheduleVersion - 1;
+  if (entry.activation.schemaVersion === 2) {
+    if (entry.activation.activatedFromVersion !== sourceVersion) {
+      context.addIssue({
+        code: "custom",
+        path: ["activation", "activatedFromVersion"],
+        message: "Archive restore provenance must reference the immediately preceding Schedule version.",
+      });
+    }
+    if (
+      entry.activation.archiveVersion >= entry.activation.restoreVersion ||
+      entry.activation.restoreVersion > entry.activation.activatedFromVersion
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["activation", "restoreVersion"],
+        message: "Archive restore provenance versions must use durable lifecycle order.",
+      });
+    }
+    return;
+  }
   if (
     (entry.activation.kind === "initial" &&
       entry.activation.startedFromVersion !== sourceVersion) ||
@@ -471,7 +564,7 @@ export const assistantScheduleHistoryEntrySchema = z.object({
       });
     }
   }
-});
+}
 
 export const assistantScheduleHistoryParamsSchema = z.object({
   scheduleId: idSchema,
@@ -607,6 +700,25 @@ export type AssistantScheduleTransitionRpcParams = z.infer<
   typeof assistantScheduleTransitionRpcParamsSchema
 >;
 
+export const assistantScheduleRestoreParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  scheduleId: idSchema,
+  expectedVersion: z.number().int().positive().safe(),
+  scopeCommitment: assistantScheduleScopeCommitmentSchema,
+  timestamp: timestampSchema,
+}).strict();
+
+export type AssistantScheduleRestoreParams = z.infer<
+  typeof assistantScheduleRestoreParamsSchema
+>;
+
+export const assistantScheduleRestoreRpcParamsSchema =
+  assistantScheduleRestoreParamsSchema.omit({ timestamp: true }).strict();
+
+export type AssistantScheduleRestoreRpcParams = z.infer<
+  typeof assistantScheduleRestoreRpcParamsSchema
+>;
+
 export const assistantScheduleMutationResultSchema = z.object({
   schedule: assistantScheduleReadModelSchema,
   replayed: z.boolean(),
@@ -630,6 +742,12 @@ export const assistantScheduleReplayParamsSchema = z.discriminatedUnion(
     }).strict(),
     z.object({
       action: z.literal("activated"),
+      idempotencyKey: idSchema,
+      scheduleId: idSchema,
+      expectedVersion: z.number().int().positive().safe(),
+    }).strict(),
+    z.object({
+      action: z.literal("restored"),
       idempotencyKey: idSchema,
       scheduleId: idSchema,
       expectedVersion: z.number().int().positive().safe(),

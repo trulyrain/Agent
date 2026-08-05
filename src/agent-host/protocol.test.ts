@@ -41,10 +41,10 @@ const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
 const TIMESTAMP = "2026-07-17T01:02:03.000Z";
 
-describe("Agent Host protocol v5 runtime contract", () => {
+describe("Agent Host protocol v6 runtime contract", () => {
   it("preserves existing RPC methods and adds runtime session and terminal projection methods", () => {
-    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(5);
-    expect(AGENT_HOST_VERSION).toBe("0.4.6-ac10g3");
+    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(6);
+    expect(AGENT_HOST_VERSION).toBe("0.4.7-ac10f-s7");
     expect(AGENT_HOST_SCHEMA_VERSION).toBe(10);
     expect(rpcMethodSchema.options).toEqual(
       expect.arrayContaining([
@@ -88,6 +88,7 @@ describe("Agent Host protocol v5 runtime contract", () => {
         "assistant.schedule.activate",
         "assistant.schedule.pause",
         "assistant.schedule.archive",
+        "assistant.schedule.restore",
         "assistant.schedule.replay",
         "assistant.schedule.scope.prepare",
         "assistant.schedule.scope.commit",
@@ -98,7 +99,7 @@ describe("Agent Host protocol v5 runtime contract", () => {
     );
   });
 
-  it("rejects legacy v4 RPC and health envelopes at the exact compatibility boundary", () => {
+  it("rejects legacy v5 RPC and health envelopes at the exact compatibility boundary", () => {
     const request = {
       protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
       requestId: "request-current-protocol",
@@ -131,15 +132,15 @@ describe("Agent Host protocol v5 runtime contract", () => {
     expect(rpcResponseSchema.safeParse(response).success).toBe(true);
     expect(agentHostSafeHealthSchema.safeParse(health).success).toBe(true);
     expect(
-      rpcRequestSchema.safeParse({ ...request, protocolVersion: 4 }).success,
+      rpcRequestSchema.safeParse({ ...request, protocolVersion: 5 }).success,
     ).toBe(false);
     expect(
-      rpcResponseSchema.safeParse({ ...response, protocolVersion: 4 }).success,
+      rpcResponseSchema.safeParse({ ...response, protocolVersion: 5 }).success,
     ).toBe(false);
     expect(
       agentHostSafeHealthSchema.safeParse({
         ...health,
-        protocolVersion: 4,
+        protocolVersion: 5,
       }).success,
     ).toBe(false);
   });
@@ -191,6 +192,53 @@ describe("Agent Host protocol v5 runtime contract", () => {
     expect(rpcRequestSchema.safeParse({
       ...request,
       idempotencyKey: undefined,
+    }).success).toBe(false);
+    const restore = {
+      ...request,
+      requestId: "request-schedule-restore",
+      method: "assistant.schedule.restore" as const,
+      idempotencyKey: "schedule:restore:protocol",
+      params: {
+        idempotencyKey: "schedule:restore:protocol",
+        scheduleId: "schedule:protocol",
+        expectedVersion: 3,
+        scopeCommitment: {
+          project: { version: 0, eligibilityHash: HASH_A },
+          thread: {
+            version: 0,
+            eligibilityHash: HASH_B,
+            projectId: "11111111-1111-4111-8111-111111111111",
+          },
+        },
+      },
+    };
+    expect(rpcRequestSchema.safeParse(restore).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...restore,
+      params: { ...restore.params, timestamp: TIMESTAMP },
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      ...restore,
+      params: { ...restore.params, scopeCommitment: undefined },
+    }).success).toBe(false);
+    const restoreReplay = {
+      ...restore,
+      requestId: "request-schedule-restore-replay",
+      method: "assistant.schedule.replay" as const,
+      params: {
+        action: "restored" as const,
+        idempotencyKey: restore.idempotencyKey,
+        scheduleId: restore.params.scheduleId,
+        expectedVersion: restore.params.expectedVersion,
+      },
+    };
+    expect(rpcRequestSchema.safeParse(restoreReplay).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...restoreReplay,
+      params: {
+        ...restoreReplay.params,
+        scopeCommitment: restore.params.scopeCommitment,
+      },
     }).success).toBe(false);
     expect(rpcRequestSchema.safeParse({
       ...request,
@@ -819,7 +867,7 @@ describe("Agent Host protocol v5 runtime contract", () => {
   });
 });
 
-describe("Agent Host protocol v5 outbox RPC contract", () => {
+describe("Agent Host protocol v6 outbox RPC contract", () => {
   it("defaults bounded list params and keeps list and ack requests strict", () => {
     expect(outboxListParamsSchema.parse({})).toEqual({
       afterSequence: 0,
@@ -951,7 +999,7 @@ describe("Agent Host protocol v5 outbox RPC contract", () => {
   });
 });
 
-describe("Agent Host protocol v5 terminal-consumer contract", () => {
+describe("Agent Host protocol v6 terminal-consumer contract", () => {
   const tuple = {
     consumerId: "ari-runtime-chat-v1" as const,
     outboxSequence: 9,
@@ -1121,7 +1169,7 @@ describe("Agent Host protocol v5 terminal-consumer contract", () => {
     });
   });
 
-  it("negotiates protocol v5 and rejects v4 envelopes for every terminal method", () => {
+  it("negotiates protocol v6 and rejects v5 envelopes for every terminal method", () => {
     for (const [method, params] of [
       [
         "runtime.terminal.claimDue",
@@ -1150,7 +1198,7 @@ describe("Agent Host protocol v5 terminal-consumer contract", () => {
       ).toBe(true);
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 4,
+          protocolVersion: 5,
           requestId: `request-old-${method}`,
           method,
           params,

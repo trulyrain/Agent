@@ -100,6 +100,54 @@ describe("assistant Schedule UI state", () => {
     expect(presentation.details[2]).toMatch(/^결과 버전 8 · 다음 실행/u);
   });
 
+  it("presents archive restore without implying activation or exposing identifiers", () => {
+    const presentation = assistantScheduleHistoryPresentation({
+      schemaVersion: 3,
+      scheduleId: "schedule:internal-identifier-must-not-render",
+      scheduleVersion: 12,
+      action: "restored",
+      occurredAt: "2026-08-05T03:00:00.000Z",
+    }, "ko-KR", "UTC");
+    expect(presentation).toEqual({
+      label: "보관에서 복원",
+      icon: "restore",
+      details: [
+        "버전 12 · 일시정지 상태로 복원",
+        "자동 실행 없음 · 실행하려면 별도 활성화",
+      ],
+    });
+    expect(JSON.stringify(presentation)).not.toContain("internal-identifier");
+  });
+
+  it("presents activation after archive restore with exact public boundaries", () => {
+    const presentation = assistantScheduleHistoryPresentation({
+      schemaVersion: 3,
+      scheduleId: "schedule:history",
+      scheduleVersion: 14,
+      action: "activated",
+      occurredAt: "2026-08-05T05:00:00.000Z",
+      nextRunAt: "2026-08-06T00:00:00.000Z",
+      activation: {
+        schemaVersion: 2,
+        kind: "archive-restore",
+        activationOrdinal: 4,
+        activatedFromVersion: 13,
+        archiveVersion: 11,
+        archivedAt: "2026-08-05T01:00:00.000Z",
+        restoreVersion: 12,
+        restoredAt: "2026-08-05T03:00:00.000Z",
+      },
+    }, "ko-KR", "UTC");
+    expect(presentation.label).toBe("보관 복원 후 활성화");
+    expect(presentation.icon).toBe("restore");
+    expect(presentation.details[0]).toMatch(/^보관 버전 11 ·/u);
+    expect(presentation.details[1]).toMatch(/^복원 버전 12 ·/u);
+    expect(presentation.details[2]).toBe(
+      "활성화 4회차 · 버전 13 설정에서 활성화 · 기존 실행 이력 유지",
+    );
+    expect(presentation.details[3]).toMatch(/^결과 버전 14 · 다음 실행/u);
+  });
+
   it("merges cursor pages without duplicates and preserves page order", () => {
     const first = schedule("schedule:first", 1);
     const changed = schedule("schedule:first", 2);

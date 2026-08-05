@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정·pause→resume provenance, AC-10G-1 request stage lease/reference-aware GC·AC-10G-2 durable Project/Thread lifecycle fence·startup recovery와 AC-10G-3 schema v10 bounded history query 구현. 보관 복원(S7)·승인 알림·native/closed-page delivery·실제 Provider 운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정·pause→resume provenance·보관→일시정지 복원(S7), AC-10G-1 request stage lease/reference-aware GC·AC-10G-2 durable Project/Thread lifecycle fence·startup recovery와 AC-10G-3 schema v10 bounded history query 구현. 승인 알림·native/closed-page delivery·실제 Provider 운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -20,7 +20,7 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
    permission, Provider/model revision과 예산 정책에 결합
 5. **AC-10E Notification ledger**: 완료·실패·승인 필요 event의 민감정보 없는 inbox,
    quiet hours와 browser/desktop delivery
-6. **AC-10F Scheduled UI**: create/edit/pause/resume/archive/history, next/last run과
+6. **AC-10F Scheduled UI**: create/edit/pause/resume/archive/restore/history, next/last run과
    timezone 표시를 desktop/tablet/360px에서 제공
 7. **AC-10G 운영 gate**: restart/takeover, DST, clock jump, long-offline, budget,
    secret/accessibility canary
@@ -227,7 +227,7 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   등록·평가된 구성을 재캡처한다. 재고정은 Schedule에 저장된 Project/Thread만 사용한다.
   활성화는 Thread와 완전한 frozen composition이 있어야 다음 미래 occurrence를 계산한다.
 - UI는 paused 상태의 수정/활성화(재개)/보관, active 상태의 일시정지,
-  completed 상태의 보관만 노출한다. 확인·dirty-discard dialog는 focus trap/restore와
+  completed 상태의 보관과 archived 상태의 복원만 노출한다. 확인·dirty-discard dialog는 focus trap/restore와
   `Esc`를 지원하고, validation은 필드와 `aria-describedby`로 연결한다. `409`에서
   입력 초안을 유지하고 authoritative state를 다시 읽으며, 보관·Project 이동으로
   현재 filter에서 사라진 항목은 선택과 focus를 안전하게 회수한다.
@@ -311,9 +311,41 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   남은 stale maintenance lock이나 hard-link 교체 사이 link-gap의 자동 복구는 아직 검증하지
   않았다. 이 항목은 AC-10G 후속 운영 gate이며 완료로 간주하지 않는다.
 
+### AC-10F-S7 보관 Schedule 복원
+
+- 복원은 `archived → paused` 전이만 허용한다. trigger, request blob commitment, frozen
+  composition, 이전 dispatch/실행 metadata와 `createdAt`은 보존하고 version, current scope
+  commitment와 `updatedAt`만 전진한다. `nextRunAt`을 계산하지 않고 dispatch/execution queue
+  job도 만들지 않는다. 사용자는 복원 뒤 구성을 확인하고 별도 activate를 수행해야 한다.
+- same-origin Web restore body는 `operationId + expectedVersion`만 받는다. timestamp,
+  Project/Thread, scope generation/hash, `nextRunAt`과 다른 caller-controlled 필드는 strict
+  schema에서 거절한다. 서버는 Schedule에 저장된 Project/Thread ID로 현재 runnable scope를
+  재캡처하며 missing/archived/deleted/temporary/expiring scope는 Host mutation 전에 `409`로
+  닫는다.
+- lost-response replay는 Schedule/Store scope 조회와 재캡처보다 먼저 수행한다. 같은
+  action-scoped idempotency key와 expected version의 완료 전이가 있으면 현재 scope가 이후
+  보관되었더라도 원래 `paused` 결과로 수렴한다. 첫 replay miss 뒤 concurrent restore가
+  완료된 경우 두 번째 replay로 수렴하며 다른 version/state는 fail closed한다.
+- Host restore는 open scope commitment를 같은 immediate transaction에서 다시 검증하고
+  state/outbox/command의 `assistant.schedule.restored` durable event를 원자적으로 기록한다.
+  public history는 `restored` action을 명시적으로 투영한다. 복원 뒤 활성화는 activation
+  provenance v2의 `archive-restore` 경계와 history schema v3를 사용해 archive/restore
+  version·시각과 exact activated-from version을 표시한다.
+- history query는 aggregate version 1..N, 모든 archive/restored 쌍, pair 사이 허용 event,
+  latest complete restore boundary와 activation 순서를 전체 lifecycle에서 검증한다. 누락·중복·
+  역전·미완료 pair, 손상 payload 또는 page 밖의 불가능한 interval은 raw payload를 노출하지
+  않고 generic integrity failure로 닫는다. schema v2인 기존 initial/resume history는 재작성하지
+  않는다.
+- 복원 성공 UI는 archived filter에서 current filter로 전환해 복원된 Schedule을 선택하고
+  상세 제목으로 focus를 옮기며 polite status로 `paused`/자동 실행 없음/별도 활성화를 알린다.
+  desktop/768px/360px에서 확인 dialog `Esc`, 원래 버튼 focus restore와 overflow/keyboard
+  계약을 유지한다.
+- 현재 코드 계약은 global RPC protocol v6, Host `0.4.7-ac10f-s7`, DB schema v10이다.
+  protocol v5/Host `0.4.6-ac10g3`은 AC-10G-3 당시 schema v10 migration evidence로만
+  보존하며 현재 Web/Host 조합은 health negotiation에서 이를 거절한다.
+
 ## 아직 활성화하지 않는 기능
 
-- 보관된 Schedule 복원
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
@@ -499,9 +531,10 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   policy domain을 쓰고 표시 이름은 실행 권한 hash에서 제외한다. SQLite journal hash와
   v2 schema가 표시 snapshot 무결성을 지키며 v1/v2 모두 재시작 round-trip을 통과했다.
 - S4에서 exact health negotiation의 Host version `0.4.4-ac10f-s4`, global RPC protocol v4를
-  도입했다. S6의 history v2 계약으로 현재 Host version은 `0.4.5-ac10f-s6`, protocol은 v5이며
+  도입했다. S6의 history v2 계약 당시 Host version은 `0.4.5-ac10f-s6`, protocol은 v5이며
   v4 이하 envelope와 RPC 결과 형상이 다른 구형 Host/Web 조합은 Schedule 응답을 해석하기
-  전에 health compatibility에서 거절한다.
+  전에 health compatibility에서 거절한다. 현재 계약은 S7의 protocol v6/Host
+  `0.4.7-ac10f-s7`/schema v10이다.
 - Web 목록과 mutation 응답은 계속 compact하다. 상세 GET만 `available|legacy|missing`과
   Agent/owner/model 이름, revision, reasoning을 화이트리스트로 공개하며 내부 ID, package,
   catalog/digest, policy, request/blob와 path는 브라우저 응답과 DOM에 없다.
@@ -603,7 +636,36 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   외부 파일을 덮어쓰거나 삭제하지 않음을 확인했다. upgrade/rollback의 단계별 orderly failure는
   재실행으로 수렴한다.
 - 이 evidence는 실제 사용자 DB migration, process hard-kill 뒤 stale lock/link-gap 자동 복구,
-  보관 복원(S7) 또는 실제 Provider 예약 Work canary를 포함하지 않는다.
+  S7 보관 복원 또는 실제 Provider 예약 Work canary를 포함하지 않는다. S7은 아래의 별도
+  protocol v6/Host `0.4.7-ac10f-s7` evidence로 판정한다.
+
+## AC-10F-S7 보관 복원 evidence
+
+- archived Schedule이 current Project/Thread scope를 서버에서 다시 캡처하고 `paused`로만
+  복원됨을 검증했다. trigger/request/frozen composition/last dispatch metadata는 그대로이고
+  `nextRunAt`, dispatch queue와 execution queue 생성은 0건이다.
+- strict Web body가 `operationId + expectedVersion` 외 timestamp, scope identity/hash,
+  `nextRunAt`, unknown field를 거절하고 cross-site/query/malformed/oversized 요청이 Host/Store
+  work 전에 종료됨을 검증했다. missing/ineligible scope 오류는 내부 Project/Thread identity를
+  반환하지 않는다.
+- 완료 전이 replay를 scope recapture보다 먼저 확인하고, first-miss 뒤 concurrent completion의
+  두 번째 replay, Host restart와 actual temporary SQLite AgentHostServer client round-trip에서도
+  같은 `paused` 결과와 durable `restored` event 1건으로 수렴함을 확인했다.
+- history schema v3의 `restored` public action과 activation provenance v2
+  `archive-restore`를 검증했다. 여러 archive/restore cycle, restore 전 activation 0회,
+  page 밖 경계, aggregate version 전 구간에서 complete pair/순서/유일성을 누적 검증하고
+  누락·중복·역전·손상 payload를 generic integrity error로 거절했다.
+- focused API/server 검증 6 files / 67 tests, Host/runtime 4 files / 98 tests(실제 임시 DB
+  AgentHostServer restore client round-trip 포함)와 UI state 9 tests가 통과했다. Schedule E2E
+  9건과 강화된 restore desktop/768px/360px 시나리오도 통과했다. 강화 전체 실행 중 복원과
+  무관한 모바일 Host 장애 격리 시나리오가 한 번 timeout됐으나 같은 빌드의 단독 재실행은
+  통과했다.
+- 현재 트리의 `npm run check`는 secret scan, typecheck, Agent Host build, full lint,
+  Vitest 235 files / 1,712 tests 중 234 files·1,709 tests 통과(1 file·3 tests 의도된 skip),
+  Next.js production build와 exact Host `0.4.7-ac10f-s7`/protocol v6/schema v10 restart
+  recovery까지 통과했다. 이 결과는 실제 Provider scheduled Work, process hard-kill
+  stale lock/link-gap, approval/native/closed-page 알림 또는 장기
+  clock/budget/secret/accessibility canary를 통과했다는 주장이 아니다.
 
 ## Rollback
 
@@ -626,6 +688,10 @@ adapter 또는 검증된 backup restore가 먼저 필요하다. DB 이동·동�
 AC-10G-2 rollback은 pending scope aggregate나 operation history를 삭제하지 않는다. lifecycle
 write route를 이전 코드로 되돌리기 전에 pending recovery를 끝내고, 기존 Schedule의
 scope commitment를 이해하는 read/dispatch compatibility를 유지해야 한다.
+S7 rollback은 `assistant.schedule.restored`, history schema v3와 archive-restore provenance v2를
+삭제하거나 기존 aggregate를 다시 archive 상태로 쓰지 않는다. protocol v6/Host
+`0.4.7-ac10f-s7`에서 S7 이전 Web/Host로 되돌리려면 이 durable event를 이해하는 compatibility
+reader를 유지하고 restore mutation UI/API만 비활성화해야 한다. DB schema는 계속 v10이다.
 composition v2 Schedule이 한 번이라도 기록된 뒤에는 v1-only Host를 같은 DB에 바로 기동하지
 않는다. v2를 이해하는 compatibility reader를 유지하거나 v2 생성 전 검증 backup으로
 복원해야 하며, rollback을 위해 기존 aggregate를 임의 재작성하지 않는다.

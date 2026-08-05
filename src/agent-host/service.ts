@@ -235,6 +235,7 @@ import {
   assistantSchedulePreviewResultSchema,
   assistantScheduleReplayParamsSchema,
   assistantScheduleReplayResultSchema,
+  assistantScheduleRestoreRpcParamsSchema,
   assistantScheduleTransitionRpcParamsSchema,
   assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
@@ -1061,6 +1062,23 @@ export class AgentHostService {
           : request.method === "assistant.schedule.pause"
             ? this.assistantSchedules.pause(command)
             : this.assistantSchedules.archive(command);
+        return assistantScheduleMutationResultSchema.parse({
+          schedule: scheduleReadModel(result.schedule),
+          replayed: result.replayed,
+        });
+      }
+      case "assistant.schedule.restore": {
+        const input = assistantScheduleRestoreRpcParamsSchema.parse(
+          request.params,
+        );
+        const result = this.assistantSchedules.restore({
+          ...input,
+          idempotencyKey: requiredMatchingIdempotencyKey(
+            request,
+            input.idempotencyKey,
+          ),
+          timestamp: new Date(this.now()).toISOString(),
+        });
         return assistantScheduleMutationResultSchema.parse({
           schedule: scheduleReadModel(result.schedule),
           replayed: result.replayed,

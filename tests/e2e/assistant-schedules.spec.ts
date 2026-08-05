@@ -76,6 +76,17 @@ test("Schedules reads list, detail and history with state-accurate controls", as
 
   await panel.getByRole("tab", { name: "이력" }).click();
   await expect(panel.getByText("일정 재개", { exact: true })).toBeVisible();
+  await expect(panel.getByText("보관에서 복원", { exact: true })).toBeVisible();
+  await expect(panel.getByText("보관 복원 후 활성화", { exact: true }))
+    .toBeVisible();
+  await expect(panel.getByText(
+    "자동 실행 없음 · 실행하려면 별도 활성화",
+    { exact: true },
+  )).toBeVisible();
+  await expect(panel.getByText(
+    "활성화 4회차 · 버전 9 설정에서 활성화 · 기존 실행 이력 유지",
+    { exact: true },
+  )).toBeVisible();
   await expect(panel.getByLabel(/일정 재개 시각/u)).toBeVisible();
   await expect(panel.getByText(
     "직접 일시정지 · 버전 4",
@@ -417,6 +428,122 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   await expect(panel.getByRole("heading", { name: "서버에서 변경된 일정" }))
     .toBeVisible();
 
+  const restore = panel.getByRole("button", { name: "복원", exact: true });
+  await restore.click();
+  transition = page.getByRole("dialog", { name: "예약 업무 복원" });
+  await expect(transition.getByText(
+    "복원 직후에는 일시정지 상태이며 자동 실행되지 않습니다.",
+    { exact: false },
+  )).toBeVisible();
+  await expect(transition.getByText(
+    "다음 실행 시각을 계산하거나 Work를 큐에 넣지 않습니다.",
+    { exact: false },
+  )).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(transition).toBeHidden();
+  await expect(restore).toBeFocused();
+
+  mock.failNextRestore = true;
+  await restore.click();
+  transition = page.getByRole("dialog", { name: "예약 업무 복원" });
+  const confirmRestore = transition.getByRole("button", {
+    name: "일시정지 상태로 복원",
+    exact: true,
+  });
+  await confirmRestore.click();
+  await expect(transition.getByRole("alert")).toContainText(
+    "복원 상태를 확인하지 못했습니다.",
+  );
+  await confirmRestore.click();
+  await expect(transition).toBeHidden();
+  await expect(panel.getByRole("combobox", { name: "상태" }))
+    .toHaveValue("current");
+  const restoredHeading = panel.getByRole("heading", {
+    name: "서버에서 변경된 일정",
+  });
+  await expect(restoredHeading).toBeVisible();
+  await expect(restoredHeading).toBeFocused();
+  await expect(panel.getByLabel("예약 업무 상세", { exact: true })
+    .getByText("일시정지", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("status").filter({
+    hasText: "예약 업무를 일시정지 상태로 복원했습니다. 자동 실행되지 않으며, 실행하려면 별도로 활성화하세요.",
+  })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "활성화", exact: true }))
+    .toBeVisible();
+  expect(mock.requests.restore).toHaveLength(2);
+  expect(mock.requests.restore[0]).toEqual(mock.requests.restore[1]);
+  expect(mock.requests.restore[0]).toMatchObject({ expectedVersion: 7 });
+  expect(mock.requests.restore[0]).not.toHaveProperty("requestedAt");
+  expect(Object.keys(mock.requests.restore[0] ?? {}).sort()).toEqual([
+    "expectedVersion",
+    "operationId",
+  ]);
+
+  await panel.getByRole("button", { name: "보관", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 보관" });
+  await transition.getByRole("button", { name: "예약 업무 보관", exact: true }).click();
+  await expect(panel.getByText("표시할 예약 업무가 없습니다")).toBeVisible();
+
+  await panel.getByRole("combobox", { name: "상태" }).selectOption("archived");
+  if ((page.viewportSize()?.width ?? 1000) <= 600) {
+    await panel.getByRole("button", { name: /서버에서 변경된 일정/ }).click();
+  }
+  mock.restoreAuthoritativeState = "active";
+  await panel.getByRole("button", { name: "복원", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 복원" });
+  await transition.getByRole("button", {
+    name: "일시정지 상태로 복원",
+    exact: true,
+  }).click();
+  await expect(transition).toBeHidden();
+  await expect(panel.getByRole("combobox", { name: "상태" }))
+    .toHaveValue("current");
+  await expect(panel.getByRole("heading", { name: "서버에서 변경된 일정" }))
+    .toBeFocused();
+  await expect(panel.getByLabel("예약 업무 상세", { exact: true })
+    .getByText("활성", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("status").filter({
+    hasText: "복원은 처리됐지만 이후 상태가 변경되어 최신 상태를 표시합니다.",
+  })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "일시정지", exact: true }))
+    .toBeVisible();
+
+  await panel.getByRole("button", { name: "일시정지", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 일시정지" });
+  await transition.getByRole("button", {
+    name: "예약 업무 일시정지",
+    exact: true,
+  }).click();
+  await panel.getByRole("button", { name: "보관", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 보관" });
+  await transition.getByRole("button", {
+    name: "예약 업무 보관",
+    exact: true,
+  }).click();
+  await panel.getByRole("combobox", { name: "상태" }).selectOption("archived");
+  if ((page.viewportSize()?.width ?? 1000) <= 600) {
+    await panel.getByRole("button", { name: /서버에서 변경된 일정/ }).click();
+  }
+  mock.restoreAuthoritativeState = "archived";
+  await panel.getByRole("button", { name: "복원", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 복원" });
+  await transition.getByRole("button", {
+    name: "일시정지 상태로 복원",
+    exact: true,
+  }).click();
+  await expect(transition).toBeHidden();
+  await expect(panel.getByRole("combobox", { name: "상태" }))
+    .toHaveValue("archived");
+  await expect(panel.getByRole("heading", { name: "서버에서 변경된 일정" }))
+    .toBeFocused();
+  await expect(panel.getByLabel("예약 업무 상세", { exact: true })
+    .getByText("보관", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("status").filter({
+    hasText: "복원은 처리됐지만 이후 상태가 변경되어 최신 상태를 표시합니다.",
+  })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "복원", exact: true }))
+    .toBeVisible();
+
   await panel.getByRole("combobox", { name: "상태" }).selectOption("current");
   await expect(panel.getByText("표시할 예약 업무가 없습니다")).toBeVisible();
   await newSchedule.click();
@@ -541,11 +668,14 @@ async function mockScheduleMutationApi(
     activate: [] as Body[],
     pause: [] as Body[],
     archive: [] as Body[],
+    restore: [] as Body[],
   };
   const control = {
     requests,
     conflictOnNextUpdate: false,
     archiveOnNextConflict: false,
+    failNextRestore: false,
+    restoreAuthoritativeState: undefined as "active" | "archived" | undefined,
     detailReads: 0,
   };
   let schedule: ReturnType<typeof mutationSchedule> | undefined;
@@ -671,22 +801,47 @@ async function mockScheduleMutationApi(
       return;
     }
 
-    const action = pathname.split("/").at(-1) as "activate" | "pause" | "archive";
+    const action = pathname.split("/").at(-1) as
+      | "activate"
+      | "pause"
+      | "archive"
+      | "restore";
     const body = await json();
     requests[action].push(body);
     if (!schedule) {
       await respond(404, { error: "예약 업무를 찾을 수 없습니다." });
       return;
     }
-    schedule = {
+    if (action === "restore" && control.failNextRestore) {
+      control.failNextRestore = false;
+      await respond(503, { error: "복원 상태를 확인하지 못했습니다." });
+      return;
+    }
+    const transitioned: ReturnType<typeof mutationSchedule> = {
       ...schedule,
       version: schedule.version + 1,
-      state: action === "activate" ? "active" : action === "pause" ? "paused" : "archived",
+      state: action === "activate"
+        ? "active"
+        : action === "archive"
+          ? "archived"
+          : "paused",
       ...(action === "activate"
         ? { nextRunAt: "2099-01-01T00:00:00.000Z" }
         : { nextRunAt: undefined }),
       updatedAt: "2026-08-05T03:00:00.000Z",
     };
+    schedule = action === "restore" && control.restoreAuthoritativeState
+      ? {
+          ...transitioned,
+          version: transitioned.version + 1,
+          state: control.restoreAuthoritativeState,
+          ...(control.restoreAuthoritativeState === "active"
+            ? { nextRunAt: "2099-01-02T00:00:00.000Z" }
+            : { nextRunAt: undefined }),
+          updatedAt: "2026-08-05T03:00:01.000Z",
+        }
+      : transitioned;
+    control.restoreAuthoritativeState = undefined;
     await respond(200, { schedule });
   });
   return control;
@@ -754,6 +909,31 @@ async function mockScheduleApi(page: Page, options: {
                 },
               ]
             : [
+                {
+                  schemaVersion: 3,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 10,
+                  action: "activated",
+                  occurredAt: "2026-08-05T00:00:00.000Z",
+                  nextRunAt: "2026-08-06T00:00:00.000Z",
+                  activation: {
+                    schemaVersion: 2,
+                    kind: "archive-restore",
+                    activationOrdinal: 4,
+                    activatedFromVersion: 9,
+                    archiveVersion: 7,
+                    archivedAt: "2026-08-04T05:00:00.000Z",
+                    restoreVersion: 8,
+                    restoredAt: "2026-08-04T06:00:00.000Z",
+                  },
+                },
+                {
+                  schemaVersion: 3,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 8,
+                  action: "restored",
+                  occurredAt: "2026-08-04T06:00:00.000Z",
+                },
                 {
                   schemaVersion: 2,
                   scheduleId: "schedule:research",
@@ -835,7 +1015,7 @@ function researchSchedule(scheduleProjectId = projectId) {
   return {
     schemaVersion: 1,
     scheduleId: "schedule:research",
-    version: 3,
+    version: 10,
     displayName: "매일 리서치",
     projectId: scheduleProjectId,
     threadId,

@@ -8,8 +8,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 
 const repositoryRoot = process.cwd();
-const expectedHostVersion = "0.4.6-ac10g3";
-const expectedProtocolVersion = 5;
+const expectedHostVersion = "0.4.7-ac10f-s7";
+const expectedProtocolVersion = 6;
 const expectedSchemaVersion = 10;
 const hostEntry = path.join(repositoryRoot, ".ari-build", "agent-host", "main.js");
 const gatewayEntry = path.join(repositoryRoot, "scripts", "ari-web-server.mjs");

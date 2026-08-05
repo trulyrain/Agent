@@ -3110,6 +3110,7 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .schedule-history-event-icon.initial,
 .schedule-history-event-icon.dispatch { background: var(--green-soft); color: var(--green); }
 .schedule-history-event-icon.resume { background: var(--purple-soft); color: var(--purple); }
+.schedule-history-event-icon.restore { background: var(--green-soft); color: var(--green); }
 .schedule-history-event-icon.pause { background: var(--orange-soft); color: var(--orange); }
 .schedule-history-event-icon.archive,
 .schedule-history-event-icon.blocked { background: var(--red-soft); color: var(--red); }
@@ -3268,6 +3269,7 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .schedule-transition-icon { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; background: var(--purple-soft); color: var(--purple); }
 .schedule-transition-icon.pause { background: var(--orange-soft); color: var(--orange); }
 .schedule-transition-icon.archive { background: var(--red-soft); color: var(--red); }
+.schedule-transition-icon.restore { background: var(--green-soft); color: var(--green); }
 .schedule-transition-summary { margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; }
 .schedule-transition-summary > div { min-width: 0; display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
 .schedule-transition-summary > div:last-child { border-bottom: 0; }

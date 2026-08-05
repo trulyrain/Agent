@@ -99,25 +99,44 @@ export function publicAssistantScheduleHistoryEntry(
     return {
       ...base,
       action: entry.action,
-      activation: entry.activation.kind === "initial"
-        ? {
-            schemaVersion: entry.activation.schemaVersion,
-            kind: entry.activation.kind,
-            activationOrdinal: entry.activation.activationOrdinal,
-            startedFromVersion: entry.activation.startedFromVersion,
-          }
-        : {
-            schemaVersion: entry.activation.schemaVersion,
-            kind: entry.activation.kind,
-            activationOrdinal: entry.activation.activationOrdinal,
-            resumedFromVersion: entry.activation.resumedFromVersion,
-            pauseVersion: entry.activation.pauseVersion,
-            pausedAt: entry.activation.pausedAt,
-            pauseCause: entry.activation.pauseCause,
-          },
+      activation: publicActivationProvenance(entry.activation),
     };
   }
   return { ...base, action: entry.action };
+}
+
+function publicActivationProvenance(
+  activation: NonNullable<AssistantScheduleHistoryEntry["activation"]>,
+) {
+  if (activation.kind === "initial") {
+    return {
+      schemaVersion: activation.schemaVersion,
+      kind: activation.kind,
+      activationOrdinal: activation.activationOrdinal,
+      startedFromVersion: activation.startedFromVersion,
+    };
+  }
+  if (activation.kind === "resume") {
+    return {
+      schemaVersion: activation.schemaVersion,
+      kind: activation.kind,
+      activationOrdinal: activation.activationOrdinal,
+      resumedFromVersion: activation.resumedFromVersion,
+      pauseVersion: activation.pauseVersion,
+      pausedAt: activation.pausedAt,
+      pauseCause: activation.pauseCause,
+    };
+  }
+  return {
+    schemaVersion: activation.schemaVersion,
+    kind: activation.kind,
+    activationOrdinal: activation.activationOrdinal,
+    activatedFromVersion: activation.activatedFromVersion,
+    archiveVersion: activation.archiveVersion,
+    archivedAt: activation.archivedAt,
+    restoreVersion: activation.restoreVersion,
+    restoredAt: activation.restoredAt,
+  };
 }
 
 function publicTrigger(trigger: AssistantScheduleReadModel["trigger"]) {

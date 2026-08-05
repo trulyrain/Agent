@@ -255,6 +255,7 @@ import {
   assistantScheduleRequestStageResultSchema,
   assistantScheduleReplayParamsSchema,
   assistantScheduleReplayResultSchema,
+  assistantScheduleRestoreRpcParamsSchema,
   assistantScheduleTransitionRpcParamsSchema,
   assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
@@ -280,6 +281,7 @@ import {
   type AssistantScheduleListParams,
   type AssistantSchedulePreviewParams,
   type AssistantScheduleReplayParams,
+  type AssistantScheduleRestoreRpcParams,
   type AssistantScheduleTransitionRpcParams,
   type AssistantScheduleUpdateRpcParams,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
@@ -1057,6 +1059,21 @@ export class AgentHostClient {
     return this.transitionAssistantSchedule(
       "assistant.schedule.archive",
       params,
+    );
+  }
+
+  async restoreAssistantSchedule(params: AssistantScheduleRestoreRpcParams) {
+    const input = parseClientInput(
+      assistantScheduleRestoreRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.restore",
+        input,
+        input.idempotencyKey,
+      ),
     );
   }
 
