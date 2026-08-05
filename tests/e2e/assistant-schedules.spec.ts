@@ -192,6 +192,23 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     .selectOption(fixture.thread.id);
   const exactInstruction = "  공식 출처를 조사하고 근거를 정리해줘.\n";
   await editor.getByLabel("Work 지시").fill(exactInstruction);
+  await editor.getByRole("button", { name: "서버에서 다음 실행 확인" })
+    .click();
+  await expect(editor.getByText("다음 실행 예상", { exact: false }))
+    .toBeVisible();
+  expect(mock.requests.preview).toHaveLength(1);
+  expect(Object.keys(mock.requests.preview[0] ?? {})).toEqual(["trigger"]);
+  expect(mock.requests.preview[0]).toMatchObject({
+    trigger: { kind: "once" },
+  });
+  await editor.getByLabel("PC가 꺼져 있었을 때").selectOption("run-once");
+  await expect(editor.getByText("아직 서버에서 확인하지 않았습니다."))
+    .toBeVisible();
+  await editor.getByRole("button", { name: "서버에서 다음 실행 확인" })
+    .click();
+  await expect(editor.getByText("다음 실행 예상", { exact: false }))
+    .toBeVisible();
+  expect(mock.requests.preview).toHaveLength(2);
   const editorLayout = await editor.evaluate((element) => {
     const footer = element.querySelector<HTMLElement>(".schedule-editor-footer");
     const footerBounds = footer?.getBoundingClientRect();
@@ -392,20 +409,20 @@ async function createWorkFixture(request: APIRequestContext) {
   const archivedProject = (await archivedProjectResponse.json() as {
     project: ProjectRecord;
   }).project;
-  const archiveResponse = await request.patch(
-    `/api/projects/${encodeURIComponent(archivedProject.id)}`,
-    { data: { archived: true } },
-  );
-  expect(archiveResponse.ok()).toBeTruthy();
   return { project, thread, publicProject, archivedProject };
 }
 
 async function mockScheduleMutationApi(
   page: Page,
-  fixture: { project: ProjectRecord; thread: ThreadRecord },
+  fixture: {
+    project: ProjectRecord;
+    thread: ThreadRecord;
+    archivedProject: ProjectRecord;
+  },
 ) {
   type Body = Record<string, unknown>;
   const requests = {
+    preview: [] as Body[],
     create: [] as Body[],
     update: [] as Body[],
     activate: [] as Body[],
@@ -418,6 +435,25 @@ async function mockScheduleMutationApi(
     archiveOnNextConflict: false,
   };
   let schedule: ReturnType<typeof mutationSchedule> | undefined;
+
+  await page.route(/\/api\/bootstrap(?:\?.*)?$/u, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json() as {
+      projects: ProjectRecord[];
+      [key: string]: unknown;
+    };
+    await route.fulfill({
+      response,
+      json: {
+        ...body,
+        projects: body.projects.map((project) =>
+          project.id === fixture.archivedProject.id
+            ? { ...project, status: "archived" }
+            : project
+        ),
+      },
+    });
+  });
 
   await page.route(/\/api\/assistant\/schedules(?:\/.*)?(?:\?.*)?$/u, async (route) => {
     const request = route.request();
@@ -449,6 +485,16 @@ async function mockScheduleMutationApi(
       await respond(schedule ? 200 : 404, schedule
         ? { schedule }
         : { error: "예약 업무를 찾을 수 없습니다." });
+      return;
+    }
+    if (method === "POST" && pathname === "/api/assistant/schedules/preview") {
+      const body = await json();
+      requests.preview.push(body);
+      await respond(200, {
+        schemaVersion: 1,
+        evaluatedAt: "2026-08-05T03:00:00.000Z",
+        nextRunAt: "2099-01-01T00:00:00.000Z",
+      });
       return;
     }
     if (method === "POST" && pathname === "/api/assistant/schedules") {

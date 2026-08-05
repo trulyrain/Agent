@@ -210,6 +210,9 @@ export class AssistantScheduleJournal {
 
   create(raw: AssistantScheduleCreateParams) {
     const input = assistantScheduleCreateParamsSchema.parse(raw);
+    if (!this.get(input.scheduleId)) {
+      assertFutureOneOff(input.trigger, input.timestamp);
+    }
     if (input.composition && !this.get(input.scheduleId)) {
       validateScheduleComposition(input.composition);
     }
@@ -248,6 +251,9 @@ export class AssistantScheduleJournal {
     const input = assistantScheduleUpdateParamsSchema.parse(raw);
     const current = this.requireExisting(input.scheduleId);
     const exact = current.version === input.expectedVersion;
+    if (exact && input.trigger) {
+      assertFutureOneOff(input.trigger, input.timestamp);
+    }
     if (exact && input.composition) {
       validateScheduleComposition(input.composition);
     }
@@ -658,6 +664,17 @@ export class AssistantScheduleJournal {
       schedule: assistantScheduleSchema.parse(result.resultPayload),
       replayed: result.replayed,
     };
+  }
+}
+
+function assertFutureOneOff(
+  trigger: AssistantScheduleCreateParams["trigger"],
+  timestamp: string,
+) {
+  if (trigger.kind === "once" && !nextScheduleOccurrence(trigger, timestamp)) {
+    throw new AgentHostConflictError(
+      "The one-off schedule has no future occurrence.",
+    );
   }
 }
 

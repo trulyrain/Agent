@@ -250,6 +250,8 @@ import {
   assistantScheduleListParamsSchema,
   assistantScheduleListResultSchema,
   assistantScheduleMutationResultSchema,
+  assistantSchedulePreviewParamsSchema,
+  assistantSchedulePreviewResultSchema,
   assistantScheduleRequestStageResultSchema,
   assistantScheduleReplayParamsSchema,
   assistantScheduleReplayResultSchema,
@@ -276,6 +278,7 @@ import {
   type AssistantScheduleExecutionRequestParams,
   type AssistantScheduleHistoryParams,
   type AssistantScheduleListParams,
+  type AssistantSchedulePreviewParams,
   type AssistantScheduleReplayParams,
   type AssistantScheduleTransitionRpcParams,
   type AssistantScheduleUpdateRpcParams,
@@ -897,6 +900,17 @@ export class AgentHostClient {
     return parseHostResult(
       assistantScheduleGetResultSchema,
       await this.rpc<unknown>("assistant.schedule.get", input),
+    );
+  }
+
+  async previewAssistantSchedule(params: AssistantSchedulePreviewParams) {
+    const input = parseClientInput(
+      assistantSchedulePreviewParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantSchedulePreviewResultSchema,
+      await this.rpc<unknown>("assistant.schedule.preview", input),
     );
   }
 

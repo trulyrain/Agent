@@ -3170,7 +3170,20 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .schedule-editor-hint,
 .schedule-editor-policy-note { margin: 9px 0 0 !important; padding: 8px 9px; border-radius: 7px; background: var(--surface-soft); }
 .field-error { display: block; color: var(--red) !important; font-size: 10.5px !important; }
+.schedule-trigger-preview { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 9px 12px; margin-top: 12px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); }
+.schedule-trigger-preview > div:first-child { min-width: 0; display: grid; gap: 2px; }
+.schedule-trigger-preview > div:first-child strong { font-size: 11.5px; }
+.schedule-trigger-preview > div:first-child small { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.schedule-trigger-preview > button { min-height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text); padding: 0 11px; cursor: pointer; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.schedule-trigger-preview > button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--purple) 45%, var(--line-strong)); background: color-mix(in srgb, var(--purple-soft) 38%, var(--surface)); }
+.schedule-trigger-preview > button:focus-visible { outline: 2px solid color-mix(in srgb, var(--purple) 62%, transparent); outline-offset: 2px; }
+.schedule-trigger-preview > button:disabled { cursor: not-allowed; opacity: .58; }
+.schedule-trigger-preview-result { grid-column: 1 / -1; min-width: 0; display: grid; gap: 4px; padding-top: 9px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.schedule-trigger-preview-result strong { color: var(--text); font-weight: 700; }
+.schedule-trigger-preview-result small { color: var(--muted); font-size: 10px; }
+.schedule-trigger-preview-result.error { color: var(--red); }
 .schedule-weekdays { display: grid; gap: 7px; margin-top: 12px; }
+.schedule-weekdays:focus-visible { outline: 2px solid color-mix(in srgb, var(--purple) 62%, transparent); outline-offset: 3px; border-radius: 7px; }
 .schedule-weekdays > span { font-size: 11.5px; font-weight: 650; }
 .schedule-weekdays > div { display: grid; grid-template-columns: repeat(7, minmax(36px, 1fr)); gap: 5px; }
 .schedule-weekdays button { min-height: 38px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); cursor: pointer; }
@@ -3253,6 +3266,9 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
   .schedule-editor-footer { align-items: stretch; flex-direction: column; }
   .schedule-editor-footer > div { display: grid; grid-template-columns: .75fr 1.25fr; }
   .schedule-editor-footer button { min-height: 44px; padding-inline: 8px; }
+  .schedule-trigger-preview { grid-template-columns: 1fr; }
+  .schedule-trigger-preview > button { width: 100%; min-height: 44px; }
+  .schedule-trigger-preview-result { grid-column: 1; }
   .schedule-weekdays > div { grid-template-columns: repeat(4, minmax(42px, 1fr)); }
   .schedule-transition-dialog,
   .schedule-discard-dialog { width: calc(100vw - 20px); padding: 18px; }

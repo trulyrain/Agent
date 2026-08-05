@@ -231,6 +231,8 @@ import {
   assistantScheduleListParamsSchema,
   assistantScheduleListResultSchema,
   assistantScheduleMutationResultSchema,
+  assistantSchedulePreviewParamsSchema,
+  assistantSchedulePreviewResultSchema,
   assistantScheduleReplayParamsSchema,
   assistantScheduleReplayResultSchema,
   assistantScheduleTransitionRpcParamsSchema,
@@ -246,6 +248,7 @@ import {
   assistantScheduleExecutionRenewResultSchema,
   type AssistantScheduleExecutionRequestParams,
 } from "./schedules/assistant-schedule-protocol";
+import { nextScheduleOccurrence } from "./schedules/assistant-schedule-recurrence";
 
 const idSchema = z.string().trim().min(1).max(160);
 const leaseAcquireSchema = z.object({ leaseName: idSchema, ttlMs: z.number().int().min(1_000).max(86_400_000) }).strict();
@@ -866,6 +869,21 @@ export class AgentHostService {
         return assistantScheduleHistoryResultSchema.parse(
           this.assistantSchedules.historyPage(input),
         );
+      }
+      case "assistant.schedule.preview": {
+        const input = assistantSchedulePreviewParamsSchema.parse(
+          request.params,
+        );
+        const evaluatedAt = new Date(this.now()).toISOString();
+        const nextRunAt = nextScheduleOccurrence(
+          input.trigger,
+          evaluatedAt,
+        );
+        return assistantSchedulePreviewResultSchema.parse({
+          schemaVersion: 1,
+          evaluatedAt,
+          ...(nextRunAt ? { nextRunAt } : {}),
+        });
       }
       case "assistant.schedule.replay": {
         const input = assistantScheduleReplayParamsSchema.parse(

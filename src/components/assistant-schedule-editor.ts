@@ -36,6 +36,26 @@ export type AssistantScheduleDraftErrors = Partial<Record<
   string
 >>;
 
+export type AssistantScheduleTriggerDraftErrors = Pick<
+  AssistantScheduleDraftErrors,
+  "onceAt" | "localTime" | "timeZone" | "daysOfWeek"
+>;
+
+export type AssistantSchedulePreviewRequestIdentity = {
+  generation: number;
+  triggerFingerprint: string;
+};
+
+export type AssistantSchedulePreviewInput = {
+  trigger: PublicAssistantSchedule["trigger"];
+};
+
+export type AssistantScheduleTriggerPreview = {
+  schemaVersion: 1;
+  evaluatedAt: string;
+  nextRunAt?: string;
+};
+
 export type AssistantScheduleEditorSubmission = {
   operationId: string;
   expectedVersion?: number;
@@ -109,12 +129,21 @@ export function validateAssistantScheduleDraft(
     errors.instruction = "Work 지시는 UTF-8 기준 1 MiB 이하여야 합니다.";
   }
 
+  Object.assign(errors, validateAssistantScheduleTriggerDraft(draft));
+  if (mode === "create" && draft.specialistRoles.length === 0) {
+    errors.specialistRoles = "전문 Agent 역할을 하나 이상 선택하세요.";
+  }
+  return errors;
+}
+
+export function validateAssistantScheduleTriggerDraft(
+  draft: AssistantScheduleDraft,
+): AssistantScheduleTriggerDraftErrors {
+  const errors: AssistantScheduleTriggerDraftErrors = {};
   if (draft.triggerKind === "once") {
     const at = new Date(draft.onceAt);
     if (!draft.onceAt || Number.isNaN(at.getTime())) {
       errors.onceAt = "올바른 실행 날짜와 시간을 입력하세요.";
-    } else if (at.getTime() <= Date.now()) {
-      errors.onceAt = "현재보다 미래의 실행 시각을 입력하세요.";
     }
   } else {
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(draft.localTime)) {
@@ -127,10 +156,86 @@ export function validateAssistantScheduleDraft(
       errors.daysOfWeek = "실행할 요일을 하나 이상 선택하세요.";
     }
   }
-  if (mode === "create" && draft.specialistRoles.length === 0) {
-    errors.specialistRoles = "전문 Agent 역할을 하나 이상 선택하세요.";
-  }
   return errors;
+}
+
+export function assistantScheduleTriggerFingerprint(
+  draft: AssistantScheduleDraft,
+) {
+  if (draft.triggerKind === "once") {
+    return JSON.stringify({ kind: "once", onceAt: draft.onceAt });
+  }
+  if (draft.triggerKind === "daily") {
+    return JSON.stringify({
+      kind: "daily",
+      localTime: draft.localTime,
+      timeZone: draft.timeZone.trim(),
+    });
+  }
+  return JSON.stringify({
+    kind: "weekly",
+    localTime: draft.localTime,
+    timeZone: draft.timeZone.trim(),
+    daysOfWeek: [...draft.daysOfWeek].sort((left, right) => left - right),
+  });
+}
+
+export function assistantSchedulePreviewFields(
+  draft: AssistantScheduleDraft,
+): AssistantSchedulePreviewInput {
+  return { trigger: assistantScheduleDraftTrigger(draft) };
+}
+
+export function parseAssistantSchedulePreviewResponse(
+  body: unknown,
+): AssistantScheduleTriggerPreview {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw invalidAssistantSchedulePreviewResponse();
+  }
+  const value = body as Record<string, unknown>;
+  const keys = Object.keys(value).sort();
+  const expectedKeys = value.nextRunAt === undefined
+    ? ["evaluatedAt", "schemaVersion"]
+    : ["evaluatedAt", "nextRunAt", "schemaVersion"];
+  if (
+    keys.length !== expectedKeys.length ||
+    keys.some((key, index) => key !== expectedKeys[index]) ||
+    value.schemaVersion !== 1 ||
+    !isCanonicalHostTimestamp(value.evaluatedAt) ||
+    (value.nextRunAt !== undefined &&
+      (!isCanonicalHostTimestamp(value.nextRunAt) ||
+        Date.parse(value.nextRunAt) <= Date.parse(value.evaluatedAt as string)))
+  ) {
+    throw invalidAssistantSchedulePreviewResponse();
+  }
+  return {
+    schemaVersion: 1,
+    evaluatedAt: value.evaluatedAt,
+    ...(typeof value.nextRunAt === "string"
+      ? { nextRunAt: value.nextRunAt }
+      : {}),
+  };
+}
+
+export function isAssistantSchedulePreviewCurrent(
+  request: AssistantSchedulePreviewRequestIdentity,
+  current: AssistantSchedulePreviewRequestIdentity,
+) {
+  return request.generation === current.generation &&
+    request.triggerFingerprint === current.triggerFingerprint;
+}
+
+function isCanonicalHostTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    return new Date(value).toISOString() === value;
+  } catch {
+    return false;
+  }
+}
+
+function invalidAssistantSchedulePreviewResponse() {
+  return new Error("서버가 올바르지 않은 미리보기 응답을 반환했습니다.");
 }
 
 export function assistantScheduleSubmissionFields(
@@ -149,7 +254,7 @@ export function assistantScheduleSubmissionFields(
     ...(mode === "create" ? { projectId: draft.projectId } : {}),
     ...(mode === "create" ? { threadId: draft.threadId } : {}),
     ...(instruction.length > 0 ? { instruction } : {}),
-    trigger: draftTrigger(draft),
+    trigger: assistantScheduleDraftTrigger(draft),
     misfirePolicy: draft.misfirePolicy,
     ...(mode === "create"
       ? { specialistRoles: [...draft.specialistRoles].sort() }
@@ -174,7 +279,7 @@ export function assistantScheduleInstructionBytes(instruction: string) {
   return new TextEncoder().encode(instruction).byteLength;
 }
 
-function draftTrigger(
+export function assistantScheduleDraftTrigger(
   draft: AssistantScheduleDraft,
 ): PublicAssistantSchedule["trigger"] {
   if (draft.triggerKind === "once") {

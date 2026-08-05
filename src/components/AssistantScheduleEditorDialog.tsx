@@ -21,13 +21,21 @@ import { AccessibleDialog } from "./AccessibleDialog";
 import {
   assistantScheduleDraftFingerprint,
   assistantScheduleInstructionBytes,
+  assistantSchedulePreviewFields,
   assistantScheduleSubmissionFields,
+  assistantScheduleTriggerFingerprint,
   createAssistantScheduleDraft,
+  isAssistantSchedulePreviewCurrent,
+  parseAssistantSchedulePreviewResponse,
   validateAssistantScheduleDraft,
+  validateAssistantScheduleTriggerDraft,
   type AssistantScheduleDraft,
+  type AssistantScheduleDraftErrors,
   type AssistantScheduleEditorMode,
   type AssistantScheduleEditorSubmission,
+  type AssistantSchedulePreviewRequestIdentity,
   type AssistantScheduleSpecialistRole,
+  type AssistantScheduleTriggerPreview,
 } from "./assistant-schedule-editor";
 
 type ProjectOption = {
@@ -43,7 +51,6 @@ type ThreadOption = {
   mode: "chat" | "work";
   status: "active" | "archived";
 };
-
 const weekdays = [
   [1, "월"], [2, "화"], [3, "수"], [4, "목"],
   [5, "금"], [6, "토"], [7, "일"],
@@ -57,6 +64,7 @@ const specialistRoles: Array<{
   { id: "coder", label: "Coder", description: "승인된 workspace의 구현 작업" },
   { id: "analyst", label: "Analyst", description: "자료 분석과 결과 구조화" },
 ];
+const SCHEDULE_PREVIEW_TIMEOUT_MS = 15_000;
 
 export function AssistantScheduleEditorDialog({
   mode,
@@ -101,12 +109,20 @@ export function AssistantScheduleEditorDialog({
   );
   const [serverError, setServerError] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [preview, setPreview] = useState<AssistantScheduleTriggerPreview>();
+  const [previewError, setPreviewError] = useState<string>();
   const [conflicted, setConflicted] = useState(false);
   const [discardConfirm, setDiscardConfirm] = useState(false);
   const pendingOperation = useRef<{
     fingerprint: string;
     operationId: string;
   } | undefined>(undefined);
+  const previewGeneration = useRef(0);
+  const previewAbort = useRef<AbortController | undefined>(undefined);
+  const latestTriggerFingerprint = useRef(
+    assistantScheduleTriggerFingerprint(initialDraft),
+  );
   const domId = useId().replaceAll(":", "");
   const dirty = assistantScheduleDraftFingerprint(draft) !== baseline;
   const instructionBytes = assistantScheduleInstructionBytes(draft.instruction);
@@ -121,6 +137,11 @@ export function AssistantScheduleEditorDialog({
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
 
+  useEffect(() => () => {
+    previewGeneration.current += 1;
+    previewAbort.current?.abort();
+  }, []);
+
   const availableThreads = useMemo(() => threads.filter((thread) =>
     mode === "edit"
       ? thread.id === draft.threadId
@@ -129,8 +150,19 @@ export function AssistantScheduleEditorDialog({
         thread.status === "active"
   ), [draft.projectId, draft.threadId, mode, threads]);
 
+  function invalidatePreview(triggerFingerprint: string) {
+    previewGeneration.current += 1;
+    latestTriggerFingerprint.current = triggerFingerprint;
+    previewAbort.current?.abort();
+    previewAbort.current = undefined;
+    setPreviewing(false);
+    setPreview(undefined);
+    setPreviewError(undefined);
+  }
+
   function requestClose() {
     if (saving) return;
+    invalidatePreview(assistantScheduleTriggerFingerprint(draft));
     if (dirty) {
       setDiscardConfirm(true);
       return;
@@ -139,9 +171,11 @@ export function AssistantScheduleEditorDialog({
   }
 
   function update(next: Partial<AssistantScheduleDraft>) {
+    const nextDraft = { ...draft, ...next };
+    invalidatePreview(assistantScheduleTriggerFingerprint(nextDraft));
     setServerError(undefined);
     setErrors({});
-    setDraft((current) => ({ ...current, ...next }));
+    setDraft(nextDraft);
   }
 
   function toggleDay(day: number) {
@@ -172,6 +206,8 @@ export function AssistantScheduleEditorDialog({
       )?.focus());
       return;
     }
+
+    invalidatePreview(assistantScheduleTriggerFingerprint(draft));
 
     const fingerprint = assistantScheduleDraftFingerprint(draft);
     if (pendingOperation.current?.fingerprint !== fingerprint) {
@@ -207,6 +243,88 @@ export function AssistantScheduleEditorDialog({
     }
   }
 
+  async function previewTrigger() {
+    if (saving || previewing) return;
+    const triggerErrors = validateAssistantScheduleTriggerDraft(draft);
+    setErrors((current) => mergeTriggerErrors(current, triggerErrors));
+    const firstError = triggerErrorField(triggerErrors);
+    if (firstError) {
+      setPreview(undefined);
+      setPreviewError("일정 입력을 확인한 뒤 다시 요청하세요.");
+      queueMicrotask(() => document.getElementById(
+        `${domId}-schedule-${firstError}`,
+      )?.focus());
+      return;
+    }
+
+    const identity: AssistantSchedulePreviewRequestIdentity = {
+      generation: previewGeneration.current + 1,
+      triggerFingerprint: assistantScheduleTriggerFingerprint(draft),
+    };
+    previewGeneration.current = identity.generation;
+    latestTriggerFingerprint.current = identity.triggerFingerprint;
+    const controller = new AbortController();
+    previewAbort.current = controller;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, SCHEDULE_PREVIEW_TIMEOUT_MS);
+    setPreviewing(true);
+    setPreview(undefined);
+    setPreviewError(undefined);
+    try {
+      const response = await fetch("/api/assistant/schedules/preview", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify(assistantSchedulePreviewFields(draft)),
+        signal: controller.signal,
+      });
+      const body = await readJson(response);
+      if (!isCurrentPreview(
+        identity,
+        previewGeneration.current,
+        latestTriggerFingerprint.current,
+      )) return;
+      if (!response.ok) {
+        throw new Error(apiErrorMessage(body));
+      }
+      const result = parseAssistantSchedulePreviewResponse(body);
+      setPreview(result);
+      if (draft.triggerKind === "once" && !result.nextRunAt) {
+        setErrors((current) => ({
+          ...current,
+          onceAt: "Host 기준으로 이미 지난 한 번 실행 일정입니다. 미래 시각을 입력하세요.",
+        }));
+      }
+    } catch (error) {
+      if (!isCurrentPreview(
+        identity,
+        previewGeneration.current,
+        latestTriggerFingerprint.current,
+      )) return;
+      setPreview(undefined);
+      setPreviewError(
+        timedOut
+          ? "서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도하세요."
+          : error instanceof Error
+          ? error.message
+          : "서버에서 다음 실행 시각을 확인하지 못했습니다.",
+      );
+    } finally {
+      clearTimeout(timeout);
+      if (previewAbort.current === controller) {
+        previewAbort.current = undefined;
+      }
+      if (isCurrentPreview(
+        identity,
+        previewGeneration.current,
+        latestTriggerFingerprint.current,
+      )) setPreviewing(false);
+    }
+  }
+
   if (discardConfirm) {
     return (
       <AccessibleDialog
@@ -237,7 +355,11 @@ export function AssistantScheduleEditorDialog({
       onClose={requestClose}
       className="schedule-editor-dialog"
     >
-      <form onSubmit={(event) => void submit(event)} noValidate>
+      <form
+        onSubmit={(event) => void submit(event)}
+        noValidate
+        aria-busy={saving || previewing}
+      >
         <header className="schedule-editor-header">
           <div>
             <CalendarClock aria-hidden="true" size={19} />
@@ -468,6 +590,51 @@ export function AssistantScheduleEditorDialog({
               </p>
             )}
 
+            <div className="schedule-trigger-preview">
+              <div>
+                <strong>다음 실행 미리보기</strong>
+                <small>저장하지 않고 현재 일정만 Host에서 계산합니다.</small>
+              </div>
+              <button
+                type="button"
+                onClick={() => void previewTrigger()}
+                disabled={saving || previewing}
+                aria-busy={previewing}
+                aria-controls={`${domId}-schedule-trigger-preview-result`}
+              >
+                {previewing && (
+                  <LoaderCircle aria-hidden="true" className="spin" size={14} />
+                )}
+                {previewing ? "Host 계산 중…" : "서버에서 다음 실행 확인"}
+              </button>
+              <div
+                id={`${domId}-schedule-trigger-preview-result`}
+                className={`schedule-trigger-preview-result${previewError ? " error" : ""}`}
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                aria-busy={previewing}
+              >
+                {previewing ? (
+                  <span>Host가 다음 실행 시각을 계산하고 있습니다.</span>
+                ) : previewError ? (
+                  <span>{previewError} 저장 상태에는 영향을 주지 않았습니다.</span>
+                ) : preview ? (
+                  <>
+                    <span>Host 확인 시각 <strong>{formatHostDateTime(preview.evaluatedAt)}</strong></span>
+                    <span>{preview.nextRunAt
+                      ? <>다음 실행 예상 <strong>{formatHostDateTime(preview.nextRunAt)}</strong></>
+                      : draft.triggerKind === "once"
+                        ? <><strong>다음 실행 없음</strong> — 한 번 실행 시각이 Host 기준으로 지났습니다.</>
+                        : <><strong>다음 실행 없음</strong> — Host가 이 반복 일정의 다음 시각을 계산하지 못했습니다.</>}</span>
+                    <small>예상 시각이며, 활성화할 때 Host가 현재 시각을 기준으로 다시 계산합니다.</small>
+                  </>
+                ) : (
+                  <span>아직 서버에서 확인하지 않았습니다.</span>
+                )}
+              </div>
+            </div>
+
             <label htmlFor={`${domId}-schedule-misfirePolicy`}>
               <span>PC가 꺼져 있었을 때</span>
               <select
@@ -547,4 +714,63 @@ export function AssistantScheduleEditorDialog({
 
 function messageFromError(error: unknown) {
   return error instanceof Error ? error.message : "예약 업무를 저장하지 못했습니다.";
+}
+
+const triggerErrorKeys = [
+  "onceAt",
+  "localTime",
+  "timeZone",
+  "daysOfWeek",
+] as const;
+
+function mergeTriggerErrors(
+  current: AssistantScheduleDraftErrors,
+  triggerErrors: ReturnType<typeof validateAssistantScheduleTriggerDraft>,
+) {
+  const next = { ...current };
+  for (const key of triggerErrorKeys) delete next[key];
+  return { ...next, ...triggerErrors };
+}
+
+function triggerErrorField(
+  errors: ReturnType<typeof validateAssistantScheduleTriggerDraft>,
+) {
+  return triggerErrorKeys.find((key) => Boolean(errors[key]));
+}
+
+function isCurrentPreview(
+  request: AssistantSchedulePreviewRequestIdentity,
+  generation: number,
+  triggerFingerprint: string,
+) {
+  return isAssistantSchedulePreviewCurrent(request, {
+    generation,
+    triggerFingerprint,
+  });
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json() as unknown;
+  } catch {
+    if (!response.ok) {
+      throw new Error("서버에서 다음 실행 시각을 확인하지 못했습니다.");
+    }
+    throw new Error("서버가 올바르지 않은 미리보기 응답을 반환했습니다.");
+  }
+}
+
+function apiErrorMessage(body: unknown) {
+  if (
+    body && typeof body === "object" && "error" in body &&
+    typeof body.error === "string" && body.error.trim()
+  ) return body.error;
+  return "서버에서 다음 실행 시각을 확인하지 못했습니다.";
+}
+
+function formatHostDateTime(value: string) {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "long",
+  }).format(new Date(value));
 }

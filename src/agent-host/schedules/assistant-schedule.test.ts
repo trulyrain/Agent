@@ -146,6 +146,58 @@ describe("AC-10A assistant schedule journal", () => {
     database.close();
   });
 
+  it("uses the Host timestamp to reject dead one-off creates and updates", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-once-clock-"));
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+    const journal = new AssistantScheduleJournal(database);
+    const timestamp = "2026-08-05T03:04:05.000Z";
+    const input = {
+      idempotencyKey: "schedule:create:host-clock",
+      scheduleId: "schedule:host-clock",
+      displayName: "Host clock",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      composition: COMPOSITION,
+      trigger: { kind: "once" as const, at: timestamp },
+      misfirePolicy: "skip" as const,
+      timestamp,
+    };
+
+    expect(() => journal.create(input)).toThrow(/no future occurrence/iu);
+    expect(journal.get(input.scheduleId)).toBeUndefined();
+    expect(database.listOutbox()).toEqual([]);
+
+    const created = journal.create({
+      ...input,
+      idempotencyKey: "schedule:create:host-clock-future",
+      scheduleId: "schedule:host-clock-future",
+      trigger: { kind: "once", at: "2026-08-05T03:04:06.000Z" },
+    });
+    const replayed = journal.create({
+      ...input,
+      idempotencyKey: "schedule:create:host-clock-future",
+      scheduleId: "schedule:host-clock-future",
+      trigger: { kind: "once", at: "2026-08-05T03:04:06.000Z" },
+      timestamp: "2026-08-05T03:04:07.000Z",
+    });
+    expect(replayed).toMatchObject({ replayed: true, schedule: { version: 1 } });
+    expect(() => journal.update({
+      idempotencyKey: "schedule:update:host-clock-past",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      trigger: { kind: "once", at: timestamp },
+      timestamp,
+    })).toThrow(/no future occurrence/iu);
+    expect(journal.get(created.schedule.scheduleId)).toMatchObject({
+      version: 1,
+      trigger: { at: "2026-08-05T03:04:06.000Z" },
+    });
+    database.close();
+  });
+
   it("replays every user mutation exactly after later transitions and restart", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-replay-"));
     directories.push(directory);

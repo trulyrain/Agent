@@ -556,8 +556,15 @@ deterministic operation으로 같은 fence에 통과시킨다. Host가 없거나
 purge를 건너뛰되 Chat/Provider 초기화는 계속한다. Host scope·due guard, coordinator,
 Project/Thread/workspace API, client retry ledger와 startup recovery focused 회귀를 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, 서버가 계산한
-save-before trigger preview, 안전한 Agent/model 요약, 구성 재고정, pause→resume의
+AC-10F-S3는 저장 전 trigger만 private Host RPC로 보내 Host 시각 기준 `evaluatedAt`과
+`nextRunAt`을 계산한다. Web/API/Host 어느 경계에도 업무 지시·Project/Thread·Agent/model·경로·
+credential을 싣지 않으며, exact response schema, 15초 timeout/abort, stale response 폐기와
+Host-clock one-off mutation guard를 구현했다. focused Vitest 5 files / 77 tests, 전체 Vitest
+230 files / 1,616 tests 중 229 files·1,613 tests 통과, 1 file·3 tests 의도된 skip과 Schedule
+Playwright desktop/768px/360px 9 cases가 통과했다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, 안전한 Agent/model 요약,
+구성 재고정, pause→resume의
 전용 provenance/history는 아직 없다. cross-process stale lock은
 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
 temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.

@@ -80,6 +80,7 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "assistant.schedule.get",
         "assistant.schedule.list",
         "assistant.schedule.history",
+        "assistant.schedule.preview",
         "assistant.schedule.create",
         "assistant.schedule.update",
         "assistant.schedule.activate",
@@ -168,6 +169,41 @@ describe("Agent Host protocol v3 runtime contract", () => {
       ...replay,
       idempotencyKey: "schedule:replay:different",
     }).success).toBe(false);
+  });
+
+  it("keeps Schedule trigger preview strict, content-free and non-mutating", () => {
+    const request = {
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      requestId: "request-schedule-preview",
+      method: "assistant.schedule.preview" as const,
+      params: {
+        trigger: {
+          kind: "daily" as const,
+          localTime: "09:00",
+          timeZone: "Asia/Seoul",
+        },
+      },
+    };
+
+    expect(rpcRequestSchema.safeParse(request).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      params: { ...request.params, evaluatedAt: TIMESTAMP },
+    }).success).toBe(false);
+    for (const [field, value] of [
+      ["instruction", "private task"],
+      ["projectId", "11111111-1111-4111-8111-111111111111"],
+      ["threadId", "22222222-2222-4222-8222-222222222222"],
+      ["providerConnectionId", "provider-one"],
+      ["modelProfileId", "model-one"],
+      ["workspacePath", "C:\\private\\workspace"],
+      ["credential", "private-secret"],
+    ] as const) {
+      expect(rpcRequestSchema.safeParse({
+        ...request,
+        params: { ...request.params, [field]: value },
+      }).success).toBe(false);
+    }
   });
 
   it("keeps Schedule lifecycle scope RPCs typed, private and Host-timestamped", () => {

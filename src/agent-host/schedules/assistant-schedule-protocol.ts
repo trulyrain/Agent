@@ -83,6 +83,39 @@ export const assistantScheduleTriggerSchema = z.discriminatedUnion("kind", [
 
 export type AssistantScheduleTrigger = z.infer<typeof assistantScheduleTriggerSchema>;
 
+/**
+ * Content-free Schedule trigger preview. Evaluation time is owned by the
+ * Agent Host so browser clocks cannot influence recurrence calculations.
+ */
+export const assistantSchedulePreviewParamsSchema = z.object({
+  trigger: assistantScheduleTriggerSchema,
+}).strict();
+
+export type AssistantSchedulePreviewParams = z.infer<
+  typeof assistantSchedulePreviewParamsSchema
+>;
+
+export const assistantSchedulePreviewResultSchema = z.object({
+  schemaVersion: z.literal(1),
+  evaluatedAt: timestampSchema,
+  nextRunAt: timestampSchema.optional(),
+}).strict().superRefine((value, context) => {
+  if (
+    value.nextRunAt &&
+    Date.parse(value.nextRunAt) <= Date.parse(value.evaluatedAt)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["nextRunAt"],
+      message: "Schedule preview nextRunAt must be after evaluatedAt.",
+    });
+  }
+});
+
+export type AssistantSchedulePreviewResult = z.infer<
+  typeof assistantSchedulePreviewResultSchema
+>;
+
 export const assistantScheduleRequestSchema = z.object({
   blobRef: z.string().regex(/^blobs\/sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u),
   sha256: digestSchema,

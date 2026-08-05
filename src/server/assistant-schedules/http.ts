@@ -1,4 +1,6 @@
 import { apiError } from "@/server/http";
+import { AgentHostClientError } from "@/server/agent-host/client";
+import { NextResponse } from "next/server";
 import { z } from "zod";
 
 const MAX_SCHEDULE_CONTROL_BYTES = 16 * 1024;
@@ -10,7 +12,41 @@ export function assistantScheduleApiError(error: unknown) {
   return response;
 }
 
+export function assistantSchedulePreviewApiError(error: unknown) {
+  if (error instanceof AgentHostClientError) {
+    const status = error.status && error.status >= 400 && error.status <= 599
+      ? error.status
+      : 503;
+    return NextResponse.json({
+      error: status === 503
+        ? "Agent Host를 사용할 수 없습니다. 잠시 후 다시 시도하세요."
+        : "서버에서 다음 실행 시각을 확인하지 못했습니다.",
+      code: error.code === "agent_host_unavailable"
+        ? "agent_host_unavailable"
+        : "schedule_preview_failed",
+    }, {
+      status,
+      headers: { "cache-control": "no-store" },
+    });
+  }
+  const response = apiError(error);
+  if (response.status < 500) {
+    response.headers.set("cache-control", "no-store");
+    return response;
+  }
+  return NextResponse.json({
+    error: "서버에서 다음 실행 시각을 확인하지 못했습니다.",
+  }, {
+    status: response.status,
+    headers: { "cache-control": "no-store" },
+  });
+}
+
 export async function parseAssistantScheduleControlJson(request: Request) {
+  return parseAssistantScheduleJson(request, MAX_SCHEDULE_CONTROL_BYTES);
+}
+
+export async function parseAssistantSchedulePreviewJson(request: Request) {
   return parseAssistantScheduleJson(request, MAX_SCHEDULE_CONTROL_BYTES);
 }
 

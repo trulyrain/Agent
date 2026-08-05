@@ -83,6 +83,7 @@ import {
   assistantScheduleGetParamsSchema,
   assistantScheduleHistoryParamsSchema,
   assistantScheduleListParamsSchema,
+  assistantSchedulePreviewParamsSchema,
   assistantScheduleReplayParamsSchema,
   assistantScheduleTransitionRpcParamsSchema,
   assistantScheduleUpdateRpcParamsSchema,
@@ -1255,6 +1256,7 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.get",
   "assistant.schedule.list",
   "assistant.schedule.history",
+  "assistant.schedule.preview",
   "assistant.schedule.create",
   "assistant.schedule.update",
   "assistant.schedule.activate",
@@ -1548,6 +1550,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantScheduleListParamsSchema;
     case "assistant.schedule.history":
       return assistantScheduleHistoryParamsSchema;
+    case "assistant.schedule.preview":
+      return assistantSchedulePreviewParamsSchema;
     case "assistant.schedule.create":
       return assistantScheduleCreateRpcParamsSchema;
     case "assistant.schedule.update":

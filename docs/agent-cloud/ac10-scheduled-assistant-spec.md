@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 안전한 Agent/model 요약·구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -286,7 +286,6 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 
 ## 아직 활성화하지 않는 기능
 
-- save 전 서버가 계산한 trigger/next occurrence preview
 - 민감 정보를 제외한 Agent/model/revision 구성 요약과 명시적 rebind
 - 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
 - native OS toast, closed-page push와 approval-required 생성 경로
@@ -440,8 +439,29 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   Agent Host build, 전체 lint, Vitest 218 files / 1,505 tests, production build와 Host restart
   recovery가 통과했다.
 - PID reuse 가용성, crash 뒤 operation-lock publish temporary hardlink 잔존, DB 이동·동일 경로 교체
-  procedure는 비차단 P2다. preview/summary/rebind/resume history와 실제 Provider 운영 결합
+  procedure는 비차단 P2다. summary/rebind/resume history와 실제 Provider 운영 결합
   canary도 이 slice의 완료 증거가 아니다.
+
+## AC-10F-S3 Host trigger preview evidence
+
+- Web은 strict UTF-8 16 KiB의 `{trigger}`만 same-origin `POST`로 전달하며 query, browser
+  clock, instruction, Project/Thread, Agent/model, path와 credential 필드를 거절한다. 성공과
+  오류 응답은 `no-store`이고 초기화·Host 오류는 고정 문구로만 반환해 서버 경로를 노출하지
+  않는다.
+- private `assistant.schedule.preview` RPC는 Host `now()`를 한 번 고정한 `evaluatedAt`과
+  `nextRunAt`만 반환한다. recurrence의 strictly-after, DST gap skip, overlap earlier와 과거 또는
+  Host 시각과 같은 one-off의 `nextRunAt` 생략을 검증했고 모든 application table의 논리
+  snapshot이 호출 전후 동일했다.
+- browser는 schema version과 canonical timestamp, exact key set을 검증한다. 초안 변경,
+  out-of-order response, 저장·닫기·unmount는 generation/fingerprint와 AbortController로 이전
+  요청을 폐기하고 15초 timeout을 둔다. 미리보기는 저장을 봉쇄하지 않으며 one-off 생성·변경의
+  미래 여부는 Host mutation timestamp가 최종 판정한다.
+- focused Vitest 5 files / 77 tests와 전체 Vitest 230 files / 1,616 tests 중
+  229 files·1,613 tests 통과, 1 file·3 tests 의도된 skip을 확인했다. 같은 최종 트리의
+  `npm run check`는 secret scan, typecheck, Agent Host build, full lint, production build와
+  Host restart recovery까지 통과했다. Schedule
+  Playwright 9 cases는 desktop/768px/360px에서 trigger-only 요청, 결과 표시·초안 변경 무효화,
+  footer/overflow, keyboard/axe와 기존 목록·상세·장애 격리를 함께 통과했다.
 
 ## AC-10G-2 lifecycle fence evidence
 
