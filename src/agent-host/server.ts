@@ -94,6 +94,7 @@ export interface AgentHostServerOptions {
   hostId: string;
   port?: number;
   leaseTtlMs?: number;
+  now?: () => number;
   runtimeDirectory?: string;
   runtimeSupervisor?: RuntimeProcessSupervisor;
   runtimeStaging?: RuntimeStageCoordinator;
@@ -175,6 +176,7 @@ export class AgentHostServer {
     this.service = new AgentHostService(options.database, {
       hostId: options.hostId,
       schedulerLeaseTtlMs: options.leaseTtlMs,
+      now: options.now,
       runtimeDirectory: options.runtimeDirectory,
       runtimeSupervisor: options.runtimeSupervisor,
       runtimeStaging: this.runtimeStaging,

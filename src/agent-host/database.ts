@@ -941,6 +941,11 @@ export interface StateTransitionInput {
   eventPayload?: unknown;
   idempotencyKey: string;
   commandPayload: unknown;
+  /**
+   * Optional caller-selected response data persisted with the durable command.
+   * Callers must only use this for payloads already safe for durable storage.
+   */
+  resultPayload?: unknown;
   failPoint?: "after-state" | "after-outbox";
 }
 
@@ -952,6 +957,7 @@ export interface StateTransitionResult {
   eventId: string;
   outboxSequence: number;
   replayed: boolean;
+  resultPayload?: unknown;
 }
 
 export interface FencedStateTransitionInput {
@@ -974,6 +980,38 @@ export interface FencedStateTransitionInput {
 export interface FencedStateTransitionResult {
   transition: StateTransitionResult;
   job?: QueueJobRecord;
+}
+
+export interface FencedStateTransitionAndClaimCompletionInput {
+  schedulerLeaseName: string;
+  ownerId: string;
+  schedulerEpoch: number;
+  nowMs: number;
+  transition: StateTransitionInput;
+  queueJobs?: readonly {
+    jobId: string;
+    jobType: string;
+    payload: unknown;
+    recoveryPolicy?: QueueJobRecord["recoveryPolicy"];
+    availableAtMs?: number;
+  }[];
+  claimedJob: {
+    jobId: string;
+    jobType: string;
+    attemptCount: number;
+  };
+  /** Test-only failure points proving the entire ACK boundary rolls back. */
+  failPoint?:
+    | "after-transition"
+    | "after-first-queue"
+    | "after-queue"
+    | "before-claim-complete";
+}
+
+export interface FencedStateTransitionAndClaimCompletionResult {
+  transition: StateTransitionResult;
+  jobs: QueueJobRecord[];
+  acknowledged: true;
 }
 
 export interface OutboxEventRecord {
@@ -4544,6 +4582,19 @@ export class AgentHostDatabase {
   }
 
   transitionState(input: StateTransitionInput): StateTransitionResult {
+    return this.transitionStateInternal(input, false);
+  }
+
+  transitionAssistantNotificationState(
+    input: StateTransitionInput,
+  ): StateTransitionResult {
+    return this.transitionStateInternal(input, true);
+  }
+
+  private transitionStateInternal(
+    input: StateTransitionInput,
+    assistantNotificationScope: boolean,
+  ): StateTransitionResult {
     assertRuntimeIdempotencyKey(input.idempotencyKey);
     if (
       input.aggregateType === "runtime-session" ||
@@ -4551,6 +4602,21 @@ export class AgentHostDatabase {
     ) {
       throw new AgentHostConflictError(
         "The Runtime session aggregate and event namespace is reserved.",
+      );
+    }
+    const notificationAggregate =
+      input.aggregateType === "assistant-notification" ||
+      input.aggregateType === "assistant-notification-policy";
+    const notificationEvent = input.eventType.startsWith(
+      "assistant.notification.",
+    );
+    if (
+      assistantNotificationScope
+        ? !notificationAggregate || !notificationEvent
+        : notificationAggregate || notificationEvent
+    ) {
+      throw new AgentHostConflictError(
+        "The assistant notification aggregate and event namespace is reserved.",
       );
     }
     const method = "state.transition";
@@ -4652,6 +4718,9 @@ export class AgentHostDatabase {
         eventId,
         outboxSequence: Number(eventResult.lastInsertRowid),
         replayed: false,
+        ...(input.resultPayload === undefined
+          ? {}
+          : { resultPayload: input.resultPayload }),
       };
       this.database
         .prepare(
@@ -4698,6 +4767,77 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  transitionStateWithQueueJobsAndCompleteClaim(
+    input: FencedStateTransitionAndClaimCompletionInput,
+  ): FencedStateTransitionAndClaimCompletionResult {
+    assertRuntimeIdentifier(
+      input.schedulerLeaseName,
+      "Scheduler lease name",
+    );
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    assertNonnegativeInteger(input.nowMs, "Scheduler timestamp");
+    assertRuntimeIdentifier(input.claimedJob.jobId, "Claimed job ID");
+    assertRuntimeIdentifier(input.claimedJob.jobType, "Claimed job type");
+    assertPositiveInteger(
+      input.claimedJob.attemptCount,
+      "Claimed job attempt count",
+    );
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        input.nowMs,
+      );
+      const transition = this.transitionAssistantNotificationState(
+        input.transition,
+      );
+      if (input.failPoint === "after-transition") {
+        throw new Error("Injected failure after notification transition.");
+      }
+      const jobs: QueueJobRecord[] = [];
+      for (const [index, job] of (input.queueJobs ?? []).entries()) {
+        jobs.push(this.enqueueJob(job));
+        if (input.failPoint === "after-first-queue" && index === 0) {
+          throw new Error(
+            "Injected failure after the first notification delivery queue insertion.",
+          );
+        }
+      }
+      if (input.failPoint === "after-queue") {
+        throw new Error("Injected failure after notification delivery queue insertion.");
+      }
+      if (input.failPoint === "before-claim-complete") {
+        throw new Error("Injected failure before scheduled execution ACK.");
+      }
+      const acknowledged = this.database
+        .prepare(
+          `UPDATE queue_jobs
+           SET state = 'completed', lease_owner_id = NULL,
+               lease_epoch = NULL, lease_expires_at_ms = NULL, updated_at = ?
+           WHERE job_id = ? AND job_type = ? AND state = 'running'
+             AND lease_owner_id = ? AND lease_epoch = ?
+             AND attempt_count = ? AND lease_expires_at_ms > ?`,
+        )
+        .run(
+          new Date(input.nowMs).toISOString(),
+          input.claimedJob.jobId,
+          input.claimedJob.jobType,
+          input.ownerId,
+          input.schedulerEpoch,
+          input.claimedJob.attemptCount,
+          input.nowMs,
+        );
+      if (acknowledged.changes !== 1) {
+        throw new AgentHostConflictError(
+          "The claimed queue job changed before its atomic completion.",
+        );
+      }
+      return { transition, jobs, acknowledged: true as const };
+    }).immediate();
+  }
+
   aggregateState(
     aggregateType: string,
     aggregateId: string,
@@ -4728,6 +4868,43 @@ export class AgentHostDatabase {
          LIMIT ?`,
       )
       .all(aggregateType, boundedLimit) as Array<AggregateRow & { aggregate_id: string }>;
+    return rows.map((row) => ({
+      aggregateId: row.aggregate_id,
+      state: row.state,
+      version: row.version,
+      payload: JSON.parse(row.payload_json),
+    }));
+  }
+
+  listAssistantNotificationAggregateStates(input: {
+    projectId?: string;
+    state?: "unread" | "read" | "archived";
+    limit?: number;
+  }): Array<{
+    aggregateId: string;
+    state: string;
+    version: number;
+    payload: unknown;
+  }> {
+    const limit = Math.max(1, Math.min(500, Math.trunc(input.limit ?? 100)));
+    const rows = this.database
+      .prepare(
+        `SELECT aggregate_id, state, version, payload_json
+         FROM aggregate_states
+         WHERE aggregate_type = 'assistant-notification'
+           AND (? IS NULL OR json_extract(payload_json, '$.source.projectId') = ?)
+           AND (? IS NULL OR state = ?)
+         ORDER BY json_extract(payload_json, '$.createdAt') DESC,
+                  aggregate_id DESC
+         LIMIT ?`,
+      )
+      .all(
+        input.projectId ?? null,
+        input.projectId ?? null,
+        input.state ?? null,
+        input.state ?? null,
+        limit,
+      ) as Array<AggregateRow & { aggregate_id: string }>;
     return rows.map((row) => ({
       aggregateId: row.aggregate_id,
       state: row.state,

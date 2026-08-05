@@ -85,6 +85,17 @@ import {
   assistantScheduleExecutionRenewParamsSchema,
 } from "./schedules/assistant-schedule-protocol";
 import {
+  assistantNotificationDeliveryAckParamsSchema,
+  assistantNotificationDeliveryClaimParamsSchema,
+  assistantNotificationDeliveryDeferParamsSchema,
+  assistantNotificationDeliveryRenewParamsSchema,
+  assistantNotificationGetParamsSchema,
+  assistantNotificationListParamsSchema,
+  assistantNotificationPolicyGetParamsSchema,
+  assistantNotificationPolicyUpdateParamsSchema,
+  assistantNotificationTransitionParamsSchema,
+} from "./schedules/assistant-notification-protocol";
+import {
   managedToolCredentialGetParamsSchema,
   managedToolCredentialRecordParamsSchema,
 } from "./tools/managed-tool-credential-protocol";
@@ -1231,6 +1242,16 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.execution.renew",
   "assistant.schedule.execution.ack",
   "assistant.schedule.execution.defer",
+  "assistant.notification.policy.get",
+  "assistant.notification.policy.update",
+  "assistant.notification.get",
+  "assistant.notification.list",
+  "assistant.notification.markRead",
+  "assistant.notification.archive",
+  "assistant.notification.delivery.claim",
+  "assistant.notification.delivery.renew",
+  "assistant.notification.delivery.ack",
+  "assistant.notification.delivery.defer",
 ]);
 
 export type RpcMethod = z.infer<typeof rpcMethodSchema>;
@@ -1260,7 +1281,8 @@ export const rpcRequestSchema = z
         request.method === "forge.action.execute" ||
         request.method === "orchestration.command" ||
         request.method === "remote.device.revoke" ||
-        packageMutationMethod(request.method)
+        packageMutationMethod(request.method) ||
+        notificationMutationMethod(request.method)
       ) &&
       !request.idempotencyKey
     ) {
@@ -1276,7 +1298,8 @@ export const rpcRequestSchema = z
         request.method === "forge.action.execute" ||
         request.method === "orchestration.command" ||
         request.method === "remote.device.revoke" ||
-        packageMutationMethod(request.method)) &&
+        packageMutationMethod(request.method) ||
+        notificationMutationMethod(request.method)) &&
       request.idempotencyKey &&
       (!isRecord(request.params) ||
         request.params.idempotencyKey !== request.idempotencyKey)
@@ -1497,6 +1520,25 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantScheduleExecutionAckParamsSchema;
     case "assistant.schedule.execution.defer":
       return assistantScheduleExecutionDeferParamsSchema;
+    case "assistant.notification.policy.get":
+      return assistantNotificationPolicyGetParamsSchema;
+    case "assistant.notification.policy.update":
+      return assistantNotificationPolicyUpdateParamsSchema;
+    case "assistant.notification.get":
+      return assistantNotificationGetParamsSchema;
+    case "assistant.notification.list":
+      return assistantNotificationListParamsSchema;
+    case "assistant.notification.markRead":
+    case "assistant.notification.archive":
+      return assistantNotificationTransitionParamsSchema;
+    case "assistant.notification.delivery.claim":
+      return assistantNotificationDeliveryClaimParamsSchema;
+    case "assistant.notification.delivery.renew":
+      return assistantNotificationDeliveryRenewParamsSchema;
+    case "assistant.notification.delivery.ack":
+      return assistantNotificationDeliveryAckParamsSchema;
+    case "assistant.notification.delivery.defer":
+      return assistantNotificationDeliveryDeferParamsSchema;
     case "outbox.ack":
       return outboxAckParamsSchema;
     case "runtime.outbox.listTerminal":
@@ -1604,6 +1646,12 @@ function packageMutationMethod(method: RpcMethod): boolean {
     method === "browser.session.close" ||
     method === "agent.template.upsertTeam" ||
     method === "agent.template.upsertProject";
+}
+
+function notificationMutationMethod(method: RpcMethod): boolean {
+  return method === "assistant.notification.policy.update" ||
+    method === "assistant.notification.markRead" ||
+    method === "assistant.notification.archive";
 }
 
 function terminalMutationMethod(method: RpcMethod): boolean {

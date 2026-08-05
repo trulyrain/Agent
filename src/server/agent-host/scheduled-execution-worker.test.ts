@@ -13,7 +13,7 @@ import {
 const execution: AssistantScheduleExecutionJob = {
   schemaVersion: 1,
   sourceJobId: "schedule-dispatch:test",
-  runId: "scheduled-run:test",
+  runId: `scheduled-run:${"1".repeat(48)}`,
   scheduleId: "schedule:test",
   scheduleVersion: 2,
   projectId: "11111111-1111-4111-8111-111111111111",

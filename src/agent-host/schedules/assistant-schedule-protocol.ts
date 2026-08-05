@@ -3,6 +3,8 @@ import { z } from "zod";
 const idSchema = z.string().trim().min(2).max(160).regex(/^[a-z0-9][a-z0-9._:-]*$/u);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const timestampSchema = z.string().datetime();
+export const assistantScheduledRunIdSchema = z.string()
+  .regex(/^scheduled-run:[a-f0-9]{48}$/u);
 const localTimeSchema = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 const timeZoneSchema = z.string().trim().min(1).max(100).superRefine((value, context) => {
   try {
@@ -207,7 +209,7 @@ export const ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE =
 export const assistantScheduleExecutionJobSchema = z.object({
   schemaVersion: z.literal(1),
   sourceJobId: idSchema,
-  runId: idSchema,
+  runId: assistantScheduledRunIdSchema,
   scheduleId: idSchema,
   scheduleVersion: z.number().int().positive().safe(),
   projectId: z.string().uuid(),

@@ -314,11 +314,11 @@ runtime은 구성만으로 실행 가능하다고 표시하지 않는다. creden
 | AC10-04 | due occurrence와 queue job 생성이 하나의 scheduler lease/epoch transaction이며 takeover 뒤 duplicate 0이다 | AC-10C 충족: 원자 rollback·stale epoch·takeover duplicate 0 및 Host heartbeat 검증 |
 | AC10-05 | missed run, overlap, long-offline과 clock jump 정책이 실제 dispatch에서 지켜진다 | 부분 충족: grace 이후 skip/run-once와 queued/running overlap skip 검증. clock jump·운영 장기 canary는 AC-10G 보류 |
 | AC10-06 | Schedule이 exact Project/Thread/Agent/model/policy/budget snapshot으로 Work를 시작한다 | 부분 충족: startup worker, exact package/Agent/owner/model/runtime/policy 선검증, transient defer, Web initial/terminal/Task atomic commitment, Store-first user cancel, precomposed specialist→verifier→Main Demo Provider 실행, Host settlement·ACK-loss replay Provider 호출 0과 terminal 변조 거절 통과. Host due dispatch부터 immutable instruction·실제 Provider·ack까지의 운영 결합 canary, budget 및 non-internal sensitivity는 보류 |
-| AC10-07 | 완료·실패·승인 필요 알림이 민감정보 없이 durable ledger와 quiet hours를 지킨다 | 미착수(AC-10E) |
+| AC10-07 | 완료·실패·승인 필요 알림이 민감정보 없이 durable ledger와 quiet hours를 지킨다 | 부분 충족(AC-10E Host core): claim 전 deterministic ID·sealed dispatch 및 ACK 시 terminal Run provenance 검증, notification/outbox/채널별 job/execution ACK 원자 commit, content-free payload, 채널별 claim/ACK/defer, DST-safe quiet hours와 claim-time 정책 재검사, policy/read/archive replay 통과. approval gate 생성 경로, 실제 page-open browser/native desktop consumer, Inbox/API UI는 보류 |
 | AC10-08 | Scheduled UI가 create/edit/pause/resume/archive/history를 keyboard와 360/768/desktop에서 제공한다 | 미착수(AC-10F) |
 | AC10-09 | restart/takeover/DST/budget/secret/accessibility 전체 canary가 통과한다 | 미착수(AC-10G) |
 
-AC-10A~D는 내부 계약, durable queue와 loopback/mock executor 기준선이며 사용자에게
+AC-10A~D와 AC-10E Host core는 내부 계약, durable queue와 loopback/mock executor 기준선이며 사용자에게
 운영 Scheduled Work 실행 가능으로 표시하지 않는다. AC10-05의 운영 canary와
 AC10-06~09를 통과하기 전에는
 AC-10 전체를 완료로 판정하지 않는다.

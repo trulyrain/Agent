@@ -62,7 +62,7 @@ describe("precomposed scheduled Work adoption", () => {
     });
     const composition = scheduledComposition();
     const plan = scheduledWorkPlan(composition, "Scheduled Work schedule:test");
-    const runId = "scheduled-run:test-one";
+    const runId = `scheduled-run:${"1".repeat(48)}`;
     const researcher = selection("researcher", provider.descriptor.id);
     const verifier = selection("verifier", provider.descriptor.id);
     const main = selection("main", provider.descriptor.id);
@@ -121,7 +121,7 @@ describe("precomposed scheduled Work adoption", () => {
     expect(lifecycle.completeRun).toHaveBeenCalledTimes(1);
     expect((await store.getRun(runId))?.result).toBe("scheduled final result");
 
-    const interruptedRunId = "scheduled-run:test-interrupted";
+    const interruptedRunId = `scheduled-run:${"2".repeat(48)}`;
     const interruptedProjection = await store.beginScheduledWorkProjection({
       runId: interruptedRunId,
       sourceJobId: "source-job:test-interrupted",

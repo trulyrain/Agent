@@ -127,7 +127,7 @@ function input(
   };
   composition.policySnapshotHash = assistantSchedulePolicySnapshotHash(composition);
   return {
-    runId: "scheduled-run:projection-test",
+    runId: `scheduled-run:${"1".repeat(48)}`,
     sourceJobId: "schedule-dispatch:projection-test",
     scheduleId: "schedule:projection-test",
     scheduleVersion: 7,
@@ -545,7 +545,7 @@ describe("AriJsonStore scheduled Work projection", () => {
       store.beginScheduledWorkProjection(invalidPolicy),
     ).rejects.toBeInstanceOf(StoreValidationError);
     const changedRunId = structuredClone(original);
-    changedRunId.runId = "scheduled-run:source-job-collision";
+    changedRunId.runId = `scheduled-run:${"2".repeat(48)}`;
     await expect(
       store.beginScheduledWorkProjection(changedRunId),
     ).rejects.toBeInstanceOf(StoreConflictError);

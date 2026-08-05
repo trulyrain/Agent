@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { canonicalJson, sha256 } from "./canonical";
 import {
   AgentHostDatabase,
   type RuntimeSessionRecord,
@@ -181,8 +182,32 @@ import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
 import { AssistantScheduleJournal } from "./schedules/assistant-schedule-journal";
 import { AssistantScheduleWorkComposer } from "./schedules/assistant-schedule-work-composer";
 import { AssistantScheduleRequestStore } from "./schedules/assistant-schedule-request-store";
+import { AssistantNotificationJournal, notificationDeliveryJobType } from "./schedules/assistant-notification-journal";
+import { assistantNotificationDeliveryAvailableAt } from "./schedules/assistant-notification-quiet-hours";
+import {
+  assistantNotificationDeliveryAckParamsSchema,
+  assistantNotificationDeliveryAckResultSchema,
+  assistantNotificationDeliveryClaimParamsSchema,
+  assistantNotificationDeliveryClaimResultSchema,
+  assistantNotificationDeliveryDeferParamsSchema,
+  assistantNotificationDeliveryDeferResultSchema,
+  assistantNotificationDeliveryJobSchema,
+  assistantNotificationDeliveryRenewParamsSchema,
+  assistantNotificationDeliveryRenewResultSchema,
+  assistantNotificationGetParamsSchema,
+  assistantNotificationGetResultSchema,
+  assistantNotificationListParamsSchema,
+  assistantNotificationListResultSchema,
+  assistantNotificationPolicyGetParamsSchema,
+  assistantNotificationPolicyGetResultSchema,
+  assistantNotificationPolicyUpdateParamsSchema,
+  assistantNotificationPolicyUpdateResultSchema,
+  assistantNotificationTransitionParamsSchema,
+  assistantNotificationTransitionResultSchema,
+} from "./schedules/assistant-notification-protocol";
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+  assistantScheduleDispatchJobSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionAckResultSchema,
   assistantScheduleExecutionClaimParamsSchema,
@@ -296,6 +321,7 @@ export class AgentHostService {
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   readonly assistantSchedules: AssistantScheduleJournal;
   readonly assistantScheduleWorkComposer: AssistantScheduleWorkComposer;
+  readonly assistantNotifications: AssistantNotificationJournal;
   private readonly assistantScheduleRequests?: AssistantScheduleRequestStore;
   private readonly processId: number;
   private readonly leaseName: string;
@@ -410,6 +436,7 @@ export class AgentHostService {
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.assistantSchedules = new AssistantScheduleJournal(database);
     this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
+    this.assistantNotifications = new AssistantNotificationJournal(database);
     this.assistantScheduleRequests = options.assistantScheduleRequestDirectory
       ? new AssistantScheduleRequestStore(options.assistantScheduleRequestDirectory)
       : undefined;
@@ -790,12 +817,22 @@ export class AgentHostService {
           limit: input.limit,
           jobLeaseMs: input.leaseMs,
           nowMs,
-        }).map((job) => ({
-          jobId: job.jobId,
-          attemptCount: job.attemptCount,
-          claimExpiresAt: job.leaseExpiresAt!,
-          execution: assistantScheduleExecutionJobSchema.parse(job.payload),
-        }));
+        }).map((job) => {
+          const execution = assistantScheduleExecutionJobSchema.parse(
+            job.payload,
+          );
+          validateScheduledExecutionProvenance(
+            execution,
+            job.jobId,
+            this.database.getJob(execution.sourceJobId),
+          );
+          return {
+            jobId: job.jobId,
+            attemptCount: job.attemptCount,
+            claimExpiresAt: job.leaseExpiresAt!,
+            execution,
+          };
+        });
         return assistantScheduleExecutionClaimResultSchema.parse({
           consumerId: input.consumerId,
           executions,
@@ -832,22 +869,25 @@ export class AgentHostService {
         const input = assistantScheduleExecutionAckParamsSchema.parse(
           request.params,
         );
-        const acknowledged = this.database.completeClaimedJob({
-          jobId: input.jobId,
-          jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+        const nowMs = this.now();
+        const epoch = this.requiredSchedulerFence();
+        const execution = this.requiredScheduledExecutionClaim(input, nowMs, epoch);
+        const outcomeCode = scheduledNotificationOutcome(
+          this.orchestration.snapshot(execution.runId),
+          execution,
+          input.jobId,
+          this.database.getJob(execution.sourceJobId),
+        );
+        this.assistantNotifications.recordScheduledExecution({
           schedulerLeaseName: this.leaseName,
           ownerId: this.hostId,
-          epoch: this.requiredSchedulerFence(),
-          attemptCount: input.attemptCount,
-          nowMs: this.now(),
+          schedulerEpoch: epoch,
+          nowMs,
+          executionJobId: input.jobId,
+          executionAttemptCount: input.attemptCount,
+          execution,
+          outcomeCode,
         });
-        if (!acknowledged) {
-          throw new AgentHostError(
-            "schedule_execution_claim_changed",
-            "The scheduled execution claim is no longer current.",
-            409,
-          );
-        }
         return assistantScheduleExecutionAckResultSchema.parse({
           acknowledged: true,
         });
@@ -875,6 +915,185 @@ export class AgentHostService {
           );
         }
         return assistantScheduleExecutionDeferResultSchema.parse({
+          deferred: true,
+          nextAttemptAt: new Date(nowMs + input.retryDelayMs).toISOString(),
+          failureCode: input.failureCode,
+        });
+      }
+      case "assistant.notification.policy.get": {
+        assistantNotificationPolicyGetParamsSchema.parse(request.params);
+        return assistantNotificationPolicyGetResultSchema.parse({
+          policy: this.assistantNotifications.getPolicy(),
+        });
+      }
+      case "assistant.notification.policy.update": {
+        const input = assistantNotificationPolicyUpdateParamsSchema.parse(
+          request.params,
+        );
+        return assistantNotificationPolicyUpdateResultSchema.parse(
+          this.assistantNotifications.updatePolicy(input),
+        );
+      }
+      case "assistant.notification.get": {
+        const input = assistantNotificationGetParamsSchema.parse(request.params);
+        return assistantNotificationGetResultSchema.parse({
+          notification: this.assistantNotifications.get(input.notificationId),
+        });
+      }
+      case "assistant.notification.list": {
+        const input = assistantNotificationListParamsSchema.parse(request.params);
+        return assistantNotificationListResultSchema.parse({
+          notifications: this.assistantNotifications.list(input),
+        });
+      }
+      case "assistant.notification.markRead": {
+        const input = assistantNotificationTransitionParamsSchema.parse(
+          request.params,
+        );
+        return assistantNotificationTransitionResultSchema.parse(
+          this.assistantNotifications.markRead(input),
+        );
+      }
+      case "assistant.notification.archive": {
+        const input = assistantNotificationTransitionParamsSchema.parse(
+          request.params,
+        );
+        return assistantNotificationTransitionResultSchema.parse(
+          this.assistantNotifications.archive(input),
+        );
+      }
+      case "assistant.notification.delivery.claim": {
+        const input = assistantNotificationDeliveryClaimParamsSchema.parse(
+          request.params,
+        );
+        const nowMs = this.now();
+        const jobs = this.database.claimJobsByType({
+          jobType: notificationDeliveryJobType(input.channel),
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: this.requiredSchedulerFence(),
+          limit: input.limit,
+          jobLeaseMs: input.leaseMs,
+          nowMs,
+        });
+        const policy = this.assistantNotifications.getPolicy();
+        const deliveries = [];
+        for (const job of jobs) {
+          const delivery = assistantNotificationDeliveryJobSchema.parse(job.payload);
+          if (delivery.channel !== input.channel) {
+            throw new AgentHostError(
+              "notification_delivery_integrity_error",
+              "A notification delivery job used the wrong channel.",
+              500,
+            );
+          }
+          this.assistantNotifications.validatePendingDelivery(
+            job.jobId,
+            delivery,
+          );
+          if (!policy.channels[input.channel]) {
+            this.assistantNotifications.suppressDelivery({
+              delivery,
+              schedulerLeaseName: this.leaseName,
+              ownerId: this.hostId,
+              schedulerEpoch: this.requiredSchedulerFence(),
+              deliveryJobId: job.jobId,
+              deliveryAttemptCount: job.attemptCount,
+              nowMs,
+            });
+            continue;
+          }
+          const policyAvailableAt = assistantNotificationDeliveryAvailableAt(
+            policy,
+            new Date(nowMs).toISOString(),
+          );
+          const retryDelayMs = Date.parse(policyAvailableAt) - nowMs;
+          if (retryDelayMs > 0) {
+            const deferred = this.database.deferClaimedJob({
+              jobId: job.jobId,
+              jobType: notificationDeliveryJobType(input.channel),
+              schedulerLeaseName: this.leaseName,
+              ownerId: this.hostId,
+              epoch: this.requiredSchedulerFence(),
+              attemptCount: job.attemptCount,
+              retryDelayMs,
+              nowMs,
+            });
+            if (!deferred) throw notificationClaimChanged();
+            continue;
+          }
+          deliveries.push({
+            jobId: job.jobId,
+            attemptCount: job.attemptCount,
+            claimExpiresAt: job.leaseExpiresAt!,
+            delivery,
+          });
+        }
+        return assistantNotificationDeliveryClaimResultSchema.parse({
+          consumerId: input.consumerId,
+          channel: input.channel,
+          deliveries,
+        });
+      }
+      case "assistant.notification.delivery.renew": {
+        const input = assistantNotificationDeliveryRenewParamsSchema.parse(
+          request.params,
+        );
+        const renewed = this.database.renewClaimedJob({
+          jobId: input.jobId,
+          jobType: notificationDeliveryJobType(input.channel),
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: this.requiredSchedulerFence(),
+          attemptCount: input.attemptCount,
+          jobLeaseMs: input.leaseMs,
+          nowMs: this.now(),
+        });
+        if (!renewed?.leaseExpiresAt) throw notificationClaimChanged();
+        return assistantNotificationDeliveryRenewResultSchema.parse({
+          renewed: true,
+          claimExpiresAt: renewed.leaseExpiresAt,
+        });
+      }
+      case "assistant.notification.delivery.ack": {
+        const input = assistantNotificationDeliveryAckParamsSchema.parse(
+          request.params,
+        );
+        const nowMs = this.now();
+        const epoch = this.requiredSchedulerFence();
+        const job = this.requiredNotificationDeliveryClaim(input, nowMs, epoch);
+        const delivery = assistantNotificationDeliveryJobSchema.parse(job.payload);
+        const result = this.assistantNotifications.recordDelivered({
+          delivery,
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          schedulerEpoch: epoch,
+          deliveryJobId: input.jobId,
+          deliveryAttemptCount: input.attemptCount,
+          nowMs,
+        });
+        return assistantNotificationDeliveryAckResultSchema.parse({
+          acknowledged: true,
+          notification: result.notification,
+        });
+      }
+      case "assistant.notification.delivery.defer": {
+        const input = assistantNotificationDeliveryDeferParamsSchema.parse(
+          request.params,
+        );
+        const nowMs = this.now();
+        const deferred = this.database.deferClaimedJob({
+          jobId: input.jobId,
+          jobType: notificationDeliveryJobType(input.channel),
+          schedulerLeaseName: this.leaseName,
+          ownerId: this.hostId,
+          epoch: this.requiredSchedulerFence(),
+          attemptCount: input.attemptCount,
+          retryDelayMs: input.retryDelayMs,
+          nowMs,
+        });
+        if (!deferred) throw notificationClaimChanged();
+        return assistantNotificationDeliveryDeferResultSchema.parse({
           deferred: true,
           nextAttemptAt: new Date(nowMs + input.retryDelayMs).toISOString(),
           failureCode: input.failureCode,
@@ -1374,6 +1593,24 @@ export class AgentHostService {
     }
     const epoch = this.requiredSchedulerFence();
     const nowMs = this.now();
+    const execution = this.requiredScheduledExecutionClaim(input, nowMs, epoch);
+    validateScheduledExecutionProvenance(
+      execution,
+      input.jobId,
+      this.database.getJob(execution.sourceJobId),
+    );
+    return requestStore.get(
+      execution.request.blobRef,
+      execution.request.sha256,
+      execution.request.byteCount,
+    );
+  }
+
+  private requiredScheduledExecutionClaim(
+    input: { jobId: string; attemptCount: number },
+    nowMs: number,
+    epoch: number,
+  ) {
     const job = this.database.getJob(input.jobId);
     if (
       !job ||
@@ -1391,12 +1628,28 @@ export class AgentHostService {
         409,
       );
     }
-    const execution = assistantScheduleExecutionJobSchema.parse(job.payload);
-    return requestStore.get(
-      execution.request.blobRef,
-      execution.request.sha256,
-      execution.request.byteCount,
-    );
+    return assistantScheduleExecutionJobSchema.parse(job.payload);
+  }
+
+  private requiredNotificationDeliveryClaim(
+    input: { jobId: string; attemptCount: number; channel: "browser" | "desktop" },
+    nowMs: number,
+    epoch: number,
+  ) {
+    const job = this.database.getJob(input.jobId);
+    if (
+      !job ||
+      job.jobType !== notificationDeliveryJobType(input.channel) ||
+      job.state !== "running" ||
+      job.leaseOwnerId !== this.hostId ||
+      job.leaseEpoch !== epoch ||
+      job.attemptCount !== input.attemptCount ||
+      !job.leaseExpiresAt ||
+      Date.parse(job.leaseExpiresAt) <= nowMs
+    ) {
+      throw notificationClaimChanged();
+    }
+    return job;
   }
 
   private requiredTerminalRuntime(): TerminalRuntimePort {
@@ -1673,4 +1926,98 @@ function publicLease(
       ? { epoch: lease.epoch, expiresAt: lease.expiresAt }
       : {}),
   };
+}
+
+function scheduledNotificationOutcome(
+  snapshot: unknown,
+  execution: ReturnType<typeof assistantScheduleExecutionJobSchema.parse>,
+  executionJobId: string,
+  sourceJob: ReturnType<AgentHostDatabase["getJob"]>,
+) {
+  validateScheduledExecutionProvenance(
+    execution,
+    executionJobId,
+    sourceJob,
+  );
+  const parsed = z.object({
+    run: z.object({
+      run_id: z.string(),
+      project_id: z.string(),
+      thread_id: z.string(),
+      request_hash: z.string(),
+      policy_snapshot_hash: z.string(),
+      state: z.enum(["completed", "failed", "cancelled", "interrupted"]),
+    }).passthrough(),
+  }).passthrough().safeParse(snapshot);
+  if (
+    !parsed.success ||
+    parsed.data.run.run_id !== execution.runId ||
+    parsed.data.run.project_id !== execution.projectId ||
+    parsed.data.run.thread_id !== execution.threadId ||
+    parsed.data.run.request_hash !== execution.request.sha256 ||
+    parsed.data.run.policy_snapshot_hash !==
+      execution.composition.policySnapshotHash
+  ) {
+    throw scheduledExecutionProvenanceError();
+  }
+  return parsed.data.run.state;
+}
+
+function validateScheduledExecutionProvenance(
+  execution: ReturnType<typeof assistantScheduleExecutionJobSchema.parse>,
+  executionJobId: string,
+  sourceJob: ReturnType<AgentHostDatabase["getJob"]>,
+) {
+  const deterministicSuffix = sha256(execution.sourceJobId).slice(0, 48);
+  const dispatch = sourceJob?.jobType === "assistant.schedule.dispatch" &&
+      sourceJob.state === "completed"
+    ? assistantScheduleDispatchJobSchema.safeParse(sourceJob.payload)
+    : undefined;
+  const dispatchProjection = dispatch?.success && dispatch.data.threadId &&
+      dispatch.data.composition
+    ? {
+        scheduleId: dispatch.data.scheduleId,
+        scheduleVersion: dispatch.data.scheduleVersion,
+        projectId: dispatch.data.projectId,
+        threadId: dispatch.data.threadId,
+        mode: dispatch.data.mode,
+        request: dispatch.data.request,
+        composition: dispatch.data.composition,
+        scheduledFor: dispatch.data.scheduledFor,
+      }
+    : undefined;
+  const executionProjection = {
+    scheduleId: execution.scheduleId,
+    scheduleVersion: execution.scheduleVersion,
+    projectId: execution.projectId,
+    threadId: execution.threadId,
+    mode: execution.mode,
+    request: execution.request,
+    composition: execution.composition,
+    scheduledFor: execution.scheduledFor,
+  };
+  if (
+    executionJobId !== `schedule-execution:${deterministicSuffix}` ||
+    execution.runId !== `scheduled-run:${deterministicSuffix}` ||
+    !dispatchProjection ||
+    canonicalJson(dispatchProjection) !== canonicalJson(executionProjection)
+  ) {
+    throw scheduledExecutionProvenanceError();
+  }
+}
+
+function scheduledExecutionProvenanceError() {
+  return new AgentHostError(
+    "schedule_execution_not_terminal",
+    "The scheduled Work execution provenance is not sealed or terminal.",
+    409,
+  );
+}
+
+function notificationClaimChanged() {
+  return new AgentHostError(
+    "notification_delivery_claim_changed",
+    "The notification delivery claim is no longer current.",
+    409,
+  );
 }

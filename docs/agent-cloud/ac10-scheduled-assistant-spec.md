@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~C 및 AC-10D loopback/mock Provider executor 구현, 운영 결합 canary·AC-10E~G 보류**
+상태: **AC-10A~D loopback/mock Provider executor 및 AC-10E Host notification core 구현, 실제 consumer·승인 알림·운영 결합 canary·AC-10F~G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -115,10 +115,41 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - Next Node startup instrumentation이 첫 browser/API 요청과 무관하게 AriRuntime을
   초기화하고 worker를 시작한다. browser 요청 0 운영 subprocess canary는 AC-10G에 남긴다.
 
+### AC-10E Host notification core
+
+- `assistant-notification-policy` singleton과 `assistant-notification` inbox item은
+  Agent Host `aggregate_states`/outbox의 versioned aggregate다. 기본 외부 채널은 모두
+  비활성이고 inbox 기록은 quiet hours와 무관하게 즉시 남는다.
+- Scheduled execution의 exact claim, source dispatch에서 결정되는 execution/Run ID와
+  완료된 dispatch의 schedule/version/project/thread/request/composition/occurrence, durable
+  orchestration terminal Run/project/thread/request/policy provenance를 Host가 직접 검증한다.
+  dispatch/ID 검증은 execution claim과 request byte read 전에 수행해 변조된 job을 Web
+  worker나 Provider에 노출하지 않고, terminal Run 검증은 ACK에서 다시 수행한다.
+  완료·실패·취소·중단
+  알림, content-free outbox, 채널별 delivery job과 execution ACK는 하나의 SQLite immediate
+  transaction으로 commit되며 중간 failpoint는 전체 rollback한다.
+- 알림과 delivery payload에는 enum kind/outcome, Project/Thread UUID, Host가 생성한
+  opaque scheduled Run ID와 schedule/job의 단방향 SHA-256 reference 및
+  timestamp만 허용한다. objective, result, error, Provider/model, path, credential과 request
+  hash/reference는 넣지 않는다. 후속 알림 consumer는 사용자가 알림을 열 때 별도 권한
+  Thread/Run 조회로 상세를 가져와야 한다.
+- browser와 desktop은 별도 job/state/claim/ACK/defer 경계를 가진다. 한 채널의 성공이 다른
+  채널의 실패나 retry를 소거하지 않는다.
+- quiet hours는 IANA timezone 기준 start inclusive/end exclusive다. 자정 교차를 지원하고
+  DST gap의 종료는 첫 유효 local instant, overlap의 종료는 늦은 instant를 사용한다.
+  claim 직전에 현재 정책을 재검증해 새 quiet hours는 defer하고 비활성화된 pending 채널은
+  ledger와 job을 원자적으로 suppress한다.
+- policy, read와 archive mutation은 expected version + idempotency key로 exact replay된다.
+  notification 목록은 생성시각/project/state를 SQL에서 먼저 필터·정렬한 뒤 bounded limit을
+  적용한다. cursor pagination은 AC-10F API에서 추가한다.
+- 현재 구현은 Host ledger/RPC 경계다. page-open Web Notification consumer, native desktop
+  toast, ledger 기반 Inbox/Settings와 approval gate 알림은 구현되지 않았다. 브라우저가 닫힌
+  상태의 push는 subscription/VAPID 및 AC-07 원격 보안 gate 없이는 지원하지 않는다.
+
 ## 아직 활성화하지 않는 기능
 
 - Web API와 Scheduled UI
-- notification 또는 OS toast
+- 실제 Web Notification/native OS toast consumer와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
   → ack를 한 번에 검증하는 결합 canary
@@ -189,9 +220,20 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - worker ownership 중단은 `interrupted`, 명시적 사용자 취소는 `cancelled`
 - Next startup hook의 Node 초기화, Edge 제외와 오류 전파
 
+## AC-10E Host notification evidence
+
+- deterministic ID·sealed dispatch·terminal Run provenance 검증 뒤
+  notification/outbox/channel jobs/execution ACK 원자 commit
+- browser/desktop 채널별 독립 claim/ACK/defer와 한 채널 성공 후 다른 채널 pending 유지
+- quiet-hours 자정 교차, DST gap 첫 유효 종료, overlap 늦은 종료와 claim-time 정책 재검사
+- policy/read/archive lost-response exact replay와 생성시각/project/state 선필터 목록
+- notification/outbox/job payload의 objective/result/error/provider/model/path/request hash·ref 원문 0
+
 ## Rollback
 
-AC-10A~D는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~E는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
-`assistant.schedule.dispatch` job은 generic worker가 claim하지 않는다.
+`assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지
+않는다. AC-10E 코드를 rollback하면 notification aggregate/outbox와 browser/desktop job은
+삭제하거나 성공으로 위장하지 않고 inert durable record로 남겨야 한다.

@@ -260,6 +260,33 @@ import {
   type AssistantScheduleExecutionRequestParams,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
 import {
+  assistantNotificationDeliveryAckParamsSchema,
+  assistantNotificationDeliveryAckResultSchema,
+  assistantNotificationDeliveryClaimParamsSchema,
+  assistantNotificationDeliveryClaimResultSchema,
+  assistantNotificationDeliveryDeferParamsSchema,
+  assistantNotificationDeliveryDeferResultSchema,
+  assistantNotificationDeliveryRenewParamsSchema,
+  assistantNotificationDeliveryRenewResultSchema,
+  assistantNotificationGetParamsSchema,
+  assistantNotificationGetResultSchema,
+  assistantNotificationListParamsSchema,
+  assistantNotificationListResultSchema,
+  assistantNotificationPolicyGetParamsSchema,
+  assistantNotificationPolicyGetResultSchema,
+  assistantNotificationPolicyUpdateParamsSchema,
+  assistantNotificationPolicyUpdateResultSchema,
+  assistantNotificationTransitionParamsSchema,
+  assistantNotificationTransitionResultSchema,
+  type AssistantNotificationDeliveryAckParams,
+  type AssistantNotificationDeliveryClaimParams,
+  type AssistantNotificationDeliveryDeferParams,
+  type AssistantNotificationDeliveryRenewParams,
+  type AssistantNotificationListParams,
+  type AssistantNotificationPolicyUpdateParams,
+  type AssistantNotificationTransitionParams,
+} from "@/agent-host/schedules/assistant-notification-protocol";
+import {
   forgeActionExecuteParamsSchema,
   forgeActionExecuteResultSchema,
   forgeActionGetParamsSchema,
@@ -891,6 +918,137 @@ export class AgentHostClient {
     return parseHostResult(
       assistantScheduleExecutionDeferResultSchema,
       result,
+    );
+  }
+
+  async getAssistantNotificationPolicy() {
+    const input = parseClientInput(
+      assistantNotificationPolicyGetParamsSchema,
+      {},
+    );
+    return parseHostResult(
+      assistantNotificationPolicyGetResultSchema,
+      await this.rpc<unknown>("assistant.notification.policy.get", input),
+    );
+  }
+
+  async updateAssistantNotificationPolicy(
+    params: AssistantNotificationPolicyUpdateParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationPolicyUpdateParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationPolicyUpdateResultSchema,
+      await this.rpc<unknown>(
+        "assistant.notification.policy.update",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async getAssistantNotification(notificationId: string) {
+    const input = parseClientInput(
+      assistantNotificationGetParamsSchema,
+      { notificationId },
+    );
+    return parseHostResult(
+      assistantNotificationGetResultSchema,
+      await this.rpc<unknown>("assistant.notification.get", input),
+    );
+  }
+
+  async listAssistantNotifications(params: AssistantNotificationListParams = {}) {
+    const input = parseClientInput(assistantNotificationListParamsSchema, params);
+    return parseHostResult(
+      assistantNotificationListResultSchema,
+      await this.rpc<unknown>("assistant.notification.list", input),
+    );
+  }
+
+  async markAssistantNotificationRead(
+    params: AssistantNotificationTransitionParams,
+  ) {
+    return this.transitionAssistantNotification(
+      "assistant.notification.markRead",
+      params,
+    );
+  }
+
+  async archiveAssistantNotification(
+    params: AssistantNotificationTransitionParams,
+  ) {
+    return this.transitionAssistantNotification(
+      "assistant.notification.archive",
+      params,
+    );
+  }
+
+  async claimAssistantNotificationDeliveries(
+    params: AssistantNotificationDeliveryClaimParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationDeliveryClaimParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationDeliveryClaimResultSchema,
+      await this.rpc<unknown>("assistant.notification.delivery.claim", input),
+    );
+  }
+
+  async renewAssistantNotificationDelivery(
+    params: AssistantNotificationDeliveryRenewParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationDeliveryRenewParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationDeliveryRenewResultSchema,
+      await this.rpc<unknown>("assistant.notification.delivery.renew", input),
+    );
+  }
+
+  async acknowledgeAssistantNotificationDelivery(
+    params: AssistantNotificationDeliveryAckParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationDeliveryAckParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationDeliveryAckResultSchema,
+      await this.rpc<unknown>("assistant.notification.delivery.ack", input),
+    );
+  }
+
+  async deferAssistantNotificationDelivery(
+    params: AssistantNotificationDeliveryDeferParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationDeliveryDeferParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationDeliveryDeferResultSchema,
+      await this.rpc<unknown>("assistant.notification.delivery.defer", input),
+    );
+  }
+
+  private async transitionAssistantNotification(
+    method: "assistant.notification.markRead" | "assistant.notification.archive",
+    params: AssistantNotificationTransitionParams,
+  ) {
+    const input = parseClientInput(
+      assistantNotificationTransitionParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantNotificationTransitionResultSchema,
+      await this.rpc<unknown>(method, input, input.idempotencyKey),
     );
   }
 

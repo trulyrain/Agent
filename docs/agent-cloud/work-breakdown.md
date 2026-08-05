@@ -432,7 +432,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 6. AC-10F Scheduled UI와 history
 7. AC-10G restart/DST/clock/budget/secret/accessibility canary
 
-### AC-10A~D 현재 판정
+### AC-10A~E 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -478,6 +478,19 @@ load, 실제 Provider 실행과 exact ack까지의 결합 canary다. v1은 `inte
 이 gate와 AC-10E~G가 완료되기 전에는 Scheduled control을 활성화하거나 운영 예약 Work가
 검증됐다고 표시하지 않는다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
+
+AC-10E의 Host core는 deterministic execution/Run ID, sealed source dispatch와 완료·실패
+terminal Run provenance를 검증한 뒤 content-free notification,
+outbox, browser/desktop별 delivery job과 scheduled execution ACK를 하나의 transaction으로
+기록한다. 정책·read/archive는 lost-response replay를 지원하며 생성시각/project/state 필터가
+bounded limit보다 먼저 적용된다. quiet hours는 자정 교차와 DST gap/overlap을 보수적으로
+처리하고 delivery claim 직전에 현재 정책을 다시 검사한다. 채널 비활성화는 pending delivery를
+원자적으로 suppress하며 한 채널의 ACK는 다른 채널 상태를 바꾸지 않는다.
+
+실제 page-open Web Notification consumer, native desktop toast, approval gate 알림,
+ledger 기반 Inbox/Settings/API와 cursor pagination은 아직 구현하지 않았다. 따라서 AC10-07은
+부분 충족이며, 이 후속과 AC-10F~G 및 AC-10D 운영 결합 canary 전에는 Scheduled 기능 전체를
+완료로 표시하지 않는다.
 
 ## 첫 구현 묶음
 

@@ -158,7 +158,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const execution: AssistantScheduleExecutionJob = {
       schemaVersion: 1,
       sourceJobId: "source-job:runtime-scheduled",
-      runId: "scheduled-run:runtime-scheduled",
+      runId: `scheduled-run:${"1".repeat(48)}`,
       scheduleId: "schedule:runtime-scheduled",
       scheduleVersion: 1,
       projectId: project!.id,
@@ -181,7 +181,7 @@ describe("AriRuntime scheduled Work callback", () => {
       }): Promise<void>;
     }).executeScheduledWork.bind(runtime);
 
-    const cancellationRunId = "scheduled-run:runtime-user-cancel";
+    const cancellationRunId = `scheduled-run:${"2".repeat(48)}`;
     const cancellationPlan = scheduledWorkPlan(
       composition,
       "Scheduled Work schedule:runtime-user-cancel",
@@ -259,7 +259,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const staleExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-stale-binding",
-      runId: "scheduled-run:runtime-stale-binding",
+      runId: `scheduled-run:${"3".repeat(48)}`,
       scheduleId: "schedule:runtime-stale-binding",
       composition: staleComposition,
     };
@@ -278,7 +278,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const temporaryExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-temporary",
-      runId: "scheduled-run:runtime-temporary",
+      runId: `scheduled-run:${"4".repeat(48)}`,
       scheduleId: "schedule:runtime-temporary",
     };
     provider.readinessThrows = true;
@@ -313,7 +313,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const settlementExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-settlement-retry",
-      runId: "scheduled-run:runtime-settlement-retry",
+      runId: `scheduled-run:${"5".repeat(48)}`,
       scheduleId: "schedule:runtime-settlement-retry",
     };
     durableStates.set(settlementExecution.runId, "running");
@@ -342,7 +342,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const mismatchedExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-settlement-mismatch",
-      runId: "scheduled-run:runtime-settlement-mismatch",
+      runId: `scheduled-run:${"6".repeat(48)}`,
       scheduleId: "schedule:runtime-settlement-mismatch",
     };
     durableStates.set(mismatchedExecution.runId, "failed");
@@ -364,7 +364,7 @@ describe("AriRuntime scheduled Work callback", () => {
     const interruptedExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-interrupted",
-      runId: "scheduled-run:runtime-interrupted",
+      runId: `scheduled-run:${"7".repeat(48)}`,
       scheduleId: "schedule:runtime-interrupted",
     };
     const interrupted = new AbortController();
