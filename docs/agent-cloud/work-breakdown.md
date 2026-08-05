@@ -574,7 +574,15 @@ Web 목록/mutation은 compact 상태를 유지하고 상세 GET만 화이트리
 기존 v1은 자동 재작성하지 않고 `legacy`, 구성 없음은 `missing`으로 구분한다.
 통합 Vitest 13 files / 141 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, 구성 재고정, pause→resume의
+AC-10F-S5는 일반 편집의 frozen composition retain을 기본으로 두고 paused 편집에서 사용자가
+명시적으로 opt-in한 경우에만 현재 등록·평가된 Agent/model revision을 다시 고정한다. refresh는
+operation intent와 version CAS에 묶이고 Registry capture 실패 전에 원문 staging을 시작하지 않는다.
+브라우저는 성공 뒤 상세를 재조회해 새 frozen summary를 표시하며 `409`에서는 로컬 초안을 보존한다.
+focused Vitest 3 files / 45 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
+같은 최종 트리의 전체 gate는 Vitest 231 files / 1,635 tests 중 230 files·1,632 tests 통과,
+1 file·3 tests 의도된 skip과 production build·Host restart recovery까지 통과했다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, pause→resume의
 전용 provenance/history는 아직 없다. cross-process stale lock은
 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
 temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.

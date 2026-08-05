@@ -1,5 +1,6 @@
 import type {
   PublicAssistantSchedule,
+  PublicAssistantScheduleDetail,
 } from "@/server/assistant-schedules/public";
 
 export type AssistantScheduleEditorMode = "create" | "edit";
@@ -8,6 +9,12 @@ export type AssistantScheduleSpecialistRole =
   | "researcher"
   | "coder"
   | "analyst";
+
+const SPECIALIST_ROLE_ORDER: AssistantScheduleSpecialistRole[] = [
+  "researcher",
+  "coder",
+  "analyst",
+];
 
 export type AssistantScheduleDraft = {
   displayName: string;
@@ -21,6 +28,7 @@ export type AssistantScheduleDraft = {
   daysOfWeek: number[];
   misfirePolicy: "skip" | "run-once";
   specialistRoles: AssistantScheduleSpecialistRole[];
+  rebindComposition: boolean;
 };
 
 export type AssistantScheduleDraftErrors = Partial<Record<
@@ -66,11 +74,15 @@ export type AssistantScheduleEditorSubmission = {
   trigger: PublicAssistantSchedule["trigger"];
   misfirePolicy: "skip" | "run-once";
   specialistRoles?: AssistantScheduleSpecialistRole[];
+  bindingUpdate?: {
+    mode: "refresh";
+    specialistRoles: AssistantScheduleSpecialistRole[];
+  };
 };
 
 export function createAssistantScheduleDraft(options: {
   mode: AssistantScheduleEditorMode;
-  schedule?: PublicAssistantSchedule;
+  schedule?: PublicAssistantScheduleDetail;
   activeProjectId?: string;
   firstProjectId?: string;
   appTimeZone?: string;
@@ -101,7 +113,8 @@ export function createAssistantScheduleDraft(options: {
       ? [...trigger.daysOfWeek]
       : [1],
     misfirePolicy: schedule?.misfirePolicy ?? "skip",
-    specialistRoles: ["researcher"],
+    specialistRoles: initialSpecialistRoles(schedule),
+    rebindComposition: false,
   };
 }
 
@@ -130,7 +143,10 @@ export function validateAssistantScheduleDraft(
   }
 
   Object.assign(errors, validateAssistantScheduleTriggerDraft(draft));
-  if (mode === "create" && draft.specialistRoles.length === 0) {
+  if (
+    (mode === "create" || draft.rebindComposition) &&
+    draft.specialistRoles.length === 0
+  ) {
     errors.specialistRoles = "전문 Agent 역할을 하나 이상 선택하세요.";
   }
   return errors;
@@ -257,7 +273,15 @@ export function assistantScheduleSubmissionFields(
     trigger: assistantScheduleDraftTrigger(draft),
     misfirePolicy: draft.misfirePolicy,
     ...(mode === "create"
-      ? { specialistRoles: [...draft.specialistRoles].sort() }
+      ? { specialistRoles: canonicalSpecialistRoles(draft.specialistRoles) }
+      : {}),
+    ...(mode === "edit" && draft.rebindComposition
+      ? {
+          bindingUpdate: {
+            mode: "refresh" as const,
+            specialistRoles: canonicalSpecialistRoles(draft.specialistRoles),
+          },
+        }
       : {}),
   };
 }
@@ -271,8 +295,34 @@ export function assistantScheduleDraftFingerprint(
     instruction: draft.instruction,
     timeZone: draft.timeZone.trim(),
     daysOfWeek: [...draft.daysOfWeek].sort((left, right) => left - right),
-    specialistRoles: [...draft.specialistRoles].sort(),
+    specialistRoles: canonicalSpecialistRoles(draft.specialistRoles),
   });
+}
+
+function initialSpecialistRoles(
+  schedule: PublicAssistantScheduleDetail | undefined,
+): AssistantScheduleSpecialistRole[] {
+  if (
+    schedule?.compositionSummaryStatus !== "available" ||
+    !schedule.compositionSummary
+  ) return ["researcher"];
+
+  const roles = schedule.compositionSummary.assignments.flatMap(
+    ({ role }) => isSpecialistRole(role) ? [role] : [],
+  );
+  return roles.length > 0 ? canonicalSpecialistRoles(roles) : ["researcher"];
+}
+
+function canonicalSpecialistRoles(
+  roles: AssistantScheduleSpecialistRole[],
+) {
+  return SPECIALIST_ROLE_ORDER.filter((role) => roles.includes(role));
+}
+
+function isSpecialistRole(
+  role: string,
+): role is AssistantScheduleSpecialistRole {
+  return SPECIALIST_ROLE_ORDER.some((candidate) => candidate === role);
 }
 
 export function assistantScheduleInstructionBytes(instruction: string) {

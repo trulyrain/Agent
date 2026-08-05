@@ -194,6 +194,15 @@ export function AssistantScheduleEditorDialog({
     });
   }
 
+  function toggleCompositionRebind() {
+    update(draft.rebindComposition
+      ? {
+          rebindComposition: false,
+          specialistRoles: initialDraft.specialistRoles,
+        }
+      : { rebindComposition: true });
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (saving || conflicted) return;
@@ -679,14 +688,81 @@ export function AssistantScheduleEditorDialog({
                 {errors.specialistRoles && <small id={`${domId}-schedule-specialistRoles-error`} className="field-error">{errors.specialistRoles}</small>}
               </>
             ) : (
-              <div className="schedule-editor-locked">
-                <LockKeyhole aria-hidden="true" size={18} />
-                <div>
-                  <strong>저장된 실행 구성을 유지합니다</strong>
-                  <small>저장된 구성은 자동 대체되지 않습니다. 구성 재고정은 별도 검증 흐름이 준비된 뒤 제공합니다.</small>
-                  {schedule && <EditorCompositionSummary schedule={schedule} />}
+              <>
+                <div className="schedule-editor-locked">
+                  <LockKeyhole aria-hidden="true" size={18} />
+                  <div>
+                    <strong>{draft.rebindComposition
+                      ? "새 실행 구성을 선택하고 있습니다"
+                      : "저장된 실행 구성을 유지합니다"}</strong>
+                    <small>{draft.rebindComposition
+                      ? "저장하기 전까지 기존 고정 구성은 변경되지 않습니다."
+                      : "일정이나 지시를 수정해도 Agent와 모델 구성은 자동으로 바뀌지 않습니다."}</small>
+                    {schedule && <EditorCompositionSummary schedule={schedule} />}
+                    <button
+                      type="button"
+                      className="schedule-rebind-toggle"
+                      aria-pressed={draft.rebindComposition}
+                      aria-label="새 구성으로 다시 고정"
+                      aria-describedby={draft.rebindComposition
+                        ? `${domId}-schedule-rebind-warning`
+                        : undefined}
+                      onClick={toggleCompositionRebind}
+                      disabled={saving || conflicted}
+                    >
+                      {draft.rebindComposition
+                        ? "구성 재고정 선택됨 · 다시 눌러 해제"
+                        : "새 구성으로 다시 고정"}
+                    </button>
+                  </div>
                 </div>
-              </div>
+                {draft.rebindComposition && (
+                  <div
+                    id={`${domId}-schedule-rebind-panel`}
+                    className="schedule-rebind-panel"
+                  >
+                    <div
+                      id={`${domId}-schedule-rebind-warning`}
+                      className="schedule-rebind-warning"
+                      role="note"
+                    >
+                      <AlertTriangle aria-hidden="true" size={17} />
+                      <p>
+                        <strong>저장하면 현재 구성을 교체합니다</strong>
+                        <span>현재 등록·평가 완료된 Agent와 모델 revision으로 다시 고정합니다. 기존 예약 실행 이력은 유지됩니다.</span>
+                      </p>
+                    </div>
+                    <p>새 구성에 포함할 전문 Agent 역할을 선택하세요. Main과 품질 점검 Agent는 서버가 함께 고정합니다.</p>
+                    <div
+                      id={`${domId}-schedule-specialistRoles`}
+                      className="schedule-role-options"
+                      role="group"
+                      aria-label="재고정할 전문 Agent 역할"
+                      aria-describedby={errors.specialistRoles
+                        ? `${domId}-schedule-specialistRoles-error`
+                        : undefined}
+                      tabIndex={-1}
+                    >
+                      {specialistRoles.map((role) => (
+                        <label key={role.id}>
+                          <input
+                            type="checkbox"
+                            checked={draft.specialistRoles.includes(role.id)}
+                            onChange={() => toggleRole(role.id)}
+                          />
+                          <span><strong>{role.label}</strong><small>{role.description}</small></span>
+                        </label>
+                      ))}
+                    </div>
+                    {errors.specialistRoles && (
+                      <small
+                        id={`${domId}-schedule-specialistRoles-error`}
+                        className="field-error"
+                      >{errors.specialistRoles}</small>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </fieldset>
         </div>
@@ -703,11 +779,18 @@ export function AssistantScheduleEditorDialog({
               type="submit"
               className="primary"
               disabled={saving || conflicted || !dirty}
+              aria-describedby={draft.rebindComposition
+                ? `${domId}-schedule-rebind-warning`
+                : undefined}
             >
               {saving && <LoaderCircle aria-hidden="true" className="spin" size={14} />}
               {saving
                 ? "저장 중…"
-                : mode === "create" ? "일시정지 상태로 저장" : "변경사항 저장"}
+                : mode === "create"
+                  ? "일시정지 상태로 저장"
+                  : draft.rebindComposition
+                    ? "변경 및 구성 재고정"
+                    : "변경사항 저장"}
             </button>
           </div>
         </footer>

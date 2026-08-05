@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { PublicAssistantSchedule } from "@/server/assistant-schedules/public";
+import type { PublicAssistantScheduleDetail } from "@/server/assistant-schedules/public";
 import {
+  assistantScheduleDraftFingerprint,
   assistantScheduleDraftTrigger,
   assistantSchedulePreviewFields,
   assistantScheduleTriggerFingerprint,
@@ -11,6 +12,7 @@ import {
   parseAssistantSchedulePreviewResponse,
   validateAssistantScheduleDraft,
   validateAssistantScheduleTriggerDraft,
+  type AssistantScheduleDraft,
 } from "./assistant-schedule-editor";
 
 describe("assistant schedule editor", () => {
@@ -82,6 +84,8 @@ describe("assistant schedule editor", () => {
   it("keeps edit composition and instruction when no replacement is entered", () => {
     const schedule = fixture();
     const draft = createAssistantScheduleDraft({ mode: "edit", schedule });
+    expect(draft.specialistRoles).toEqual(["researcher", "coder"]);
+    expect(draft.rebindComposition).toBe(false);
     const input = assistantScheduleSubmissionFields(
       draft,
       "edit",
@@ -97,6 +101,53 @@ describe("assistant schedule editor", () => {
     expect(input).not.toHaveProperty("specialistRoles");
     expect(input).not.toHaveProperty("projectId");
     expect(input).not.toHaveProperty("threadId");
+    expect(input).not.toHaveProperty("bindingUpdate");
+  });
+
+  it("refreshes the frozen composition only after explicit opt-in and canonicalizes roles", () => {
+    const schedule = fixture();
+    const initialDraft = createAssistantScheduleDraft({ mode: "edit", schedule });
+    const refreshDraft: AssistantScheduleDraft = {
+      ...initialDraft,
+      rebindComposition: true,
+      specialistRoles: ["analyst", "researcher", "coder"],
+    };
+
+    expect(assistantScheduleDraftFingerprint(initialDraft)).not.toBe(
+      assistantScheduleDraftFingerprint(refreshDraft),
+    );
+    expect(validateAssistantScheduleDraft(refreshDraft, "edit")).toEqual({});
+    expect(assistantScheduleSubmissionFields(
+      refreshDraft,
+      "edit",
+      { operationId: "operation-rebind" },
+      schedule.version,
+    )).toMatchObject({
+      expectedVersion: schedule.version,
+      bindingUpdate: {
+        mode: "refresh",
+        specialistRoles: ["researcher", "coder", "analyst"],
+      },
+    });
+  });
+
+  it("requires a specialist role for explicit rebind and falls back safely without a summary", () => {
+    const legacySchedule = {
+      ...fixture(),
+      compositionSummaryStatus: "legacy" as const,
+    };
+    const draft = createAssistantScheduleDraft({
+      mode: "edit",
+      schedule: legacySchedule,
+    });
+    expect(draft.specialistRoles).toEqual(["researcher"]);
+    expect(validateAssistantScheduleDraft({
+      ...draft,
+      rebindComposition: true,
+      specialistRoles: [],
+    }, "edit")).toMatchObject({
+      specialistRoles: "전문 Agent 역할을 하나 이상 선택하세요.",
+    });
   });
 
   it("validates and serializes only the trigger for save-before preview", () => {
@@ -200,7 +251,7 @@ describe("assistant schedule editor", () => {
   });
 });
 
-function fixture(): PublicAssistantSchedule {
+function fixture(): PublicAssistantScheduleDetail {
   return {
     schemaVersion: 1,
     scheduleId: "schedule:research",
@@ -220,6 +271,58 @@ function fixture(): PublicAssistantSchedule {
     misfirePolicy: "skip",
     overlapPolicy: "skip",
     compositionStatus: "captured",
+    compositionSummaryStatus: "available",
+    compositionSummary: {
+      schemaVersion: 1,
+      capturedAt: "2026-08-01T00:00:00.000Z",
+      routingPolicy: "balanced",
+      assignments: [
+        {
+          role: "main",
+          agentDisplayName: "Ari",
+          agentDefinitionRevision: 4,
+          ownerKind: "provider",
+          ownerDisplayName: "Codex",
+          ownerRevision: 3,
+          modelDisplayName: "GPT-5.6 Terra",
+          modelProfileRevision: 7,
+          reasoningEffort: "medium",
+        },
+        {
+          role: "coder",
+          agentDisplayName: "Code Agent",
+          agentDefinitionRevision: 2,
+          ownerKind: "runtime",
+          ownerDisplayName: "Codex CLI",
+          ownerRevision: 5,
+          modelDisplayName: "GPT-5.6 Sol",
+          modelProfileRevision: 8,
+          reasoningEffort: "high",
+        },
+        {
+          role: "researcher",
+          agentDisplayName: "Research Agent",
+          agentDefinitionRevision: 2,
+          ownerKind: "provider",
+          ownerDisplayName: "Local LLM",
+          ownerRevision: 6,
+          modelDisplayName: "Research Model",
+          modelProfileRevision: 9,
+          reasoningEffort: "medium",
+        },
+        {
+          role: "verifier",
+          agentDisplayName: "Verifier",
+          agentDefinitionRevision: 3,
+          ownerKind: "provider",
+          ownerDisplayName: "Codex",
+          ownerRevision: 3,
+          modelDisplayName: "GPT-5.6 Terra",
+          modelProfileRevision: 7,
+          reasoningEffort: "high",
+        },
+      ],
+    },
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-08-05T00:00:00.000Z",
   };

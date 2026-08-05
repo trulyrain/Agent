@@ -257,6 +257,101 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     );
     expect(JSON.stringify(host.updateAssistantSchedule.mock.calls[0]![0]))
       .not.toContain(replacement);
+    const responseText = JSON.stringify(await response.json());
+    expect(responseText).not.toContain(replacement);
+    expect(responseText).not.toContain("provider:private");
+    expect(responseText).not.toContain("private-blob");
+    expect(responseText).not.toContain("private-hash");
+  });
+
+  it("refreshes composition alone without staging and keeps the response compact", async () => {
+    const response = await updateSchedule(jsonRequest(
+      `/api/assistant/schedules/${scheduleId}`,
+      "PATCH",
+      {
+        operationId,
+        expectedVersion: 1,
+        bindingUpdate: {
+          mode: "refresh",
+          specialistRoles: ["analyst", "researcher"],
+        },
+      },
+    ), context());
+
+    expect(response.status).toBe(200);
+    expect(binding.captureCombined).toHaveBeenCalledWith({
+      operationId,
+      projectId,
+      threadId,
+      specialistRoles: ["researcher", "analyst"],
+    });
+    expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
+    expect(host.updateAssistantSchedule).toHaveBeenCalledWith(
+      expect.objectContaining({
+        composition: frozenComposition(),
+        scopeCommitment: frozenScopeCommitment(),
+      }),
+    );
+    expect(host.updateAssistantSchedule.mock.calls[0]![0])
+      .not.toHaveProperty("request");
+    expect(host.updateAssistantSchedule.mock.calls[0]![0])
+      .not.toHaveProperty("requestStageId");
+    const responseText = JSON.stringify(await response.json());
+    expect(responseText).not.toContain("provider:private");
+    expect(responseText).not.toContain("private-blob");
+    expect(responseText).not.toContain("private-hash");
+  });
+
+  it("rejects active refresh before capture, staging or update", async () => {
+    host.getAssistantSchedule.mockResolvedValueOnce({
+      schedule: schedule({ version: 1, state: "active" }),
+    });
+
+    const response = await updateSchedule(jsonRequest(
+      `/api/assistant/schedules/${scheduleId}`,
+      "PATCH",
+      {
+        operationId,
+        expectedVersion: 1,
+        bindingUpdate: {
+          mode: "refresh",
+          specialistRoles: ["researcher"],
+        },
+      },
+    ), context());
+
+    expect(response.status).toBe(409);
+    expect(host.replayAssistantScheduleMutation).toHaveBeenCalledTimes(2);
+    expect(binding.captureCombined).not.toHaveBeenCalled();
+    expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
+    expect(host.updateAssistantSchedule).not.toHaveBeenCalled();
+  });
+
+  it("does not stage replacement text when refreshed binding capture fails", async () => {
+    const replacement = "capture 실패 시 저장되지 않을 원문";
+    binding.captureCombined.mockRejectedValueOnce(
+      new StoreConflictError("예약 업무 Agent 구성을 고정할 수 없습니다."),
+    );
+
+    const response = await updateSchedule(jsonRequest(
+      `/api/assistant/schedules/${scheduleId}`,
+      "PATCH",
+      {
+        operationId,
+        expectedVersion: 1,
+        instruction: replacement,
+        bindingUpdate: {
+          mode: "refresh",
+          specialistRoles: ["researcher"],
+        },
+      },
+    ), context());
+
+    expect(response.status).toBe(409);
+    expect(binding.captureCombined).toHaveBeenCalledOnce();
+    expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
+    expect(host.updateAssistantSchedule).not.toHaveBeenCalled();
+    expect(JSON.stringify(await response.json())).not.toContain(replacement);
   });
 
   it("replays an update before Registry capture and rejects a stale miss before staging", async () => {

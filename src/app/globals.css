@@ -3220,6 +3220,17 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .schedule-editor-locked > div { min-width: 0; display: grid; gap: 3px; }
 .schedule-editor-locked strong { font-size: 11.5px; }
 .schedule-editor-locked small { color: var(--muted); font-size: 10px; line-height: 1.45; }
+.schedule-rebind-toggle { justify-self: start; min-height: 34px; margin-top: 7px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text); padding: 0 10px; cursor: pointer; font-size: 10.5px; font-weight: 700; }
+.schedule-rebind-toggle:hover:not(:disabled) { border-color: color-mix(in srgb, var(--purple) 48%, var(--line-strong)); background: color-mix(in srgb, var(--purple-soft) 42%, var(--surface)); }
+.schedule-rebind-toggle:focus-visible { outline: 2px solid color-mix(in srgb, var(--purple) 62%, transparent); outline-offset: 2px; }
+.schedule-rebind-toggle[aria-pressed="true"] { border-color: var(--purple); background: var(--purple-soft); color: var(--purple); }
+.schedule-rebind-toggle:disabled { cursor: not-allowed; opacity: .55; }
+.schedule-rebind-panel { min-width: 0; display: grid; gap: 10px; margin-top: 9px; padding: 11px; border: 1px solid color-mix(in srgb, var(--orange) 42%, var(--line)); border-radius: 9px; background: color-mix(in srgb, var(--orange-soft) 34%, var(--surface)); }
+.schedule-rebind-panel > p { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.schedule-rebind-warning { min-width: 0; display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: start; gap: 7px; color: var(--orange); }
+.schedule-rebind-warning > p { min-width: 0; display: grid; gap: 2px; margin: 0; }
+.schedule-rebind-warning strong { color: var(--text); font-size: 11.5px; }
+.schedule-rebind-warning span { color: var(--muted); font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .schedule-editor-composition { min-width: 0; margin-top: 8px; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .schedule-editor-composition > p { min-width: 0; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; margin: 0; padding: 7px 9px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 9.5px; line-height: 1.4; }
 .schedule-editor-composition .schedule-composition-list > li { grid-template-columns: minmax(70px, .25fr) minmax(0, 1fr); padding: 8px 9px; }
@@ -3294,6 +3305,7 @@ html, body { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
   .schedule-editor-header small { max-width: 235px; }
   .schedule-editor-section { padding: 12px; }
   .schedule-editor-locked { grid-template-columns: 22px minmax(0, 1fr); padding: 9px; }
+  .schedule-rebind-toggle { min-height: 44px; }
   .schedule-composition-status { max-width: 48%; }
   .schedule-editor-footer { align-items: stretch; flex-direction: column; }
   .schedule-editor-footer > div { display: grid; grid-template-columns: .75fr 1.25fr; }

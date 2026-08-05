@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -222,8 +222,9 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   1개 이상의 package/Agent/Provider/model/runtime/reasoning/permission revision을 고정하고
   policy snapshot hash를 재검증한다. 새 Schedule은 항상 `paused`로 생성한다.
 - 수정은 `paused`에서만 가능하다. instruction을 새로 입력하지 않으면 기존
-  write-only request와 frozen composition을 읽거나 교체하지 않는다. 지시를 교체하는
-  요청은 서버가 새 원문을 staging하고 등록·평가된 구성만 재캡처한다.
+  write-only request를 읽거나 교체하지 않는다. 일반 수정과 지시 교체는 frozen composition을
+  유지하며, 사용자가 `bindingUpdate: refresh`와 전문 역할을 명시한 경우에만 서버가 현재
+  등록·평가된 구성을 재캡처한다. 재고정은 Schedule에 저장된 Project/Thread만 사용한다.
   활성화는 Thread와 완전한 frozen composition이 있어야 다음 미래 occurrence를 계산한다.
 - UI는 paused 상태의 수정/활성화(재개)/보관, active 상태의 일시정지,
   completed 상태의 보관만 노출한다. 확인·dirty-discard dialog는 focus trap/restore와
@@ -288,7 +289,6 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 
 ## 아직 활성화하지 않는 기능
 
-- 명시적 Agent/model 구성 재고정(rebind)
 - 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
@@ -482,6 +482,25 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
 - 상세 응답을 받기 전에는 목록 row로 수정·상태 전이를 실행하지 않는다. mutation 성공 뒤
   상세를 재조회하고, 긴 이름과 legacy/missing 상태를 desktop/768px/360px에서 검증했다.
   통합 Vitest 13 files / 141 tests와 Schedule Playwright 9 cases가 통과했다.
+
+## AC-10F-S5 명시적 구성 재고정 evidence
+
+- 수정 dialog는 저장된 frozen composition을 기본 유지한다. 사용자가 `새 구성으로 다시 고정`을
+  명시적으로 켠 경우에만 `bindingUpdate: { mode: "refresh", specialistRoles }`를 보내며,
+  역할 0개를 차단하고 기존 v2 요약의 전문 역할을 canonical 순서로 초기화한다. legacy/missing은
+  `researcher`로 안전하게 시작하되 자동 제출하지 않는다.
+- Web route는 exact replay와 paused/version preflight 뒤에만 Registry/package와 scope를
+  재캡처한다. composition-only refresh는 지시를 staging하지 않으며, active/stale/capture 실패는
+  staging과 Host update 전에 종료한다. retain/refresh와 역할 집합은 operation intent hash에 묶인다.
+- 성공 응답은 compact projection을 유지하고 상세 GET을 다시 읽어 새 캡처 시각과 안전한
+  Agent/owner/model/revision 요약을 표시한다. 내부 ID, package/policy, request blob/hash와 원문은
+  응답과 DOM에 노출하지 않는다. `409`에서는 이름·역할·재고정 선택 초안을 유지한다.
+- focused Vitest 3 files / 45 tests와 Schedule Playwright desktop/768px/360px 9 cases에서
+  기본 retain, 명시적 refresh payload,
+  authoritative detail refetch, 갱신 요약, CAS 충돌 초안 보존과 keyboard/axe 회귀를 검증했다.
+- 같은 최종 트리의 `npm run check`에서 secret scan, typecheck, Agent Host build, full lint,
+  Vitest 231 files / 1,635 tests(230 files·1,632 tests 통과, 1 file·3 tests skip), production build와
+  Host restart recovery(protocol v4/schema v9)가 통과했다.
 
 ## AC-10G-2 lifecycle fence evidence
 

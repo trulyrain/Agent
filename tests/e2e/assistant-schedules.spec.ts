@@ -278,7 +278,10 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
 
   await panel.getByRole("button", { name: "수정", exact: true }).click();
   editor = page.getByRole("dialog", { name: "예약 업무 수정" });
-  await expect(editor.getByText("저장된 구성은 자동 대체되지 않습니다.", { exact: false }))
+  await expect(editor.getByText(
+    "일정이나 지시를 수정해도 Agent와 모델 구성은 자동으로 바뀌지 않습니다.",
+    { exact: true },
+  ))
     .toBeVisible();
   await expect(editor.getByText("Ari Main Agent", { exact: false }).first()).toBeVisible();
   await expect(editor.getByLabel("Work 지시 교체")).toHaveValue("");
@@ -289,8 +292,58 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   expect(mock.requests.update[0]).toMatchObject({ expectedVersion: 1 });
   expect(mock.requests.update[0]).not.toHaveProperty("instruction");
   expect(mock.requests.update[0]).not.toHaveProperty("specialistRoles");
+  expect(mock.requests.update[0]).not.toHaveProperty("bindingUpdate");
   expect(mock.requests.update[0]).not.toHaveProperty("requestedAt");
   expect(mock.detailReads).toBeGreaterThanOrEqual(2);
+
+  const detailReadsBeforeRefresh = mock.detailReads;
+  await panel.getByRole("button", { name: "수정", exact: true }).click();
+  editor = page.getByRole("dialog", { name: "예약 업무 수정" });
+  const refreshBinding = editor.getByRole("button", {
+    name: "새 구성으로 다시 고정",
+    exact: true,
+  });
+  await expect(refreshBinding).toHaveAttribute("aria-pressed", "false");
+  await refreshBinding.press("Enter");
+  await expect(editor.getByRole("button", {
+    name: "새 구성으로 다시 고정",
+    exact: true,
+  })).toHaveAttribute("aria-pressed", "true");
+  await expect(refreshBinding).toHaveAttribute(
+    "aria-describedby",
+    /schedule-rebind-warning/u,
+  );
+  await refreshBinding.press("Enter");
+  await expect(refreshBinding).toHaveAttribute("aria-pressed", "false");
+  await expect(editor.getByRole("button", { name: "변경사항 저장" }))
+    .toBeDisabled();
+  await refreshBinding.press("Enter");
+  const researchRole = editor.getByRole("checkbox", { name: /Research/ });
+  await expect(researchRole).toBeChecked();
+  await researchRole.uncheck();
+  await editor.getByRole("button", { name: "변경 및 구성 재고정" }).click();
+  await expect(editor.getByText(
+    "전문 Agent 역할을 하나 이상 선택하세요.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(editor.getByRole("group", { name: "재고정할 전문 Agent 역할" }))
+    .toBeFocused();
+  await researchRole.check();
+  await editor.getByRole("button", { name: "변경 및 구성 재고정" }).click();
+  await expect(editor).toBeHidden();
+  expect(mock.requests.update).toHaveLength(2);
+  expect(mock.requests.update[1]).toMatchObject({
+    expectedVersion: 2,
+    bindingUpdate: {
+      mode: "refresh",
+      specialistRoles: ["researcher"],
+    },
+  });
+  await expect.poll(() => mock.detailReads).toBeGreaterThan(detailReadsBeforeRefresh);
+  await expect(panel.getByText("Refreshed Ari Main Agent", { exact: false }).first())
+    .toBeVisible();
+  await expect(panel.getByText("GPT-5.6-Sol", { exact: false }).first())
+    .toBeVisible();
 
   const activate = panel.getByRole("button", { name: "활성화", exact: true });
   await activate.click();
@@ -302,22 +355,32 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   await transition.getByRole("button", { name: "예약 업무 활성화", exact: true }).click();
   await expect(transition).toBeHidden();
   await expect(panel.getByRole("button", { name: "일시정지", exact: true })).toBeVisible();
-  expect(mock.requests.activate[0]).toMatchObject({ expectedVersion: 2 });
+  expect(mock.requests.activate[0]).toMatchObject({ expectedVersion: 3 });
   expect(mock.requests.activate[0]).not.toHaveProperty("requestedAt");
 
   await panel.getByRole("button", { name: "일시정지", exact: true }).click();
   transition = page.getByRole("dialog", { name: "예약 업무 일시정지" });
   await transition.getByRole("button", { name: "예약 업무 일시정지", exact: true }).click();
   await expect(panel.getByRole("button", { name: "활성화", exact: true })).toBeVisible();
-  expect(mock.requests.pause[0]).toMatchObject({ expectedVersion: 3 });
+  expect(mock.requests.pause[0]).toMatchObject({ expectedVersion: 4 });
 
   mock.conflictOnNextUpdate = true;
   await panel.getByRole("button", { name: "수정", exact: true }).click();
   editor = page.getByRole("dialog", { name: "예약 업무 수정" });
   await editor.getByLabel("이름").fill("충돌한 로컬 초안");
-  await editor.getByRole("button", { name: "변경사항 저장" }).click();
+  await editor.getByRole("button", { name: "새 구성으로 다시 고정" }).click();
+  await editor.getByRole("button", { name: "변경 및 구성 재고정" }).click();
   await expect(editor.getByRole("alert")).toContainText("변경 충돌");
   await expect(editor.getByLabel("이름")).toHaveValue("충돌한 로컬 초안");
+  await expect(editor.getByRole("button", { name: "새 구성으로 다시 고정" }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(mock.requests.update[2]).toMatchObject({
+    expectedVersion: 5,
+    bindingUpdate: {
+      mode: "refresh",
+      specialistRoles: ["researcher"],
+    },
+  });
   await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
   await page.getByRole("dialog", { name: "예약 업무 변경 취소" })
     .getByRole("button", { name: "변경 버리기" }).click();
@@ -467,6 +530,7 @@ async function mockScheduleMutationApi(
     detailReads: 0,
   };
   let schedule: ReturnType<typeof mutationSchedule> | undefined;
+  let refreshedComposition = false;
 
   await page.route(/\/api\/bootstrap(?:\?.*)?$/u, async (route) => {
     const response = await route.fetch();
@@ -516,7 +580,13 @@ async function mockScheduleMutationApi(
     if (method === "GET") {
       control.detailReads += 1;
       await respond(schedule ? 200 : 404, schedule
-        ? { schedule: scheduleDetail(schedule) }
+        ? {
+            schedule: scheduleDetail(
+              schedule,
+              "available",
+              refreshedComposition ? "refreshed" : "initial",
+            ),
+          }
         : { error: "예약 업무를 찾을 수 없습니다." });
       return;
     }
@@ -534,6 +604,7 @@ async function mockScheduleMutationApi(
       const body = await json();
       requests.create.push(body);
       schedule = mutationSchedule(fixture, body);
+      refreshedComposition = false;
       await respond(200, { schedule });
       return;
     }
@@ -570,6 +641,13 @@ async function mockScheduleMutationApi(
         misfirePolicy: (body.misfirePolicy ?? schedule.misfirePolicy) as "skip" | "run-once",
         updatedAt: "2026-08-05T01:00:00.000Z",
       };
+      if (
+        typeof body.bindingUpdate === "object" &&
+        body.bindingUpdate !== null &&
+        (body.bindingUpdate as Record<string, unknown>).mode === "refresh"
+      ) {
+        refreshedComposition = true;
+      }
       await respond(200, { schedule });
       return;
     }
@@ -761,6 +839,7 @@ function transitionSchedule(project: ProjectRecord) {
 function scheduleDetail<T extends object>(
   schedule: T,
   status: "available" | "legacy" | "missing" = "available",
+  identity: "initial" | "refreshed" = "initial",
 ) {
   if (status !== "available") {
     return {
@@ -773,19 +852,29 @@ function scheduleDetail<T extends object>(
     compositionSummaryStatus: "available" as const,
     compositionSummary: {
       schemaVersion: 1 as const,
-      capturedAt: "2026-08-01T00:00:00.000Z",
-      routingPolicy: "balanced" as const,
+      capturedAt: identity === "refreshed"
+        ? "2026-08-05T01:00:00.000Z"
+        : "2026-08-01T00:00:00.000Z",
+      routingPolicy: identity === "refreshed"
+        ? "quality" as const
+        : "balanced" as const,
       assignments: [
         {
           role: "main",
-          agentDisplayName: "Ari Main Agent",
-          agentDefinitionRevision: 7,
+          agentDisplayName: identity === "refreshed"
+            ? "Refreshed Ari Main Agent"
+            : "Ari Main Agent",
+          agentDefinitionRevision: identity === "refreshed" ? 8 : 7,
           ownerKind: "runtime" as const,
           ownerDisplayName: "Codex CLI",
-          ownerRevision: 4,
-          modelDisplayName: "GPT-5.6-Terra",
-          modelProfileRevision: 3,
-          reasoningEffort: "medium" as const,
+          ownerRevision: identity === "refreshed" ? 5 : 4,
+          modelDisplayName: identity === "refreshed"
+            ? "GPT-5.6-Sol"
+            : "GPT-5.6-Terra",
+          modelProfileRevision: identity === "refreshed" ? 4 : 3,
+          reasoningEffort: identity === "refreshed"
+            ? "high" as const
+            : "medium" as const,
         },
         {
           role: "researcher",

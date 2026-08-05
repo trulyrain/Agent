@@ -123,6 +123,37 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
     expect(preserved).not.toBe(replaced);
   });
 
+  it("binds update intent to explicit refresh mode and canonical specialist roles", () => {
+    const parseIntent = (bindingUpdate: unknown) => {
+      const parsed = assistantScheduleUpdateWebSchema.parse({
+        operationId,
+        expectedVersion: 3,
+        displayName: "새 이름",
+        bindingUpdate,
+      });
+      const { instruction: _instruction, ...intent } = parsed;
+      return assistantScheduleUpdateIntentHash("schedule:test", intent);
+    };
+
+    const retained = parseIntent({ mode: "retain" });
+    const refreshed = parseIntent({
+      mode: "refresh",
+      specialistRoles: ["analyst", "researcher"],
+    });
+    const sameCanonicalRefresh = parseIntent({
+      mode: "refresh",
+      specialistRoles: ["researcher", "analyst"],
+    });
+    const differentRoles = parseIntent({
+      mode: "refresh",
+      specialistRoles: ["coder"],
+    });
+
+    expect(retained).not.toBe(refreshed);
+    expect(refreshed).toBe(sameCanonicalRefresh);
+    expect(refreshed).not.toBe(differentRoles);
+  });
+
   it("captures exact evaluated Registry/package bindings without browser IDs", async () => {
     const resolve = vi.fn(async (role: Role) => selection(role));
     const frozenRegistry = registrySnapshot();

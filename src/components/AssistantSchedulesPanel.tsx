@@ -461,7 +461,9 @@ export function AssistantSchedulesPanel({
     acceptAuthoritativeSchedule(
       result.schedule,
       editing
-        ? "예약 업무 변경사항을 저장했습니다. 일정은 일시정지 상태를 유지합니다."
+        ? input.bindingUpdate?.mode === "refresh"
+          ? "예약 업무와 현재 Agent·모델 구성을 다시 고정했습니다. 기존 실행 이력은 유지됩니다."
+          : "예약 업무 변경사항을 저장했습니다. 저장된 Agent·모델 구성과 일시정지 상태를 유지합니다."
         : "예약 업무를 일시정지 상태로 저장했습니다. 활성화 전까지 실행되지 않습니다.",
     );
     setEditor(undefined);
