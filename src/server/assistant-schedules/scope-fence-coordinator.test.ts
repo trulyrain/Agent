@@ -434,6 +434,125 @@ describe("AC-10G-2 server-only Schedule scope fence coordinator", () => {
     expect(serialized).not.toContain("old-private-root");
   });
 
+  it("aborts an exact replayed preparation before rethrowing an async target planning failure", async () => {
+    const state = storeData();
+    const store = fakeStore(state);
+    const host = new FakeScopeHost();
+    const sourceProject = structuredClone(state.projects[0]!);
+    const replacement = workspace(
+      "workspace:replacement",
+      "E:\\new-private-root",
+    );
+    const input = {
+      operationId: OPERATION_ID,
+      requestIntentHash: REQUEST_INTENT,
+      projectId: PROJECT_ID,
+      expectedUpdatedAt: NOW,
+      planTarget: ({ project }: { project: Project }) => ({
+        project,
+        workspaceBindings: [replacement],
+      }),
+      mutate: async () => {
+        state.projects[0] = {
+          ...state.projects[0]!,
+          description: "unexpected third state",
+          updatedAt: NEXT,
+        };
+        throw new Error("Store response is ambiguous");
+      },
+      resultFromTarget: ({ project }: { project: Project | null }) => project,
+    };
+
+    await expect(coordinateWorkspaceAssistantScheduleScopeMutation(
+      input,
+      { store, host },
+    )).rejects.toMatchObject({
+      code: "ambiguous_store_state",
+      status: 503,
+    });
+    expect(host.operation?.resolution).toBe("preparing");
+    state.projects[0] = sourceProject;
+
+    const planningError = new Error("The server target is unavailable.");
+    const retryMutation = vi.fn(async () => undefined);
+    await expect(coordinateWorkspaceAssistantScheduleScopeMutation({
+      ...input,
+      planTarget: async () => {
+        throw planningError;
+      },
+      mutate: retryMutation,
+    }, { store, host })).rejects.toBe(planningError);
+
+    expect(retryMutation).not.toHaveBeenCalled();
+    expect(host.abort).toHaveBeenCalledTimes(1);
+    expect(host.operation).toMatchObject({
+      resolution: "aborted",
+      resultingScope: {
+        state: "active",
+        eligibilityHash: projectAssistantScheduleEligibility(
+          sourceProject,
+          [],
+        ).eligibilityHash,
+      },
+    });
+  });
+
+  it("keeps an exact replayed preparation fenced when aborting a failed async target plan is unavailable", async () => {
+    const state = storeData();
+    const store = fakeStore(state);
+    const host = new FakeScopeHost();
+    const sourceProject = structuredClone(state.projects[0]!);
+    const replacement = workspace(
+      "workspace:replacement",
+      "E:\\new-private-root",
+    );
+    const input = {
+      operationId: OPERATION_ID,
+      requestIntentHash: REQUEST_INTENT,
+      projectId: PROJECT_ID,
+      expectedUpdatedAt: NOW,
+      planTarget: ({ project }: { project: Project }) => ({
+        project,
+        workspaceBindings: [replacement],
+      }),
+      mutate: async () => {
+        state.projects[0] = {
+          ...state.projects[0]!,
+          description: "unexpected third state",
+          updatedAt: NEXT,
+        };
+        throw new Error("Store response is ambiguous");
+      },
+      resultFromTarget: ({ project }: { project: Project | null }) => project,
+    };
+
+    await expect(coordinateWorkspaceAssistantScheduleScopeMutation(
+      input,
+      { store, host },
+    )).rejects.toMatchObject({
+      code: "ambiguous_store_state",
+      status: 503,
+    });
+    state.projects[0] = sourceProject;
+    host.abort.mockRejectedValue(new Error("Host abort unavailable"));
+
+    const retryMutation = vi.fn(async () => undefined);
+    await expect(coordinateWorkspaceAssistantScheduleScopeMutation({
+      ...input,
+      planTarget: async () => {
+        throw new Error("The server target is unavailable.");
+      },
+      mutate: retryMutation,
+    }, { store, host })).rejects.toMatchObject({
+      code: "host_reconciliation_required",
+      status: 503,
+    });
+
+    expect(retryMutation).not.toHaveBeenCalled();
+    expect(host.abort).toHaveBeenCalledTimes(2);
+    expect(host.operation?.resolution).toBe("preparing");
+  });
+
   it("recovers exact source and target states but leaves a third state pending", async () => {
     const state = storeData({ includeTargetProject: true });
     const host = new FakeScopeHost();

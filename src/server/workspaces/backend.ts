@@ -6,7 +6,12 @@ import { inspect } from "node:util";
 
 import type { WorkspaceBinding } from "@/core/registry";
 import type { AriJsonStore } from "../store";
-import { StoreConflictError, StoreNotFoundError, StoreValidationError } from "../store";
+import {
+  StoreConflictError,
+  StoreNotFoundError,
+  StoreValidationError,
+  workspaceBindingIdForOperation,
+} from "../store";
 
 const TEXT_PREVIEW_LIMIT = 1024 * 1024;
 const BINARY_PREVIEW_LIMIT = 10 * 1024 * 1024;
@@ -70,7 +75,7 @@ export interface WorkspaceFileMetadata {
 
 export class WorkspaceHttpError extends Error {
   constructor(
-    readonly status: 403 | 413 | 415,
+    readonly status: 403 | 413 | 415 | 503,
     message: string,
   ) {
     super(message);
@@ -147,6 +152,24 @@ export interface WorkspaceBackend {
     linkedRoot?: string;
     replace?: boolean;
   }): Promise<PublicWorkspaceBinding>;
+  prepareProjectBinding(input: {
+    operationId: string;
+    projectId: string;
+    kind: "managed" | "linked-folder";
+    linkedRoot?: string;
+    replace?: boolean;
+  }): Promise<PreparedProjectWorkspaceBinding>;
+  findPreparedProjectBinding(input: {
+    operationId: string;
+    projectId: string;
+    kind: "managed" | "linked-folder";
+    replace?: boolean;
+  }): Promise<PreparedProjectWorkspaceBinding | undefined>;
+  commitPreparedProjectBinding(input: {
+    operationId: string;
+    expectedProjectUpdatedAt: string;
+    prepared: PreparedProjectWorkspaceBinding;
+  }): Promise<PublicWorkspaceBinding>;
   tree(workspaceId: string, relativePath: string, cursor?: number): Promise<{ entries: WorkspaceTreeEntry[]; nextCursor?: number }>;
   metadata(workspaceId: string, relativePath: string): Promise<WorkspaceFileMetadata>;
   textContent(workspaceId: string, relativePath: string): Promise<{ metadata: WorkspaceFileMetadata; content: string }>;
@@ -156,6 +179,12 @@ export interface WorkspaceBackend {
   >;
   download(workspaceId: string, relativePath: string): Promise<{ metadata: WorkspaceFileMetadata; bytes: Uint8Array }>;
   search(workspaceId: string, query: string, relativePath: string): Promise<Array<{ path: string; name: string; previewKind: PreviewKind; snippet?: string }>>;
+}
+
+/** Server-only binding material; callers must never return `binding.rootPath`. */
+export interface PreparedProjectWorkspaceBinding {
+  binding: WorkspaceBinding;
+  replace: boolean;
 }
 
 export class LocalWorkspaceBackend implements WorkspaceBackend {
@@ -193,33 +222,125 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
     linkedRoot?: string;
     replace?: boolean;
   }): Promise<PublicWorkspaceBinding> {
+    const binding = await this.buildProjectBinding(
+      input,
+      `workspace:${randomUUID()}`,
+    );
+    return toPublicWorkspaceBinding(
+      await this.store.bindProjectWorkspace({
+        binding,
+        replace: input.replace ?? false,
+      }),
+    );
+  }
+
+  async prepareProjectBinding(input: {
+    operationId: string;
+    projectId: string;
+    kind: "managed" | "linked-folder";
+    linkedRoot?: string;
+    replace?: boolean;
+  }): Promise<PreparedProjectWorkspaceBinding> {
+    return {
+      binding: await this.buildProjectBinding(
+        input,
+        workspaceBindingIdForOperation(input.operationId),
+      ),
+      replace: input.replace ?? false,
+    };
+  }
+
+  async findPreparedProjectBinding(input: {
+    operationId: string;
+    projectId: string;
+    kind: "managed" | "linked-folder";
+    replace?: boolean;
+  }): Promise<PreparedProjectWorkspaceBinding | undefined> {
+    const id = workspaceBindingIdForOperation(input.operationId);
+    const binding = (await this.store.registrySnapshot()).workspaceBindings
+      .find((item) => item.id === id);
+    if (!binding) return undefined;
+    if (
+      binding.projectId !== input.projectId ||
+      binding.kind !== input.kind
+    ) {
+      throw new StoreConflictError(
+        "The workspace binding operation ID was already used for another mutation.",
+      );
+    }
+    return {
+      binding,
+      replace: input.replace ?? false,
+    };
+  }
+
+  async commitPreparedProjectBinding(input: {
+    operationId: string;
+    expectedProjectUpdatedAt: string;
+    prepared: PreparedProjectWorkspaceBinding;
+  }): Promise<PublicWorkspaceBinding> {
+    return toPublicWorkspaceBinding(
+      await this.store.bindProjectWorkspace({
+        binding: input.prepared.binding,
+        replace: input.prepared.replace,
+        cas: {
+          operationId: input.operationId,
+          expectedProjectUpdatedAt: input.expectedProjectUpdatedAt,
+        },
+      }),
+    );
+  }
+
+  private async buildProjectBinding(
+    input: {
+      projectId: string;
+      kind: "managed" | "linked-folder";
+      linkedRoot?: string;
+    },
+    bindingId: string,
+  ): Promise<WorkspaceBinding> {
     const now = new Date().toISOString();
     const project = await this.store.getProject(input.projectId);
     if (!project) throw new StoreNotFoundError("Project", input.projectId);
     let rootPath: string;
     let displayName: string;
     let access: WorkspaceBinding["access"];
-    if (input.kind === "managed") {
-      const workspaceRoot = await this.ensureManagedRoot();
-      const projectRoot = path.join(workspaceRoot, "projects", input.projectId);
-      await Promise.all([
-        mkdir(path.join(projectRoot, "files"), { recursive: true }),
-        mkdir(path.join(projectRoot, "artifacts"), { recursive: true }),
-        mkdir(path.join(projectRoot, "runs"), { recursive: true }),
-        mkdir(path.join(projectRoot, "worktrees"), { recursive: true }),
-      ]);
-      rootPath = await realpath(projectRoot);
-      assertInside(workspaceRoot, rootPath);
-      displayName = "Managed workspace";
-      access = "write";
-    } else {
-      rootPath = await validateLinkedRoot(input.linkedRoot);
-      displayName = path.basename(rootPath) || "Linked folder";
-      access = "read";
+    try {
+      if (input.kind === "managed") {
+        const workspaceRoot = await this.ensureManagedRoot();
+        const projectRoot = path.join(workspaceRoot, "projects", input.projectId);
+        await Promise.all([
+          mkdir(path.join(projectRoot, "files"), { recursive: true }),
+          mkdir(path.join(projectRoot, "artifacts"), { recursive: true }),
+          mkdir(path.join(projectRoot, "runs"), { recursive: true }),
+          mkdir(path.join(projectRoot, "worktrees"), { recursive: true }),
+        ]);
+        rootPath = await realpath(projectRoot);
+        assertInside(workspaceRoot, rootPath);
+        displayName = "Managed workspace";
+        access = "write";
+      } else {
+        rootPath = await validateLinkedRoot(input.linkedRoot);
+        displayName = path.basename(rootPath) || "Linked folder";
+        access = "read";
+      }
+    } catch (error) {
+      if (
+        error instanceof StoreConflictError ||
+        error instanceof StoreNotFoundError ||
+        error instanceof StoreValidationError ||
+        error instanceof WorkspaceHttpError
+      ) {
+        throw error;
+      }
+      throw new WorkspaceHttpError(
+        503,
+        "The server workspace could not be prepared.",
+      );
     }
-    const binding: WorkspaceBinding = {
+    return {
       schemaVersion: 1,
-      id: `workspace:${randomUUID()}`,
+      id: bindingId,
       revision: 1,
       displayName,
       enabled: true,
@@ -232,9 +353,6 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
       createdAt: now,
       updatedAt: now,
     };
-    return toPublicWorkspaceBinding(
-      await this.store.bindProjectWorkspace({ binding, replace: input.replace ?? false }),
-    );
   }
 
   async tree(workspaceId: string, relativePath: string, cursor = 0) {
@@ -573,7 +691,13 @@ async function validateLinkedRoot(value?: string) {
   } catch {
     throw new StoreNotFoundError("Linked folder", "selected path");
   }
-  if (!(await stat(canonical)).isDirectory()) throw new StoreValidationError("The linked path must be a folder.");
+  let info;
+  try {
+    info = await stat(canonical);
+  } catch {
+    throw new StoreNotFoundError("Linked folder", "selected path");
+  }
+  if (!info.isDirectory()) throw new StoreValidationError("The linked path must be a folder.");
   return canonical;
 }
 

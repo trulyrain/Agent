@@ -5,7 +5,12 @@ import { inspect } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AriJsonStore, StoreConflictError, StoreValidationError } from "../store";
+import {
+  AriJsonStore,
+  StoreConflictError,
+  StoreValidationError,
+  workspaceBindingIdForOperation,
+} from "../store";
 import { LocalWorkspaceBackend, WorkspaceHttpError, validateRelativePath } from "./backend";
 
 const temporaryDirectories: string[] = [];
@@ -44,6 +49,99 @@ describe("LocalWorkspaceBackend", () => {
       "runs",
       "worktrees",
     ]);
+  });
+
+  it("prepares a workspace without Store mutation and commits it with strict Project CAS", async () => {
+    const { backend, project, store } = await fixture();
+    const operationId = "11111111-1111-4111-8111-111111111111";
+    const prepared = await backend.prepareProjectBinding({
+      operationId,
+      projectId: project.id,
+      kind: "managed",
+    });
+
+    expect(await backend.list(project.id)).toEqual([]);
+    expect(prepared.binding.id).toBe(
+      workspaceBindingIdForOperation(operationId),
+    );
+    const committed = await backend.commitPreparedProjectBinding({
+      operationId,
+      expectedProjectUpdatedAt: project.updatedAt,
+      prepared,
+    });
+    expect(committed).not.toHaveProperty("rootPath");
+    expect(committed.id).toBe(prepared.binding.id);
+
+    const replayPrepared = await backend.prepareProjectBinding({
+      operationId,
+      projectId: project.id,
+      kind: "managed",
+    });
+    await expect(backend.commitPreparedProjectBinding({
+      operationId,
+      expectedProjectUpdatedAt: project.updatedAt,
+      prepared: replayPrepared,
+    })).resolves.toEqual(committed);
+
+    const changed = await store.getProject(project.id);
+    expect(changed?.updatedAt).not.toBe(project.updatedAt);
+  });
+
+  it("redacts a managed workspace filesystem failure", async () => {
+    const { project, store } = await fixture();
+    const parent = await temporaryDirectory("workspace-blocked-root");
+    const blockedRoot = path.join(parent, "root-is-a-file");
+    await writeFile(blockedRoot, "blocked", "utf8");
+    const backend = new LocalWorkspaceBackend(store, {
+      workspaceRoot: blockedRoot,
+    });
+
+    let failure: unknown;
+    try {
+      await backend.prepareProjectBinding({
+        operationId: "22222222-2222-4222-8222-222222222222",
+        projectId: project.id,
+        kind: "managed",
+      });
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(failure).toBeInstanceOf(WorkspaceHttpError);
+    expect(failure).toMatchObject({
+      status: 503,
+      message: "The server workspace could not be prepared.",
+    });
+    expect(String(failure)).not.toContain(blockedRoot);
+    expect(await backend.list(project.id)).toEqual([]);
+  });
+
+  it("recovers a committed operation binding without revalidating a missing linked folder", async () => {
+    const { backend, linked, project } = await fixture();
+    const operationId = "33333333-3333-4333-8333-333333333333";
+    const prepared = await backend.prepareProjectBinding({
+      operationId,
+      projectId: project.id,
+      kind: "linked-folder",
+      linkedRoot: linked,
+      replace: true,
+    });
+    await backend.commitPreparedProjectBinding({
+      operationId,
+      expectedProjectUpdatedAt: project.updatedAt,
+      prepared,
+    });
+    await rm(linked, { recursive: true, force: true });
+
+    await expect(backend.findPreparedProjectBinding({
+      operationId,
+      projectId: project.id,
+      kind: "linked-folder",
+      replace: true,
+    })).resolves.toEqual({
+      binding: prepared.binding,
+      replace: true,
+    });
   });
 
   it("resolves an exact managed Runtime binding through a one-shot private claim", async () => {

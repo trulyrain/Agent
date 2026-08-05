@@ -19,6 +19,12 @@ import path from "node:path";
 
 const LOCK_SUFFIX = ".offline-maintenance.lock";
 const WRITER_MARKER = ".online-writer.";
+// Windows can keep an unlinked name in delete-pending state briefly after
+// unlinkSync returns. During that window O_CREAT | O_EXCL reports EPERM rather
+// than EEXIST. Retry only that transient code; a real lock (EEXIST) and every
+// other failure remain immediate, fail-closed outcomes.
+const DELETE_PENDING_RETRY_DELAYS_MS = [1, 2, 4, 8, 16, 32, 64] as const;
+const deletePendingRetrySignal = new Int32Array(new SharedArrayBuffer(4));
 
 declare const OFFLINE_MAINTENANCE_LOCK_BRAND: unique symbol;
 
@@ -126,11 +132,7 @@ function acquireGate(
   let descriptor: number | undefined;
   try {
     const ownerToken = randomUUID();
-    descriptor = openSync(
-      lockPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_RDWR,
-      0o600,
-    );
+    descriptor = openExclusiveLockFile(lockPath);
     writeSync(
       descriptor,
       lockMetadata("offline-maintenance", ownerToken),
@@ -175,6 +177,47 @@ function acquireGate(
     if (error instanceof OfflineMaintenanceLockError) throw error;
     throw new OfflineMaintenanceLockError("offline_maintenance_locked");
   }
+}
+
+type ExclusiveLockOpenAttempt = (
+  filePath: string,
+  flags: number,
+  mode: number,
+) => number;
+
+function openExclusiveLockFile(
+  filePath: string,
+  openAttempt: ExclusiveLockOpenAttempt = (candidate, flags, mode) =>
+    openSync(candidate, flags, mode),
+  waitForRetry: (delayMs: number) => void = waitForDeletePending,
+): number {
+  const flags = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return openAttempt(filePath, flags, 0o600);
+    } catch (error) {
+      const delayMs = DELETE_PENDING_RETRY_DELAYS_MS[attempt];
+      if (!isErrorCode(error, "EPERM") || delayMs === undefined) throw error;
+      waitForRetry(delayMs);
+    }
+  }
+}
+
+function waitForDeletePending(delayMs: number): void {
+  Atomics.wait(deletePendingRetrySignal, 0, 0, delayMs);
+}
+
+export function __testOnlyOpenExclusiveLockFile(
+  filePath: string,
+  openAttempt: ExclusiveLockOpenAttempt,
+  waitForRetry: (delayMs: number) => void,
+): number {
+  if (process.env.NODE_ENV !== "test") {
+    throw new OfflineMaintenanceLockError(
+      "offline_maintenance_lock_changed",
+    );
+  }
+  return openExclusiveLockFile(filePath, openAttempt, waitForRetry);
 }
 
 /**
@@ -1033,9 +1076,13 @@ export function __testOnlyCloseAndUnlinkOwnedDescriptor(
 }
 
 function isMissingFileError(error: unknown): boolean {
+  return isErrorCode(error, "ENOENT");
+}
+
+function isErrorCode(error: unknown, code: string): boolean {
   return (
     error instanceof Error &&
     "code" in error &&
-    (error as NodeJS.ErrnoException).code === "ENOENT"
+    (error as NodeJS.ErrnoException).code === code
   );
 }

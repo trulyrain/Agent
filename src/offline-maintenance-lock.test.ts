@@ -12,7 +12,13 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import {
+  constants,
+  openSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -32,6 +38,7 @@ import {
   type OfflineMaintenanceReplacementClaim,
   __testOnlyAcquireOnlineWriterLeaseWithGateReleaseFailure,
   __testOnlyCloseAndUnlinkOwnedDescriptor,
+  __testOnlyOpenExclusiveLockFile,
 } from "./offline-maintenance-lock";
 
 const temporaryRoots: string[] = [];
@@ -65,6 +72,66 @@ describe("offline maintenance lock", () => {
     const next = acquireOfflineMaintenanceLock(resource);
     releaseOfflineMaintenanceLock(next);
     expect(await identity(resource)).toEqual(before);
+  });
+
+  it("retries only bounded EPERM failures from a delete-pending lock name", () => {
+    const waits: number[] = [];
+    const flagsSeen: number[] = [];
+    let attempts = 0;
+
+    const descriptor = __testOnlyOpenExclusiveLockFile(
+      "delete-pending.lock",
+      (_filePath, flags, mode) => {
+        attempts += 1;
+        flagsSeen.push(flags);
+        expect(mode).toBe(0o600);
+        if (attempts <= 3) throw errnoError("EPERM");
+        return 73;
+      },
+      (delayMs) => waits.push(delayMs),
+    );
+
+    expect(descriptor).toBe(73);
+    expect(attempts).toBe(4);
+    expect(waits).toEqual([1, 2, 4]);
+    expect(flagsSeen.every((flags) => (flags & constants.O_CREAT) !== 0)).toBe(
+      true,
+    );
+    expect(flagsSeen.every((flags) => (flags & constants.O_EXCL) !== 0)).toBe(
+      true,
+    );
+  });
+
+  it("fails immediately for an active EEXIST lock and bounds persistent EPERM", () => {
+    let activeAttempts = 0;
+    const activeWaits: number[] = [];
+    expect(() =>
+      __testOnlyOpenExclusiveLockFile(
+        "active.lock",
+        () => {
+          activeAttempts += 1;
+          throw errnoError("EEXIST");
+        },
+        (delayMs) => activeWaits.push(delayMs),
+      ),
+    ).toThrowError(expect.objectContaining({ code: "EEXIST" }));
+    expect(activeAttempts).toBe(1);
+    expect(activeWaits).toEqual([]);
+
+    let deniedAttempts = 0;
+    const deniedWaits: number[] = [];
+    expect(() =>
+      __testOnlyOpenExclusiveLockFile(
+        "denied.lock",
+        () => {
+          deniedAttempts += 1;
+          throw errnoError("EPERM");
+        },
+        (delayMs) => deniedWaits.push(delayMs),
+      ),
+    ).toThrowError(expect.objectContaining({ code: "EPERM" }));
+    expect(deniedAttempts).toBe(8);
+    expect(deniedWaits).toEqual([1, 2, 4, 8, 16, 32, 64]);
   });
 
   it("rebinds an offline lock only to its inspected one-shot replacement candidate", async () => {
@@ -464,6 +531,10 @@ async function temporaryRoot(): Promise<string> {
   const directory = await mkdtemp(path.join(process.cwd(), ".ari-lock-test-"));
   temporaryRoots.push(directory);
   return directory;
+}
+
+function errnoError(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(code), { code });
 }
 
 async function identity(filePath: string): Promise<{

@@ -87,6 +87,9 @@ import {
   type ScheduledWorkTerminalStatus,
   type ScheduledWorkProjectionTaskInput,
 } from "./store";
+import {
+  recoverAssistantScheduleScopesAndPurgeExpiredThreads,
+} from "./assistant-schedules/startup-recovery";
 import { LocalWorkspaceBackend } from "./workspaces/backend";
 import { loadVerifiedWorktreeArtifactEvidence } from "./workspaces/worktree-artifact-evidence";
 import { createAgentPackageBundleStore } from "./agent-studio/bundle-store";
@@ -1996,7 +1999,10 @@ export class AriRuntime {
     await this.store.initialize();
     await this.store.normalizeInterruptedRuns();
     await this.store.normalizeInterruptedMessages();
-    await this.store.purgeExpiredTemporaryThreads();
+    await recoverAssistantScheduleScopesAndPurgeExpiredThreads({
+      store: this.store,
+      host: this.agentHostClient,
+    });
     await this.syncRegisteredProviders();
     this.scheduleRuntimeCancellationRecovery(true);
     this.scheduledExecutionWorker?.start();

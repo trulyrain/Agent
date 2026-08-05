@@ -331,7 +331,7 @@ describe("AriJsonStore", () => {
     expect(snapshot.usageEntries[0]).not.toHaveProperty("taskId");
   });
 
-  it("protects the last active project and purges expired temporary chats on startup", async () => {
+  it("protects the last active project and retains expired temporary chats when the Host fence is unavailable", async () => {
     const store = await createStore();
     const [project] = await store.listProjects();
     await expect(store.deleteProject(project.id)).rejects.toBeInstanceOf(StoreConflictError);
@@ -345,7 +345,11 @@ describe("AriJsonStore", () => {
     const runtime = new AriRuntime({ store, gateway: new ProviderGateway([]) });
     await runtime.initialize();
 
-    expect(await store.getThread(temporary.id)).toBeUndefined();
+    expect(await store.getThread(temporary.id)).toMatchObject({
+      id: temporary.id,
+      temporary: true,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    });
   });
 
   it("persists safe settings through a store restart", async () => {

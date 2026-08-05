@@ -115,7 +115,9 @@ export interface ProjectScopeMutationInput<T> {
   projectId: string;
   expectedUpdatedAt: string;
   action: ProjectAction;
-  planTarget(source: ProjectScopeView): ProjectScopeTarget;
+  planTarget(
+    source: ProjectScopeView,
+  ): ProjectScopeTarget | Promise<ProjectScopeTarget>;
   /** Must call a Store method with context.expectedUpdatedAt as its CAS. */
   mutate(context: ProjectScopeMutationContext): Promise<void>;
   resultFromTarget(context: ProjectScopeResultContext): T;
@@ -219,6 +221,9 @@ async function coordinateProjectScopeMutationInternal<T>(
     item.id === input.projectId);
   const operationStatus = await dependencies.host
     .getAssistantScheduleScopeStatus({ operationId: input.operationId });
+  let replayablePreparation:
+    | AssistantScheduleScopeOperationReadModel
+    | undefined;
   if (operationStatus.operation) {
     const replay = await resolveExistingOperation(
       operationStatus.operation,
@@ -238,13 +243,26 @@ async function coordinateProjectScopeMutationInternal<T>(
       dependencies.host,
     );
     if (replay) return replay;
+    replayablePreparation = operationStatus.operation;
   }
   if (!project) throw new StoreNotFoundError("Project", input.projectId);
   assertExpectedUpdatedAt(project.updatedAt, input.expectedUpdatedAt, "Project");
 
   const sourceView = projectView(sourceSnapshot, project);
   const source = projectDescriptor(sourceView);
-  const targetView = input.planTarget(structuredClone(sourceView));
+  let targetView: ProjectScopeTarget;
+  try {
+    targetView = await input.planTarget(structuredClone(sourceView));
+  } catch (error) {
+    if (replayablePreparation) {
+      await abortReplayWhoseStoreRemainsAtSource(
+        replayablePreparation,
+        input.requestIntentHash,
+        dependencies.host,
+      );
+    }
+    throw error;
+  }
   validateProjectTarget(input.action, input.projectId, targetView);
   const target = targetView.project
     ? projectDescriptor(targetView)
@@ -571,6 +589,45 @@ async function resolveExistingOperation<T>(
     "The Schedule lifecycle operation was already aborted; use a new operation ID.",
     409,
   );
+}
+
+/**
+ * A replayed prepare may be discovered before a server-only target can be
+ * reconstructed (for example, a linked folder disappeared after the Host
+ * durably prepared but before the Store mutation). If the Store still matched
+ * the exact source, release only that exact operation before surfacing the
+ * target preparation error.
+ */
+async function abortReplayWhoseStoreRemainsAtSource(
+  operation: AssistantScheduleScopeOperationReadModel,
+  requestIntentHash: string,
+  host: AssistantScheduleScopeFenceHost,
+) {
+  if (operation.resolution !== "preparing") {
+    throw reconciliationRequired();
+  }
+  const prepared = operation.preparedScope;
+  const source = sourceDescriptorFromPending(prepared);
+  const target = targetDescriptorFromPending(prepared);
+  const plan = recoveryPlan(
+    prepared,
+    source,
+    target,
+    requestIntentHash,
+  );
+  if (scopeOperationIntentHash(plan) !== operation.operationIntentHash) {
+    invalidTarget();
+  }
+  try {
+    await settleAbort(
+      host,
+      prepared,
+      plan,
+      operation.operationIntentHash,
+    );
+  } catch {
+    throw reconciliationRequired();
+  }
 }
 
 export type PendingScopeRecoveryDisposition = "committed" | "aborted";

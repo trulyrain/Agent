@@ -5,24 +5,40 @@
 import { ChevronDown, ChevronRight, File, FileCode2, FileJson2, FileText, Folder, FolderOpen, Image as ImageIcon, LoaderCircle, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import {
+  LifecycleMutationLedger,
+  isLifecycleConflict,
+  lifecycleConflictGuidance,
+  requestLifecycleMutation,
+  requestProjectWorkspaceInventory,
+  requestJson,
+} from "./lifecycle-mutation-client";
+
 type WorkspaceBinding = { id: string; projectId: string; displayName: string; kind: "managed" | "linked-folder"; access: "read" | "write"; status: string };
 type PreviewKind = "text" | "markdown" | "json" | "image" | "pdf" | "unsupported";
 type TreeEntry = { name: string; path: string; type: "file" | "directory"; symlink: boolean; size?: number; modifiedAt?: string; mime?: string; previewKind?: PreviewKind };
 type FileMetadata = { workspaceId: string; name: string; path: string; type: "file" | "directory"; size: number; modifiedAt: string; mime: string; previewKind: PreviewKind; readOnly: true };
 type PreviewTab = { key: string; metadata: FileMetadata; content?: string; error?: string; view: "rendered" | "source" };
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
-  return body as T;
-}
-
 function fileUrl(workspaceId: string, endpoint: string, relativePath: string) {
   return `/api/workspaces/${encodeURIComponent(workspaceId)}/${endpoint}?path=${encodeURIComponent(relativePath)}`;
 }
 
-export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string; onClose: () => void }) {
+export function WorkspaceFilesPanel({
+  projectId,
+  projectUpdatedAt,
+  lifecycleLedger,
+  onProjectUpdated,
+  onConflict,
+  onClose,
+}: {
+  projectId?: string;
+  projectUpdatedAt?: string;
+  lifecycleLedger: LifecycleMutationLedger;
+  onProjectUpdated?: (updatedAt: string) => Promise<unknown> | unknown;
+  onConflict?: () => Promise<unknown> | unknown;
+  onClose: () => void;
+}) {
   const [workspaces, setWorkspaces] = useState<WorkspaceBinding[]>([]);
   const [workspace, setWorkspace] = useState<WorkspaceBinding>();
   const [children, setChildren] = useState<Record<string, TreeEntry[]>>({});
@@ -62,6 +78,20 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
     }
   }, []);
 
+  const refreshEmptyWorkspaceInventory = useCallback(async () => {
+    if (!projectId) return;
+    const latest = await requestProjectWorkspaceInventory<WorkspaceBinding>(projectId);
+    setWorkspaces(latest);
+    const selected = latest.find((item) => item.kind === "managed") ?? latest[0];
+    setWorkspace(selected);
+    if (!selected) return;
+    setChildren({});
+    setExpanded({ "": true });
+    setTabs([]);
+    setActiveTabKey(undefined);
+    await loadTree(selected, "");
+  }, [loadTree, projectId]);
+
   useEffect(() => {
     let cancelled = false;
     queueMicrotask(() => {
@@ -76,8 +106,8 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
       if (!projectId) setInitializing(false);
     });
     if (!projectId) return () => { cancelled = true; };
-    void requestJson<{ workspaces: WorkspaceBinding[] }>(`/api/workspaces?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" })
-      .then(async ({ workspaces }) => {
+    void requestProjectWorkspaceInventory<WorkspaceBinding>(projectId)
+      .then(async (workspaces) => {
         if (cancelled) return;
         setWorkspaces(workspaces);
         const stored = sessionStorage.getItem(storageKey);
@@ -206,7 +236,7 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
   return <>
     <div className="inspector-header file-inspector-header"><div><FolderOpen size={17} /><strong>프로젝트 파일</strong></div><button className="icon-button" onClick={onClose} aria-label="파일 패널 닫기"><X size={17} /></button></div>
     <div className="file-panel-body">
-      {initializing ? <div className="file-panel-state"><LoaderCircle className="spin" size={20} />Workspace 확인 중</div> : !workspace ? <WorkspaceEmpty projectId={projectId} onCreated={(binding) => { setWorkspace(binding); void loadTree(binding, ""); }} /> : <>
+      {initializing ? <div className="file-panel-state"><LoaderCircle className="spin" size={20} />Workspace 확인 중</div> : !workspace ? <WorkspaceEmpty projectId={projectId} projectUpdatedAt={projectUpdatedAt} lifecycleLedger={lifecycleLedger} onConflict={async () => { await onConflict?.(); await refreshEmptyWorkspaceInventory(); }} onCreated={async (binding, updatedAt) => { setWorkspace(binding); setWorkspaces([binding]); await onProjectUpdated?.(updatedAt); void loadTree(binding, ""); }} /> : <>
         <section className="file-browser" aria-label="파일 브라우저">
           <div className="file-workspace-label"><div><strong>{workspace.displayName}</strong><span>{workspace.kind === "linked-folder" ? "연결 폴더 · 읽기 전용" : "서버 관리 workspace · 브라우저 읽기 전용"}</span></div><span>{workspace.status}</span>{workspaces.length > 1 && <select aria-label="표시할 workspace" value={workspace.id} onChange={(event) => void selectWorkspace(event.target.value)}>{workspaces.map((item) => <option key={item.id} value={item.id}>{item.kind === "managed" ? "Managed · 산출물" : "Linked · 소스"} — {item.displayName}</option>)}</select>}</div>
           <div className="file-search"><Search size={14} /><input aria-label="Workspace 파일 검색" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void searchFiles(); }} placeholder="파일명 또는 내용 검색" /><button type="button" onClick={() => void searchFiles()}>검색</button></div>
@@ -223,7 +253,19 @@ export function WorkspaceFilesPanel({ projectId, onClose }: { projectId?: string
   </>;
 }
 
-export function ProjectWorkspaceSettings({ projectId, onChanged }: { projectId: string; onChanged?: () => void }) {
+export function ProjectWorkspaceSettings({
+  projectId,
+  projectUpdatedAt,
+  lifecycleLedger,
+  onChanged,
+  onConflict,
+}: {
+  projectId: string;
+  projectUpdatedAt: string;
+  lifecycleLedger: LifecycleMutationLedger;
+  onChanged?: (updatedAt: string) => Promise<unknown> | unknown;
+  onConflict?: () => Promise<unknown> | unknown;
+}) {
   const [workspaces, setWorkspaces] = useState<WorkspaceBinding[]>([]);
   const [linkedRoot, setLinkedRoot] = useState("");
   const [busy, setBusy] = useState(false);
@@ -231,24 +273,48 @@ export function ProjectWorkspaceSettings({ projectId, onChanged }: { projectId: 
   const managed = workspaces.find((item) => item.kind === "managed");
   const linked = workspaces.find((item) => item.kind === "linked-folder");
 
+  async function refreshWorkspaces() {
+    const latest = await requestProjectWorkspaceInventory<WorkspaceBinding>(projectId);
+    setWorkspaces(latest);
+  }
+
   useEffect(() => {
-    void requestJson<{ workspaces: WorkspaceBinding[] }>(`/api/workspaces?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" }).then((result) => setWorkspaces(result.workspaces)).catch((error) => setMessage(error instanceof Error ? error.message : "Workspace 상태를 불러오지 못했습니다."));
+    void requestProjectWorkspaceInventory<WorkspaceBinding>(projectId)
+      .then((latest) => setWorkspaces(latest))
+      .catch((error) => setMessage(error instanceof Error ? error.message : "Workspace 상태를 불러오지 못했습니다."));
   }, [projectId]);
 
   async function bind(kind: "managed" | "linked-folder") {
     setBusy(true);
     try {
       const existing = kind === "managed" ? managed : linked;
-      const result = await requestJson<{ workspace: WorkspaceBinding }>(`/api/projects/${encodeURIComponent(projectId)}/workspace-bindings`, { method: "POST", body: JSON.stringify({ kind, ...(kind === "linked-folder" ? { linkedRoot: linkedRoot.trim() } : {}), ...(existing ? { replace: true } : {}) }) });
+      const body = { kind, ...(kind === "linked-folder" ? { linkedRoot: linkedRoot.trim() } : {}), ...(existing ? { replace: true } : {}) };
+      const result = await postWorkspaceBinding({
+        ledger: lifecycleLedger,
+        projectId,
+        projectUpdatedAt,
+        body,
+      });
       setWorkspaces((current) => [
         result.workspace,
         ...current.filter((item) => item.kind !== kind),
       ]);
       setLinkedRoot("");
       setMessage("Workspace 연결을 저장했습니다.");
-      onChanged?.();
+      await onChanged?.(result.projectUpdatedAt);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Workspace를 연결하지 못했습니다.");
+      if (isLifecycleConflict(error)) {
+        const guidance = lifecycleConflictGuidance(error);
+        const refreshes = await Promise.allSettled([
+          Promise.resolve(onConflict?.()),
+          refreshWorkspaces(),
+        ]);
+        setMessage(refreshes.some((result) => result.status === "rejected")
+          ? `${guidance} Workspace 목록을 다시 불러오지 못했습니다.`
+          : guidance);
+      } else {
+        setMessage(error instanceof Error ? error.message : "Workspace를 연결하지 못했습니다.");
+      }
     } finally { setBusy(false); }
   }
 
@@ -264,17 +330,70 @@ export function ProjectWorkspaceSettings({ projectId, onChanged }: { projectId: 
   </fieldset>;
 }
 
-function WorkspaceEmpty({ projectId, onCreated }: { projectId?: string; onCreated: (binding: WorkspaceBinding) => void }) {
+function WorkspaceEmpty({
+  projectId,
+  projectUpdatedAt,
+  lifecycleLedger,
+  onCreated,
+  onConflict,
+}: {
+  projectId?: string;
+  projectUpdatedAt?: string;
+  lifecycleLedger: LifecycleMutationLedger;
+  onCreated: (binding: WorkspaceBinding, projectUpdatedAt: string) => Promise<unknown> | unknown;
+  onConflict?: () => Promise<unknown> | unknown;
+}) {
   const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string>();
   async function create() {
-    if (!projectId) return;
+    if (!projectId || !projectUpdatedAt) return;
     setBusy(true);
     try {
-      const result = await requestJson<{ workspace: WorkspaceBinding }>(`/api/projects/${encodeURIComponent(projectId)}/workspace-bindings`, { method: "POST", body: JSON.stringify({ kind: "managed" }) });
-      onCreated(result.workspace);
+      const result = await postWorkspaceBinding({
+        ledger: lifecycleLedger,
+        projectId,
+        projectUpdatedAt,
+        body: { kind: "managed" },
+      });
+      await onCreated(result.workspace, result.projectUpdatedAt);
+    } catch (error) {
+      if (isLifecycleConflict(error)) {
+        const guidance = lifecycleConflictGuidance(error);
+        try {
+          await onConflict?.();
+          setMessage(guidance);
+        } catch {
+          setMessage(`${guidance} Workspace 목록을 다시 불러오지 못했습니다.`);
+        }
+      } else {
+        setMessage(error instanceof Error ? error.message : "Workspace를 만들지 못했습니다.");
+      }
     } finally { setBusy(false); }
   }
-  return <div className="file-panel-state"><FolderOpen size={28} /><strong>프로젝트 workspace가 없습니다</strong><p>서버 PC에 이 Project 전용 폴더 계층을 만듭니다.</p><button type="button" disabled={!projectId || busy} onClick={() => void create()}>{busy ? "만드는 중…" : "관리 workspace 만들기"}</button></div>;
+  return <div className="file-panel-state"><FolderOpen size={28} /><strong>프로젝트 workspace가 없습니다</strong><p>서버 PC에 이 Project 전용 폴더 계층을 만듭니다.</p><button type="button" disabled={!projectId || !projectUpdatedAt || busy} onClick={() => void create()}>{busy ? "만드는 중…" : "관리 workspace 만들기"}</button>{message && <span role="status">{message}</span>}</div>;
+}
+
+async function postWorkspaceBinding({
+  ledger,
+  projectId,
+  projectUpdatedAt,
+  body,
+}: {
+  ledger: LifecycleMutationLedger;
+  projectId: string;
+  projectUpdatedAt: string;
+  body: Record<string, unknown>;
+}) {
+  const url = `/api/projects/${encodeURIComponent(projectId)}/workspace-bindings`;
+  return requestLifecycleMutation<{
+    workspace: WorkspaceBinding;
+    projectUpdatedAt: string;
+  }>(ledger, {
+    method: "POST",
+    url,
+    expectedUpdatedAt: projectUpdatedAt,
+    body,
+  });
 }
 
 function TreeLevel({ parent, nodes, expanded, loading, activePath, onFolder, onFile }: { parent: string; nodes: Record<string, TreeEntry[]>; expanded: Record<string, boolean>; loading: Record<string, boolean>; activePath?: string; onFolder: (entry: TreeEntry) => void; onFile: (entry: TreeEntry) => void }) {

@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation과 AC-10G-1 request stage lease/reference-aware GC·임시/만료 예정 Thread 사전 차단 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·durable Project/Thread lifecycle fence·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -252,15 +252,43 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   검증 후 새 namespace로 복사한다. legacy 미참조 bytes는 자동 이관·삭제하지 않는다.
 - 서버 Registry composition capture는 `temporary=true`이거나 `expiresAt`이 남아 있는 Thread를
   신규 Schedule 및 지시 교체에 사용하지 않는다. 이는 capture-time preflight이며 기존
-  Schedule과 이후 Project/Thread archive·이동·삭제를 원자적으로 막는 lifecycle fence는 아니다.
+  Schedule과 이후 Project/Thread lifecycle 변경을 지키는 durable fence의 첫 입력 검증이다.
+
+### AC-10G-2 durable Project/Thread lifecycle fence
+
+- Agent Host는 Project와 Thread별 versioned `assistant-schedule-scope` aggregate를 소유한다.
+  prepare/commit/abort와 operation status는 operation UUID, intent hash, Store revision,
+  실행 적격성 hash와 generation만 보존하며 Project 지시, workspace 절대경로와 credential은
+  Host state·outbox·RPC에 넣지 않는다. pending intent는 TTL로 자동 해제하지 않는다.
+- Schedule create, instruction 교체 update와 activate는 현재 Project/Thread scope generation과
+  eligibility hash를 캡처한다. due dispatch transaction은 이 commitment를 다시 검증하고,
+  scope가 pending·archived·deleted이거나 generation/hash가 달라지면 queue job을 만들지 않고
+  Schedule을 `paused`/`scope-blocked`로 전이한다. commitment가 없는 legacy active Schedule도
+  실행하지 않는다.
+- Project의 실행 관련 metadata·sensitivity·archive/restore/delete, Thread의 mode·move·
+  archive/restore/delete, Project workspace rebind는 same-origin bounded Web mutation에서
+  `operationId + expectedUpdatedAt`을 요구하고 Host prepare → Ari Store strict CAS → Host commit
+  순서로 수행한다. active/paused Schedule 또는 queued/running Schedule work가 남은 scope의
+  비복원 mutation은 `409`로 차단한다. title/pin처럼 commitment에서 제외된 metadata만
+  strict Store CAS로 갱신한다.
+- Store mutation 실패는 exact source에서만 abort하고, 응답 유실 뒤 exact target은 commit으로
+  수렴한다. source/target 어느 쪽도 아닌 상태나 Host 정산 불확실성은 pending fence를 유지한다.
+  browser는 network/5xx/503 retry에 같은 operation UUID와 최초 CAS를 재사용하고, 확정된
+  success/4xx에서만 이를 폐기한다. `409`에서는 입력을 보존하고 authoritative state를 다시 읽는다.
+- startup은 다른 Schedule worker보다 먼저 paged pending scope를 조회한다. Ari Store가 exact
+  source이면 abort, exact target이면 commit하고, 모호한 상태는 계속 fenced 상태로 둔다.
+  그 다음 만료된 임시 Thread를 content-free deterministic operation으로 한 건씩 같은 fence에
+  통과시킨다. Host가 없거나 recovery가 불가능하면 purge 전체를 건너뛰되 Chat/Provider 초기화는
+  계속한다.
+- workspace binding은 Store commit 전에 파일시스템 대상을 준비하되 Host에는 root digest만
+  전달한다. deterministic binding ID와 operation replay로 commit 응답 유실을 복구하고,
+  파일시스템 오류나 linked path를 browser 오류에 노출하지 않는다.
 
 ## 아직 활성화하지 않는 기능
 
 - save 전 서버가 계산한 trigger/next occurrence preview
 - 민감 정보를 제외한 Agent/model/revision 구성 요약과 명시적 rebind
 - 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
-- Ari JSON Project/Thread archive·이동·삭제와 Host Schedule 의존성을 원자적으로
-  제어하는 lifecycle guard
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
@@ -268,6 +296,8 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - `public`/`confidential` Project sensitivity snapshot과 migration
 - cross-process stale lock의 PID reuse 오인으로 인한 가용성 저하 방지, crash 뒤 metadata
   temporary hardlink 정리 강화, DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차
+- 둘 이상의 Web process를 지원할 경우 startup recovery와 lifecycle prepare를 process 외부에서
+  직렬화하는 Host-owned gate
 
 따라서 Web control을 노출한 것은 loopback 기준선 사용을 의미할 뿐이다. Demo
 Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검증됐다고 표시하지 않는다.
@@ -389,9 +419,9 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
 - focused Host/API/UI 검증 6 files / 73 tests와 Playwright desktop/768px/360px
   9 cases가 통과했다. AC-10F 당시 통합 기준선도 `npm run check`에서 secret scan, typecheck,
   Agent Host build, 전체 lint, Vitest 218 files / 1,493 tests, production build와 Host restart
-  recovery를 통과했다. 서버 trigger preview, 안전한 Agent/model 요약, rebind,
-  resume 전용 이력, durable Project/Thread lifecycle fence와 실제 Provider 운영
-  결합 canary가 없으므로 AC10-08/09 전체 완료 증거가 아니다.
+  recovery를 통과했다. 이 AC-10F 당시 evidence에는 서버 trigger preview, 안전한
+  Agent/model 요약, rebind, resume 전용 이력, Project/Thread lifecycle fence와 실제
+  Provider 운영 결합 canary가 없었으므로 그 수치만으로 AC10-08/09 전체 완료를 뜻하지 않는다.
 
 ## AC-10G-1 request retention evidence
 
@@ -410,12 +440,36 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
   Agent Host build, 전체 lint, Vitest 218 files / 1,505 tests, production build와 Host restart
   recovery가 통과했다.
 - PID reuse 가용성, crash 뒤 operation-lock publish temporary hardlink 잔존, DB 이동·동일 경로 교체
-  procedure는 비차단 P2다. durable Project/Thread lifecycle fence, preview/summary/rebind/resume
-  history와 실제 Provider 운영 결합 canary도 이 slice의 완료 증거가 아니다.
+  procedure는 비차단 P2다. preview/summary/rebind/resume history와 실제 Provider 운영 결합
+  canary도 이 slice의 완료 증거가 아니다.
+
+## AC-10G-2 lifecycle fence evidence
+
+- Host scope journal의 restart-persistent prepare/commit/abort exact replay, target mismatch pending,
+  Project/Thread overlapping fence 차단과 500건을 넘는 pending keyset paging을 검증했다.
+- active/paused Schedule과 queued/running dispatch·execution job이 lifecycle mutation을 차단하고,
+  legacy/missing/stale scope commitment의 due dispatch가 queue job 0건과
+  `paused`/`scope-blocked`로 수렴함을 검증했다.
+- Schedule create/update/activate의 generation/hash capture, scope prepare와 Schedule mutation의
+  transaction ordering, lost Store·Host response와 exact source/target recovery를 집중 검증했다.
+- Project/Thread/workspace same-origin route는 bounded strict JSON, original Store CAS,
+  content-free Host commitment, fixed no-store 오류와 deterministic workspace replay를 검증했다.
+  client ledger는 network/5xx ambiguity에서 operation UUID와 최초 CAS를 유지하고 확정된
+  응답에서만 폐기한다.
+- startup pending recovery가 expired temporary Thread purge보다 먼저 실행되고, exact Store
+  source/target만 abort/commit하며 Host 장애·active Runtime Chat·active Work·CAS race에서는
+  purge하지 않음을 검증했다.
+- 전체 `npm run check`에서 secret scan, typecheck, Agent Host build, 전체 lint,
+  Vitest 228 files / 1,594 tests(227 files·1,591 tests 통과, 1 file·3 tests skip),
+  production build와 Host restart recovery가 통과했다.
+- 이 evidence는 loopback 단일 Web process의 durable lifecycle slice에 한정된다. 실제 Provider
+  결합, clock/budget/secret/accessibility 장기 canary와 multi-Web-process 직렬화는 통과했다고
+  주장하지 않는다.
 
 ## Rollback
 
-AC-10A~E, AC-10F notification/Schedule read model/mutation Web과 AC-10G-1 retention slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~E, AC-10F notification/Schedule read model/mutation Web과 AC-10G-1 retention,
+AC-10G-2 lifecycle fence slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
 `assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지
@@ -426,3 +480,6 @@ mutation rollback은 이미 생성된 Schedule aggregate/history를 삭제하지
 자동 회귀하지 않는다. 구 코드로 돌아가야 한다면 namespaced sidecar를 이해하는 compatibility
 adapter 또는 검증된 backup restore가 먼저 필요하다. DB 이동·동일 경로 교체의 namespace
 이관/복원 절차가 고정되기 전에는 sidecar directory를 수동 이동·병합하지 않는다.
+AC-10G-2 rollback은 pending scope aggregate나 operation history를 삭제하지 않는다. lifecycle
+write route를 이전 코드로 되돌리기 전에 pending recovery를 끝내고, 기존 Schedule의
+scope commitment를 이해하는 read/dispatch compatibility를 유지해야 한다.

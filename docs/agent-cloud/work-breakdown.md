@@ -433,7 +433,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 7. AC-10G-1 request stage lease/reference-aware GC와 임시/만료 Thread 사전 차단
 8. AC-10G-2 restart/DST/clock/budget/secret/accessibility 운영 canary와 durable scope fence
 
-### AC-10A~G-1 현재 판정
+### AC-10A~G-2 lifecycle slice 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -535,13 +535,34 @@ pre-namespace legacy root는 DB가 실제 참조하는 blob만 hash·size bound�
 전체 `npm run check`의 secret scan·typecheck·Agent Host build·전체 lint·Vitest 218 files /
 1,505 tests·production build·Host restart recovery가 통과했다.
 
+AC-10G-2 lifecycle slice는 Project/Thread별 versioned Host scope aggregate와
+content-free prepare/commit/abort operation journal을 추가했다. Schedule create,
+instruction 교체 update와 activate는 현재 Project/Thread generation·eligibility hash를
+고정하고, due dispatch는 이를 transaction 안에서 재검증한다. pending·archived·deleted,
+legacy 또는 stale scope는 queue job을 만들지 않고 Schedule을 `paused`/`scope-blocked`로
+전이한다.
+
+Project 실행 metadata·sensitivity·archive/restore/delete, Thread mode·move·
+archive/restore/delete와 workspace rebind Web mutation은 same-origin bounded body,
+operation UUID와 original Store timestamp CAS를 요구한다. Host prepare → Store CAS →
+Host commit 순서를 유지하며 active/paused Schedule 또는 queued/running Schedule work가
+남은 비복원 mutation과 overlapping Project/Thread fence를 `409`로 차단한다. lost response는
+같은 intent로만 replay하고, source/target 어느 쪽도 아닌 Store 상태는 pending fence를
+유지한다. title/pin처럼 Schedule 적격성에 영향이 없는 metadata는 strict Store CAS만 사용한다.
+
+startup은 paged pending scope를 먼저 exact source=abort 또는 target=commit으로 복구하고,
+모호한 state는 자동 해제하지 않는다. 이후 expired temporary Thread를 content-free
+deterministic operation으로 같은 fence에 통과시킨다. Host가 없거나 recovery가 실패하면
+purge를 건너뛰되 Chat/Provider 초기화는 계속한다. Host scope·due guard, coordinator,
+Project/Thread/workspace API, client retry ledger와 startup recovery focused 회귀를 통과했다.
+
 approval gate 알림 producer, native desktop toast와 closed-page push, 서버가 계산한
 save-before trigger preview, 안전한 Agent/model 요약, 구성 재고정, pause→resume의
-전용 provenance/history는 아직 없다. 임시/만료 Thread 검사는 신규/재구성 시점의
-사전 차단일 뿐이며, Ari JSON의 Project/Thread archive·이동·삭제와 기존 Host Schedule
-의존성을 하나의 durable 정책으로 지키는 lifecycle fence는 없다. cross-process stale lock은
+전용 provenance/history는 아직 없다. cross-process stale lock은
 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
 temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.
+둘 이상의 Web process를 지원하려면 startup recovery와 lifecycle prepare의 process 외부
+직렬화도 추가해야 한다.
 따라서 AC10-07/08/09는 각각 부분 충족이며, 이 후속과 나머지 AC-10G 및 AC-10D 운영
 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지 않는다.
 

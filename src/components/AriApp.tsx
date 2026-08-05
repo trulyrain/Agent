@@ -94,6 +94,13 @@ import {
 import { SettingsApp, type Settings as SettingsSnapshot } from "./SettingsApp";
 import { ProjectWorkspaceSettings, WorkspaceFilesPanel } from "./WorkspaceFilesPanel";
 import {
+  LifecycleMutationLedger,
+  isLifecycleConflict,
+  lifecycleConflictGuidance,
+  requestLifecycleMutation,
+  requestJson,
+} from "./lifecycle-mutation-client";
+import {
   TerminalPanel,
   type TerminalCapability,
   type TerminalWorkspaceOption,
@@ -1004,27 +1011,18 @@ function requestsSystemInfo(content: string) {
   return /(?:pc|컴퓨터|시스템).{0,18}(?:정보|사양|info(?:rmation)?|spec(?:ification)?s?)|(?:cpu|ram|gpu|hardware).{0,18}(?:정보|사양|info(?:rmation)?|spec(?:ification)?s?)|현재.{0,12}(?:pc|컴퓨터).{0,12}(?:정보|사양)|system\s+(?:info(?:rmation)?|spec(?:ification)?s?)/i.test(content);
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...init?.headers,
-    },
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(body.error ?? body.message ?? `HTTP ${response.status}`);
-  }
-  return body as T;
-}
-
 function AriMark() {
   return (
     <div className="ari-mark" aria-label="Ari">
       <span>A</span>
     </div>
   );
+}
+
+function LifecycleDialogAlert({ message }: { message?: string }) {
+  return message
+    ? <div className="error-banner" role="alert"><XCircle size={16} /><span>{message}</span></div>
+    : null;
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -1109,6 +1107,7 @@ export function AriApp() {
   const [movingThread, setMovingThread] = useState<ThreadView>();
   const [movingThreadProjectId, setMovingThreadProjectId] = useState("");
   const [deletingThread, setDeletingThread] = useState<ThreadView>();
+  const [lifecycleDialogError, setLifecycleDialogError] = useState<string>();
   const [workFeedbackMode, setWorkFeedbackMode] = useState<"revise" | "reject">();
   const [workFeedback, setWorkFeedback] = useState("");
   const [forgeDraft, setForgeDraft] = useState<ForgeDraftChangeRequest>();
@@ -1126,6 +1125,7 @@ export function AriApp() {
   const activeThreadIdRef = useRef<string | undefined>(undefined);
   const modelSelectionGenerationRef = useRef(0);
   const pendingModelSelectionRef = useRef<ModelSelectionDraft | undefined>(undefined);
+  const lifecycleOperationsRef = useRef(new LifecycleMutationLedger());
   const notificationRequestGenerationRef = useRef<
     Record<NotificationLedgerState, number>
   >({ unread: 0, read: 0, archived: 0 });
@@ -1908,9 +1908,13 @@ export function AriApp() {
   }
 
   async function updateProject(projectId: string, body: Record<string, unknown>) {
-    const result = await requestJson<{ project: ProjectView }>(`/api/projects/${projectId}`, {
+    const project = state.projects.find((item) => item.id === projectId);
+    if (!project) throw new Error("변경할 프로젝트의 최신 상태를 찾지 못했습니다.");
+    const result = await lifecycleMutation<{ project: ProjectView }>({
       method: "PATCH",
-      body: JSON.stringify(body),
+      url: `/api/projects/${encodeURIComponent(projectId)}`,
+      expectedUpdatedAt: project.updatedAt,
+      body,
     });
     setState((current) => ({
       ...current,
@@ -1920,9 +1924,13 @@ export function AriApp() {
   }
 
   async function updateThread(threadId: string, body: Record<string, unknown>) {
-    const result = await requestJson<{ thread: ThreadView }>(`/api/threads/${threadId}`, {
+    const thread = state.threads.find((item) => item.id === threadId);
+    if (!thread) throw new Error("변경할 대화의 최신 상태를 찾지 못했습니다.");
+    const result = await lifecycleMutation<{ thread: ThreadView }>({
       method: "PATCH",
-      body: JSON.stringify(body),
+      url: `/api/threads/${encodeURIComponent(threadId)}`,
+      expectedUpdatedAt: thread.updatedAt,
+      body,
     });
     setState((current) => ({
       ...current,
@@ -1940,8 +1948,51 @@ export function AriApp() {
         selectThread(updated);
       }
     } catch (threadError) {
-      setError(cleanError(threadError));
+      await handleLifecycleMutationError(threadError);
     }
+  }
+
+  async function quickUpdateProject(projectId: string, body: Record<string, unknown>) {
+    try {
+      await updateProject(projectId, body);
+    } catch (projectError) {
+      await handleLifecycleMutationError(projectError);
+    }
+  }
+
+  async function lifecycleMutation<T>({
+    method,
+    url,
+    expectedUpdatedAt,
+    body = {},
+  }: {
+    method: "PATCH" | "DELETE" | "POST";
+    url: string;
+    expectedUpdatedAt: string;
+    body?: Record<string, unknown>;
+  }) {
+    return requestLifecycleMutation<T>(lifecycleOperationsRef.current, {
+      method,
+      url,
+      expectedUpdatedAt,
+      body,
+    });
+  }
+
+  async function handleLifecycleMutationError(mutationError: unknown) {
+    setError(await lifecycleMutationErrorMessage(mutationError));
+  }
+
+  async function handleLifecycleDialogMutationError(mutationError: unknown) {
+    setLifecycleDialogError(await lifecycleMutationErrorMessage(mutationError));
+  }
+
+  async function lifecycleMutationErrorMessage(mutationError: unknown) {
+    if (isLifecycleConflict(mutationError)) {
+      await loadState(true);
+      return lifecycleConflictGuidance(mutationError);
+    }
+    return cleanError(mutationError);
   }
 
   async function downloadExport(scope: "project" | "thread", id: string, format: "json" | "markdown") {
@@ -1967,17 +2018,19 @@ export function AriApp() {
   async function renameProject(event: FormEvent) {
     event.preventDefault();
     if (!renamingProject || !renameValue.trim()) return;
+    setLifecycleDialogError(undefined);
     try {
       await updateProject(renamingProject.id, { name: renameValue.trim() });
       setRenamingProject(undefined);
     } catch (projectError) {
-      setError(cleanError(projectError));
+      await handleLifecycleDialogMutationError(projectError);
     }
   }
 
   async function saveProjectSettings(event: FormEvent) {
     event.preventDefault();
     if (!editingProject || !renameValue.trim()) return;
+    setLifecycleDialogError(undefined);
     try {
       await updateProject(editingProject.id, {
         name: renameValue.trim(),
@@ -1987,7 +2040,7 @@ export function AriApp() {
       });
       setEditingProject(undefined);
     } catch (projectError) {
-      setError(cleanError(projectError));
+      await handleLifecycleDialogMutationError(projectError);
     }
   }
 
@@ -1996,66 +2049,104 @@ export function AriApp() {
     setProjectDescription(project.description ?? "");
     setProjectInstructions(project.instructions ?? "");
     setProjectSensitivity(project.sensitivity ?? "internal");
+    setLifecycleDialogError(undefined);
     setEditingProject(project);
     setProjectMenuId(undefined);
   }
 
+  function applyProjectUpdatedAt(projectId: string, updatedAt: string) {
+    setState((current) => ({
+      ...current,
+      projects: current.projects.map((project) =>
+        project.id === projectId ? { ...project, updatedAt } : project),
+    }));
+    setEditingProject((current) => current?.id === projectId
+      ? { ...current, updatedAt }
+      : current);
+  }
+
   async function deleteProject() {
     if (!deletingProject) return;
+    const project = state.projects.find((item) => item.id === deletingProject.id);
+    if (!project) {
+      setLifecycleDialogError("삭제할 프로젝트의 최신 상태를 찾지 못했습니다.");
+      return;
+    }
+    setLifecycleDialogError(undefined);
     try {
-      await requestJson(`/api/projects/${deletingProject.id}`, { method: "DELETE" });
+      await lifecycleMutation({
+        method: "DELETE",
+        url: `/api/projects/${encodeURIComponent(deletingProject.id)}`,
+        expectedUpdatedAt: project.updatedAt,
+      });
       setDeletingProject(undefined);
       await loadState(true);
     } catch (projectError) {
-      setError(cleanError(projectError));
+      await handleLifecycleDialogMutationError(projectError);
     }
   }
 
   async function renameThreadSubmit(event: FormEvent) {
     event.preventDefault();
     if (!renamingThread || !threadRenameValue.trim()) return;
+    setLifecycleDialogError(undefined);
     try {
       await updateThread(renamingThread.id, { title: threadRenameValue.trim() });
       setRenamingThread(undefined);
     } catch (threadError) {
-      setError(cleanError(threadError));
+      await handleLifecycleDialogMutationError(threadError);
     }
   }
 
   async function moveThreadSubmit(event: FormEvent) {
     event.preventDefault();
     if (!movingThread || !movingThreadProjectId) return;
+    setLifecycleDialogError(undefined);
     try {
       const thread = await updateThread(movingThread.id, { projectId: movingThreadProjectId });
       setMovingThread(undefined);
       setActiveProjectId(thread.projectId);
       await loadState(true);
     } catch (threadError) {
-      setError(cleanError(threadError));
+      await handleLifecycleDialogMutationError(threadError);
     }
   }
 
   async function deleteThread() {
     if (!deletingThread) return;
+    const thread = state.threads.find((item) => item.id === deletingThread.id);
+    if (!thread) {
+      setLifecycleDialogError("삭제할 대화의 최신 상태를 찾지 못했습니다.");
+      return;
+    }
+    setLifecycleDialogError(undefined);
     try {
-      await requestJson(`/api/threads/${deletingThread.id}`, { method: "DELETE" });
+      await lifecycleMutation({
+        method: "DELETE",
+        url: `/api/threads/${encodeURIComponent(deletingThread.id)}`,
+        expectedUpdatedAt: thread.updatedAt,
+      });
       if (deletingThread.id === activeThreadId) setActiveThreadId(undefined);
       setDeletingThread(undefined);
       await loadState(true);
     } catch (threadError) {
-      setError(cleanError(threadError));
+      await handleLifecycleDialogMutationError(threadError);
     }
   }
 
   async function closeTemporaryThread() {
     if (!activeThread?.temporary) return;
     try {
-      await requestJson(`/api/threads/${activeThread.id}`, { method: "DELETE" });
+      await lifecycleMutation({
+        method: "DELETE",
+        url: `/api/threads/${encodeURIComponent(activeThread.id)}`,
+        expectedUpdatedAt: activeThread.updatedAt,
+      });
       activeTemporaryThreadRef.current = undefined;
       setActiveThreadId(undefined);
       await loadState(true);
     } catch (threadError) {
-      setError(cleanError(threadError));
+      await handleLifecycleMutationError(threadError);
     }
   }
 
@@ -2388,12 +2479,14 @@ export function AriApp() {
 
   function openThreadRename(thread: ThreadView) {
     setThreadRenameValue(thread.title);
+    setLifecycleDialogError(undefined);
     setRenamingThread(thread);
     setThreadMenuId(undefined);
   }
 
   function openThreadMove(thread: ThreadView) {
     setMovingThreadProjectId(thread.projectId);
+    setLifecycleDialogError(undefined);
     setMovingThread(thread);
     setThreadMenuId(undefined);
   }
@@ -2721,13 +2814,13 @@ export function AriApp() {
                     ><MoreHorizontal size={16} /></button>
                     {projectMenuId === project.id && (
                       <div className="project-menu" role="menu" aria-label={`${project.name} 설정`} onKeyDown={(event) => handleMenuKeys(event, () => setProjectMenuId(undefined))}>
-                        <button autoFocus type="button" role="menuitem" onClick={() => { void updateProject(project.id, { pinned: !project.pinnedAt }); setProjectMenuId(undefined); }}><Pin size={16} />{project.pinnedAt ? "프로젝트 고정 해제" : "프로젝트 고정"}</button>
+                        <button autoFocus type="button" role="menuitem" onClick={() => { void quickUpdateProject(project.id, { pinned: !project.pinnedAt }); setProjectMenuId(undefined); }}><Pin size={16} />{project.pinnedAt ? "프로젝트 고정 해제" : "프로젝트 고정"}</button>
                         <button type="button" role="menuitem" onClick={() => openProjectSettings(project)}><Settings2 size={16} />프로젝트 설정</button>
-                        <button type="button" role="menuitem" onClick={() => { setRenameValue(project.name); setRenamingProject(project); setProjectMenuId(undefined); }}><Pencil size={16} />프로젝트 이름 변경</button>
-                        <button type="button" role="menuitem" onClick={() => { void updateProject(project.id, { archived: project.status !== "archived" }); setProjectMenuId(undefined); }}><Archive size={16} />{project.status === "archived" ? "프로젝트 복원" : "작업 보관"}</button>
+                        <button type="button" role="menuitem" onClick={() => { setRenameValue(project.name); setLifecycleDialogError(undefined); setRenamingProject(project); setProjectMenuId(undefined); }}><Pencil size={16} />프로젝트 이름 변경</button>
+                        <button type="button" role="menuitem" onClick={() => { void quickUpdateProject(project.id, { archived: project.status !== "archived" }); setProjectMenuId(undefined); }}><Archive size={16} />{project.status === "archived" ? "프로젝트 복원" : "작업 보관"}</button>
                         <button type="button" role="menuitem" onClick={() => { void downloadExport("project", project.id, "json"); setProjectMenuId(undefined); }}><FileText size={16} />JSON 내보내기</button>
                         <button type="button" role="menuitem" onClick={() => { void downloadExport("project", project.id, "markdown"); setProjectMenuId(undefined); }}><FileText size={16} />Markdown 내보내기</button>
-                        <button type="button" role="menuitem" className="danger" onClick={() => { setDeletingProject(project); setProjectMenuId(undefined); }}><Trash2 size={16} />제거하기</button>
+                        <button type="button" role="menuitem" className="danger" onClick={() => { setLifecycleDialogError(undefined); setDeletingProject(project); setProjectMenuId(undefined); }}><Trash2 size={16} />제거하기</button>
                       </div>
                     )}
                   </div>
@@ -2753,7 +2846,7 @@ export function AriApp() {
                           </button>
                           <div className="project-menu-anchor">
                             <button className="thread-menu-trigger" type="button" aria-label={`${thread.title} 추가 작업`} aria-haspopup="menu" aria-expanded={threadMenuId === `sidebar:${thread.id}`} onClick={() => setThreadMenuId((current) => current === `sidebar:${thread.id}` ? undefined : `sidebar:${thread.id}`)}><MoreHorizontal size={14} /></button>
-                            {threadMenuId === `sidebar:${thread.id}` && <ThreadMenu thread={thread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(thread)} move={() => openThreadMove(thread)} remove={() => { setDeletingThread(thread); setThreadMenuId(undefined); }} />}
+                            {threadMenuId === `sidebar:${thread.id}` && <ThreadMenu thread={thread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(thread)} move={() => openThreadMove(thread)} remove={() => { setLifecycleDialogError(undefined); setDeletingThread(thread); setThreadMenuId(undefined); }} />}
                           </div>
                         </div>
                       ))}
@@ -2864,7 +2957,7 @@ export function AriApp() {
                   <span>{activeThread?.temporary ? "TEMPORARY CHAT" : activeThread?.mode === "work" ? "WORK" : "CHAT"}</span>
                   <h1>{activeThread?.title}</h1>
                 </div>
-                {activeThread?.temporary ? <button className="temporary-close" type="button" onClick={() => void closeTemporaryThread()}>임시 대화 종료</button> : activeThread && <div className="project-menu-anchor"><button className="icon-button" type="button" aria-label="대화 메뉴" aria-haspopup="menu" aria-expanded={threadMenuId === `header:${activeThread.id}`} onClick={() => setThreadMenuId((current) => current === `header:${activeThread.id}` ? undefined : `header:${activeThread.id}`)}><MoreHorizontal size={18} /></button>{threadMenuId === `header:${activeThread.id}` && <ThreadMenu thread={activeThread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(activeThread)} move={() => openThreadMove(activeThread)} remove={() => { setDeletingThread(activeThread); setThreadMenuId(undefined); }} />}</div>}
+                {activeThread?.temporary ? <button className="temporary-close" type="button" onClick={() => void closeTemporaryThread()}>임시 대화 종료</button> : activeThread && <div className="project-menu-anchor"><button className="icon-button" type="button" aria-label="대화 메뉴" aria-haspopup="menu" aria-expanded={threadMenuId === `header:${activeThread.id}`} onClick={() => setThreadMenuId((current) => current === `header:${activeThread.id}` ? undefined : `header:${activeThread.id}`)}><MoreHorizontal size={18} /></button>{threadMenuId === `header:${activeThread.id}` && <ThreadMenu thread={activeThread} projects={activeProjects} close={() => setThreadMenuId(undefined)} updateThread={quickUpdateThread} exportData={downloadExport} rename={() => openThreadRename(activeThread)} move={() => openThreadMove(activeThread)} remove={() => { setLifecycleDialogError(undefined); setDeletingThread(activeThread); setThreadMenuId(undefined); }} />}</div>}
               </div>
               {messages.map((message) => (
                 <article key={message.id} className={`message ${message.role}`}>
@@ -2896,7 +2989,7 @@ export function AriApp() {
         </div>
 
         <div className="composer-wrap">
-          {error && <div className="error-banner"><XCircle size={16} /><span>{error}</span><button onClick={() => setError(undefined)} aria-label="오류 닫기"><X size={15} /></button></div>}
+          {error && <div className="error-banner" role="alert"><XCircle size={16} /><span>{error}</span><button type="button" onClick={() => setError(undefined)} aria-label="오류 닫기"><X size={15} /></button></div>}
           <form className="composer" onSubmit={sendMessage}>
             <textarea
               ref={composerRef}
@@ -3214,6 +3307,13 @@ export function AriApp() {
                 <WorkspaceFilesPanel
                   key={`${activeProjectId ?? "none"}:${workspaceRevision}:${instanceId}`}
                   projectId={activeProjectId}
+                  projectUpdatedAt={activeProject?.updatedAt}
+                  lifecycleLedger={lifecycleOperationsRef.current}
+                  onProjectUpdated={async (updatedAt) => {
+                    if (activeProjectId) applyProjectUpdatedAt(activeProjectId, updatedAt);
+                    await loadState(true);
+                  }}
+                  onConflict={() => loadState(true)}
                   onClose={() => setInspectorOpen(false)}
                 />
               );
@@ -3394,19 +3494,20 @@ export function AriApp() {
       )}
 
       {renamingProject && (
-        <AccessibleDialog title="프로젝트 이름 변경" onClose={() => setRenamingProject(undefined)}>
+        <AccessibleDialog title="프로젝트 이름 변경" onClose={() => { setLifecycleDialogError(undefined); setRenamingProject(undefined); }}>
           <form onSubmit={renameProject}>
             <div className="modal-icon"><Pencil size={21} /></div>
             <h2>프로젝트 이름 변경</h2>
             <p>이 프로젝트의 기존 대화와 Work 기록은 그대로 유지됩니다.</p>
             <label>프로젝트 이름<input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={80} /></label>
-            <div className="modal-actions"><button type="button" onClick={() => setRenamingProject(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+            <LifecycleDialogAlert message={lifecycleDialogError} />
+            <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setRenamingProject(undefined); }}>취소</button><button className="primary" type="submit">저장</button></div>
           </form>
         </AccessibleDialog>
       )}
 
       {editingProject && (
-        <AccessibleDialog title="프로젝트 설정" onClose={() => setEditingProject(undefined)} className="project-settings-dialog">
+        <AccessibleDialog title="프로젝트 설정" onClose={() => { setLifecycleDialogError(undefined); setEditingProject(undefined); }} className="project-settings-dialog">
           <form onSubmit={saveProjectSettings}>
             <div className="modal-icon"><Settings2 size={21} /></div>
             <h2>프로젝트 설정</h2>
@@ -3415,51 +3516,67 @@ export function AriApp() {
             <label>설명<textarea value={projectDescription} onChange={(event) => setProjectDescription(event.target.value)} rows={3} maxLength={500} placeholder="프로젝트의 목적과 범위" /></label>
             <label>프로젝트 지침<textarea value={projectInstructions} onChange={(event) => setProjectInstructions(event.target.value)} rows={7} maxLength={10000} placeholder="이 프로젝트에서 Ari와 하위 Agent가 항상 따라야 할 지침" /></label>
             <label>데이터 민감도<select value={projectSensitivity} onChange={(event) => setProjectSensitivity(event.target.value as typeof projectSensitivity)}><option value="public">공개</option><option value="internal">내부</option><option value="confidential">기밀</option></select></label>
-            <ProjectWorkspaceSettings projectId={editingProject.id} onChanged={() => setWorkspaceRevision((value) => value + 1)} />
-            <div className="modal-actions"><button type="button" onClick={() => setEditingProject(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+            <ProjectWorkspaceSettings
+              projectId={editingProject.id}
+              projectUpdatedAt={state.projects.find((project) =>
+                project.id === editingProject.id)?.updatedAt ?? editingProject.updatedAt}
+              lifecycleLedger={lifecycleOperationsRef.current}
+              onChanged={async (updatedAt) => {
+                applyProjectUpdatedAt(editingProject.id, updatedAt);
+                setWorkspaceRevision((value) => value + 1);
+                await loadState(true);
+              }}
+              onConflict={() => loadState(true)}
+            />
+            <LifecycleDialogAlert message={lifecycleDialogError} />
+            <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setEditingProject(undefined); }}>취소</button><button className="primary" type="submit">저장</button></div>
           </form>
         </AccessibleDialog>
       )}
 
       {deletingProject && (
-        <AccessibleDialog title="프로젝트 제거 확인" onClose={() => setDeletingProject(undefined)}>
+        <AccessibleDialog title="프로젝트 제거 확인" onClose={() => { setLifecycleDialogError(undefined); setDeletingProject(undefined); }}>
           <div className="modal-icon"><Trash2 size={21} /></div>
           <h2>프로젝트를 제거할까요?</h2>
           <p>프로젝트의 대화와 완료된 Work 기록이 함께 삭제됩니다. 실행 중인 Work가 있거나 마지막 활성 프로젝트라면 서버가 삭제를 거절합니다.</p>
-          <div className="modal-actions"><button type="button" onClick={() => setDeletingProject(undefined)}>취소</button><button className="danger-button" type="button" onClick={() => void deleteProject()}>제거하기</button></div>
+          <LifecycleDialogAlert message={lifecycleDialogError} />
+          <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setDeletingProject(undefined); }}>취소</button><button className="danger-button" type="button" onClick={() => void deleteProject()}>제거하기</button></div>
         </AccessibleDialog>
       )}
 
       {renamingThread && (
-        <AccessibleDialog title="대화 이름 변경" onClose={() => setRenamingThread(undefined)}>
+        <AccessibleDialog title="대화 이름 변경" onClose={() => { setLifecycleDialogError(undefined); setRenamingThread(undefined); }}>
           <form onSubmit={renameThreadSubmit}>
             <div className="modal-icon"><Pencil size={21} /></div>
             <h2>대화 이름 변경</h2>
             <p>메시지와 Work 기록은 그대로 유지됩니다.</p>
             <label>대화 이름<input autoFocus value={threadRenameValue} onChange={(event) => setThreadRenameValue(event.target.value)} maxLength={120} /></label>
-            <div className="modal-actions"><button type="button" onClick={() => setRenamingThread(undefined)}>취소</button><button className="primary" type="submit">저장</button></div>
+            <LifecycleDialogAlert message={lifecycleDialogError} />
+            <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setRenamingThread(undefined); }}>취소</button><button className="primary" type="submit">저장</button></div>
           </form>
         </AccessibleDialog>
       )}
 
       {movingThread && (
-        <AccessibleDialog title="대화 이동" onClose={() => setMovingThread(undefined)}>
+        <AccessibleDialog title="대화 이동" onClose={() => { setLifecycleDialogError(undefined); setMovingThread(undefined); }}>
           <form onSubmit={moveThreadSubmit}>
             <div className="modal-icon"><Folder size={21} /></div>
             <h2>다른 프로젝트로 이동</h2>
             <p>실행 중인 Work가 있으면 서버가 이동을 거절합니다.</p>
             <label>대상 프로젝트<select autoFocus value={movingThreadProjectId} onChange={(event) => setMovingThreadProjectId(event.target.value)}>{activeProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
-            <div className="modal-actions"><button type="button" onClick={() => setMovingThread(undefined)}>취소</button><button className="primary" type="submit">이동</button></div>
+            <LifecycleDialogAlert message={lifecycleDialogError} />
+            <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setMovingThread(undefined); }}>취소</button><button className="primary" type="submit">이동</button></div>
           </form>
         </AccessibleDialog>
       )}
 
       {deletingThread && (
-        <AccessibleDialog title="대화 삭제 확인" onClose={() => setDeletingThread(undefined)}>
+        <AccessibleDialog title="대화 삭제 확인" onClose={() => { setLifecycleDialogError(undefined); setDeletingThread(undefined); }}>
           <div className="modal-icon"><Trash2 size={21} /></div>
           <h2>대화를 삭제할까요?</h2>
           <p>메시지, Work, Task와 Event가 함께 삭제됩니다. 집계 사용량은 식별자를 제거한 뒤 유지되며 실행 중인 Work가 있으면 삭제되지 않습니다.</p>
-          <div className="modal-actions"><button type="button" onClick={() => setDeletingThread(undefined)}>취소</button><button className="danger-button" type="button" onClick={() => void deleteThread()}>삭제</button></div>
+          <LifecycleDialogAlert message={lifecycleDialogError} />
+          <div className="modal-actions"><button type="button" onClick={() => { setLifecycleDialogError(undefined); setDeletingThread(undefined); }}>취소</button><button className="danger-button" type="button" onClick={() => void deleteThread()}>삭제</button></div>
         </AccessibleDialog>
       )}
 
