@@ -242,6 +242,12 @@ import {
 } from "@/agent-host/orchestration/orchestration-host-protocol";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@/agent-host/orchestration/orchestration-protocol-v1";
 import {
+  assistantScheduleGetParamsSchema,
+  assistantScheduleGetResultSchema,
+  assistantScheduleHistoryParamsSchema,
+  assistantScheduleHistoryResultSchema,
+  assistantScheduleListParamsSchema,
+  assistantScheduleListResultSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionAckResultSchema,
   assistantScheduleExecutionClaimParamsSchema,
@@ -258,6 +264,8 @@ import {
   type AssistantScheduleExecutionDeferParams,
   type AssistantScheduleExecutionRenewParams,
   type AssistantScheduleExecutionRequestParams,
+  type AssistantScheduleHistoryParams,
+  type AssistantScheduleListParams,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
 import {
   assistantNotificationDeliveryAckParamsSchema,
@@ -785,6 +793,37 @@ export class AgentHostClient {
     const input = parseClientInput(projectTemplateUpsertParamsSchema, params);
     const result = await this.rpc<unknown>("agent.template.upsertProject", input, input.idempotencyKey);
     return parseHostResult(templateRegistryMutationResultSchema, result);
+  }
+
+  async getAssistantSchedule(scheduleId: string) {
+    const input = parseClientInput(assistantScheduleGetParamsSchema, {
+      scheduleId,
+    });
+    return parseHostResult(
+      assistantScheduleGetResultSchema,
+      await this.rpc<unknown>("assistant.schedule.get", input),
+    );
+  }
+
+  async listAssistantSchedules(params: AssistantScheduleListParams = {}) {
+    const input = parseClientInput(assistantScheduleListParamsSchema, params);
+    return parseHostResult(
+      assistantScheduleListResultSchema,
+      await this.rpc<unknown>("assistant.schedule.list", input),
+    );
+  }
+
+  async listAssistantScheduleHistory(
+    params: AssistantScheduleHistoryParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleHistoryParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleHistoryResultSchema,
+      await this.rpc<unknown>("assistant.schedule.history", input),
+    );
   }
 
   async claimScheduledExecutions(

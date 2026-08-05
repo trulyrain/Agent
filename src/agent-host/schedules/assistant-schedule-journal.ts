@@ -1,11 +1,22 @@
+import { z } from "zod";
+
 import type { AgentHostDatabase } from "../database";
-import { sha256 } from "../canonical";
-import { AgentHostConflictError, AgentHostIntegrityError } from "../errors";
+import { canonicalJson, sha256 } from "../canonical";
+import {
+  AgentHostConflictError,
+  AgentHostError,
+  AgentHostIntegrityError,
+} from "../errors";
 import {
   assistantScheduleCreateParamsSchema,
   assistantScheduleDispatchJobSchema,
   assistantScheduleDispatchParamsSchema,
   assistantScheduleDueDispatchParamsSchema,
+  assistantScheduleHistoryActionSchema,
+  assistantScheduleHistoryEntrySchema,
+  assistantScheduleHistoryParamsSchema,
+  assistantScheduleListParamsSchema,
+  assistantScheduleReadModelSchema,
   assistantScheduleSchema,
   assistantScheduleTransitionParamsSchema,
   assistantScheduleUpdateParamsSchema,
@@ -13,12 +24,60 @@ import {
   type AssistantScheduleCreateParams,
   type AssistantScheduleDispatchParams,
   type AssistantScheduleDueDispatchParams,
+  type AssistantScheduleHistoryParams,
+  type AssistantScheduleListParams,
+  type AssistantScheduleReadModel,
   type AssistantScheduleTransitionParams,
   type AssistantScheduleUpdateParams,
 } from "./assistant-schedule-protocol";
 import { nextScheduleOccurrence } from "./assistant-schedule-recurrence";
 
 const TYPE = "assistant-schedule";
+const LIST_CURSOR_DOMAIN = "ari:assistant-schedule-list-cursor:v1";
+const HISTORY_CURSOR_DOMAIN = "ari:assistant-schedule-history-cursor:v1";
+const timestampSchema = z.string().datetime();
+const scheduleIdSchema = z.string().trim().min(2).max(160)
+  .regex(/^[a-z0-9][a-z0-9._:-]*$/u);
+const scheduleStateSchema = z.enum([
+  "paused",
+  "active",
+  "completed",
+  "archived",
+]);
+const listCursorCoreSchema = z.object({
+  schemaVersion: z.literal(1),
+  createdAt: timestampSchema,
+  scheduleId: scheduleIdSchema,
+  projectId: z.string().uuid().nullable(),
+  states: z.array(scheduleStateSchema).min(1).max(4),
+}).strict();
+const listCursorPayloadSchema = listCursorCoreSchema.extend({
+  integrity: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
+const historyCursorCoreSchema = z.object({
+  schemaVersion: z.literal(1),
+  scheduleId: scheduleIdSchema,
+  beforeVersion: z.number().int().positive().safe(),
+}).strict();
+const historyCursorPayloadSchema = historyCursorCoreSchema.extend({
+  integrity: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
+const emptyHistoryPayloadSchema = z.object({}).strict();
+const activatedHistoryPayloadSchema = z.object({
+  nextRunAt: timestampSchema,
+}).strict();
+const dispatchedHistoryPayloadSchema = z.object({
+  scheduledFor: timestampSchema,
+  nextRunAt: z.union([timestampSchema, z.literal("none")]),
+  jobId: scheduleIdSchema.optional(),
+}).strict();
+const skippedHistoryPayloadSchema = z.object({
+  scheduledFor: timestampSchema,
+  nextRunAt: z.union([timestampSchema, z.literal("none")]),
+}).strict();
+
+type ListCursorPosition = z.infer<typeof listCursorCoreSchema>;
+type HistoryCursorPosition = z.infer<typeof historyCursorCoreSchema>;
 
 export class AssistantScheduleJournal {
   constructor(private readonly database: AgentHostDatabase) {}
@@ -37,6 +96,84 @@ export class AssistantScheduleJournal {
     return this.database.listAggregateStates(TYPE)
       .map((item) => assistantScheduleSchema.parse(item.payload))
       .filter((item) => !projectId || item.projectId === projectId);
+  }
+
+  getReadModel(scheduleId: string): AssistantScheduleReadModel | undefined {
+    const schedule = this.get(scheduleId);
+    return schedule ? scheduleReadModel(schedule) : undefined;
+  }
+
+  listReadPage(raw: AssistantScheduleListParams = {}) {
+    const input = assistantScheduleListParamsSchema.parse(raw);
+    const cursor = input.cursor
+      ? decodeScheduleListCursor(input.cursor, input)
+      : undefined;
+    const schedules = this.database.listAssistantScheduleAggregateStates({
+      projectId: input.projectId,
+      states: input.states,
+      limit: input.limit,
+      cursor,
+    }).map((item) => {
+      const parsed = assistantScheduleSchema.safeParse(item.payload);
+      if (
+        !parsed.success ||
+        parsed.data.scheduleId !== item.aggregateId ||
+        parsed.data.version !== item.version ||
+        parsed.data.state !== item.state ||
+        parsed.data.createdAt !== item.createdAt
+      ) {
+        throw new AgentHostIntegrityError(
+          "An assistant schedule list aggregate is invalid.",
+        );
+      }
+      return scheduleReadModel(parsed.data);
+    });
+    const hasMore = schedules.length > input.limit;
+    const page = schedules.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      schedules: page,
+      ...(hasMore && last
+        ? { nextCursor: encodeScheduleListCursor(last, input) }
+        : {}),
+    };
+  }
+
+  historyPage(raw: AssistantScheduleHistoryParams) {
+    const input = assistantScheduleHistoryParamsSchema.parse(raw);
+    if (!this.get(input.scheduleId)) {
+      throw new AgentHostError(
+        "not_found",
+        "The assistant schedule does not exist.",
+        404,
+      );
+    }
+    const cursor = input.cursor
+      ? decodeScheduleHistoryCursor(input.cursor, input.scheduleId)
+      : undefined;
+    const records = this.database.listAssistantScheduleHistory({
+      scheduleId: input.scheduleId,
+      limit: input.limit,
+      beforeVersion: cursor?.beforeVersion,
+    }).map((record) => ({
+      version: record.aggregateVersion,
+      entry: scheduleHistoryEntry(input.scheduleId, record),
+    }));
+    const hasMore = records.length > input.limit;
+    const page = records.slice(0, input.limit);
+    const lastRecord = page.at(-1);
+    return {
+      entries: page.map((record) => record.entry),
+      ...(hasMore && lastRecord
+        ? {
+            nextCursor: encodeScheduleHistoryCursor({
+              schemaVersion: 1,
+              scheduleId: input.scheduleId,
+              beforeVersion: lastRecord.version,
+            }),
+          }
+        : {}),
+    };
   }
 
   create(raw: AssistantScheduleCreateParams) {
@@ -289,4 +426,209 @@ export class AssistantScheduleJournal {
     });
     return { schedule: this.get(schedule.scheduleId)!, replayed: result.replayed };
   }
+}
+
+function scheduleReadModel(
+  schedule: AssistantSchedule,
+): AssistantScheduleReadModel {
+  return assistantScheduleReadModelSchema.parse({
+    schemaVersion: schedule.schemaVersion,
+    scheduleId: schedule.scheduleId,
+    version: schedule.version,
+    displayName: schedule.displayName,
+    projectId: schedule.projectId,
+    ...(schedule.threadId ? { threadId: schedule.threadId } : {}),
+    mode: schedule.mode,
+    trigger: schedule.trigger,
+    state: schedule.state,
+    misfirePolicy: schedule.misfirePolicy,
+    overlapPolicy: schedule.overlapPolicy,
+    ...(schedule.nextRunAt ? { nextRunAt: schedule.nextRunAt } : {}),
+    ...(schedule.lastScheduledFor
+      ? { lastScheduledFor: schedule.lastScheduledFor }
+      : {}),
+    ...(schedule.lastDispatchedAt
+      ? { lastDispatchedAt: schedule.lastDispatchedAt }
+      : {}),
+    ...(schedule.lastEvaluatedFor
+      ? { lastEvaluatedFor: schedule.lastEvaluatedFor }
+      : {}),
+    ...(schedule.lastOutcome ? { lastOutcome: schedule.lastOutcome } : {}),
+    compositionStatus: schedule.composition ? "captured" : "missing",
+    createdAt: schedule.createdAt,
+    updatedAt: schedule.updatedAt,
+  });
+}
+
+function scheduleHistoryEntry(
+  scheduleId: string,
+  record: {
+    aggregateVersion: number;
+    eventType: string;
+    payload: unknown;
+    createdAt: string;
+  },
+) {
+  const prefix = "assistant.schedule.";
+  if (!record.eventType.startsWith(prefix)) {
+    throw new AgentHostIntegrityError(
+      "An assistant schedule history event type is invalid.",
+    );
+  }
+  const action = assistantScheduleHistoryActionSchema.safeParse(
+    record.eventType.slice(prefix.length),
+  );
+  if (!action.success) {
+    throw new AgentHostIntegrityError(
+      "An assistant schedule history event is invalid.",
+    );
+  }
+  const payload = safeScheduleHistoryPayload(action.data, record.payload);
+  return assistantScheduleHistoryEntrySchema.parse({
+    schemaVersion: 1,
+    scheduleId,
+    scheduleVersion: record.aggregateVersion,
+    action: action.data,
+    occurredAt: record.createdAt,
+    ...(payload.scheduledFor
+      ? { scheduledFor: payload.scheduledFor }
+      : {}),
+    ...(payload.nextRunAt && payload.nextRunAt !== "none"
+      ? { nextRunAt: payload.nextRunAt }
+      : {}),
+  });
+}
+
+function safeScheduleHistoryPayload(
+  action: z.infer<typeof assistantScheduleHistoryActionSchema>,
+  payload: unknown,
+): { scheduledFor?: string; nextRunAt?: string } {
+  const parsed = (() => {
+    switch (action) {
+      case "created":
+      case "updated":
+      case "paused":
+      case "archived":
+        return emptyHistoryPayloadSchema.safeParse(payload);
+      case "activated":
+        return activatedHistoryPayloadSchema.safeParse(payload);
+      case "dispatched":
+        return dispatchedHistoryPayloadSchema.safeParse(payload);
+      case "misfire-skipped":
+      case "overlap-skipped":
+        return skippedHistoryPayloadSchema.safeParse(payload);
+    }
+  })();
+  if (!parsed?.success) {
+    throw new AgentHostIntegrityError(
+      "An assistant schedule history event payload is invalid.",
+    );
+  }
+  const data = parsed.data as {
+    scheduledFor?: string;
+    nextRunAt?: string;
+  };
+  return {
+    ...(data.scheduledFor ? { scheduledFor: data.scheduledFor } : {}),
+    ...(data.nextRunAt ? { nextRunAt: data.nextRunAt } : {}),
+  };
+}
+
+function encodeScheduleListCursor(
+  schedule: Pick<AssistantScheduleReadModel, "createdAt" | "scheduleId">,
+  filter: Pick<AssistantScheduleListParams, "projectId" | "states">,
+): string {
+  const core = listCursorCoreSchema.parse({
+    schemaVersion: 1,
+    createdAt: schedule.createdAt,
+    scheduleId: schedule.scheduleId,
+    projectId: filter.projectId ?? null,
+    states: filter.states ?? ["paused", "active", "completed"],
+  });
+  const payload = listCursorPayloadSchema.parse({
+    ...core,
+    integrity: scheduleCursorIntegrity(LIST_CURSOR_DOMAIN, core),
+  });
+  return Buffer.from(canonicalJson(payload), "utf8").toString("base64url");
+}
+
+function decodeScheduleListCursor(
+  cursor: string,
+  filter: Pick<AssistantScheduleListParams, "projectId" | "states">,
+): Pick<ListCursorPosition, "createdAt" | "scheduleId"> {
+  const parsed = decodeScheduleCursor(
+    cursor,
+    listCursorPayloadSchema,
+    LIST_CURSOR_DOMAIN,
+  );
+  if (
+    parsed.projectId !== (filter.projectId ?? null) ||
+    canonicalJson(parsed.states) !== canonicalJson(
+      filter.states ?? ["paused", "active", "completed"],
+    )
+  ) {
+    throw invalidScheduleCursor();
+  }
+  return {
+    createdAt: parsed.createdAt,
+    scheduleId: parsed.scheduleId,
+  };
+}
+
+function encodeScheduleHistoryCursor(core: HistoryCursorPosition): string {
+  const payload = historyCursorPayloadSchema.parse({
+    ...core,
+    integrity: scheduleCursorIntegrity(HISTORY_CURSOR_DOMAIN, core),
+  });
+  return Buffer.from(canonicalJson(payload), "utf8").toString("base64url");
+}
+
+function decodeScheduleHistoryCursor(
+  cursor: string,
+  scheduleId: string,
+): HistoryCursorPosition {
+  const parsed = decodeScheduleCursor(
+    cursor,
+    historyCursorPayloadSchema,
+    HISTORY_CURSOR_DOMAIN,
+  );
+  if (parsed.scheduleId !== scheduleId) throw invalidScheduleCursor();
+  return parsed;
+}
+
+function decodeScheduleCursor<Output extends { integrity: string }>(
+  cursor: string,
+  schema: z.ZodType<Output>,
+  domain: string,
+): Output {
+  try {
+    const bytes = Buffer.from(cursor, "base64url");
+    if (bytes.toString("base64url") !== cursor) throw new Error("non-canonical");
+    const parsed = schema.parse(JSON.parse(bytes.toString("utf8")));
+    const { integrity, ...core } = parsed;
+    if (integrity !== scheduleCursorIntegrity(domain, core)) {
+      throw new Error("integrity");
+    }
+    if (
+      Buffer.from(canonicalJson(parsed), "utf8").toString("base64url") !==
+      cursor
+    ) {
+      throw new Error("non-canonical");
+    }
+    return parsed;
+  } catch {
+    throw invalidScheduleCursor();
+  }
+}
+
+function scheduleCursorIntegrity(domain: string, core: unknown): string {
+  return sha256(`${domain}\0${canonicalJson(core)}`);
+}
+
+function invalidScheduleCursor() {
+  return new AgentHostError(
+    "invalid_request",
+    "The assistant schedule cursor is invalid or does not match its query.",
+    400,
+  );
 }

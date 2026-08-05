@@ -494,9 +494,15 @@ claim limit/lease/defer는 서버가 고정한다. 표시 성공 뒤에만 ACK�
 defer하지 않으며 stable tag와 durable lease로 중복 가능성을 줄인다. ACK/defer 응답 유실의
 durable exact replay는 아직 보장하지 않는다.
 
+이어지는 Schedule read-only slice는 Host `get/list/history` RPC, Project/state 선필터,
+archived 기본 제외, `(createdAt, scheduleId)`/version cursor와 content-safe projection을
+추가했다. same-origin Web API는 filter/path-bound cursor와 모든 응답 `no-store`를 유지한다.
+Agent IDE의 독립 Schedules surface는 desktop/768px/360px에서 목록·상세·안전한 이력,
+pagination, keyboard/tab과 compact focus restore를 제공하며 Host 장애를 composer와 격리한다.
+
 approval gate 알림 producer, native desktop toast와 closed-page push, Schedule
-create/edit/pause/resume/archive/history UI는 아직 구현하지 않았다. 따라서 AC10-07/08은
-각각 부분 충족/미충족이며, 이 후속과 AC-10G 및 AC-10D 운영 결합 canary 전에는 Scheduled
+create/edit/activate/pause/resume/archive mutation UI는 아직 구현하지 않았다. 따라서 AC10-07/08은
+각각 부분 충족이며, 이 후속과 AC-10G 및 AC-10D 운영 결합 canary 전에는 Scheduled
 기능 전체를 완료로 표시하지 않는다.
 
 ## 첫 구현 묶음

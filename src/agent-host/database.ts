@@ -4939,6 +4939,116 @@ export class AgentHostDatabase {
     });
   }
 
+  listAssistantScheduleAggregateStates(input: {
+    projectId?: string;
+    states: readonly ("paused" | "active" | "completed" | "archived")[];
+    limit?: number;
+    cursor?: { createdAt: string; scheduleId: string };
+  }): Array<{
+    aggregateId: string;
+    state: string;
+    version: number;
+    payload: unknown;
+    createdAt: string;
+  }> {
+    const limit = Math.max(
+      2,
+      Math.min(501, Math.trunc(input.limit ?? 100) + 1),
+    );
+    const rows = this.database
+      .prepare(
+        `SELECT aggregate_id, state, version, payload_json,
+                json_extract(payload_json, '$.createdAt') AS schedule_created_at
+         FROM aggregate_states
+         WHERE aggregate_type = 'assistant-schedule'
+           AND (? IS NULL OR json_extract(payload_json, '$.projectId') = ?)
+           AND state IN (SELECT value FROM json_each(?))
+           AND (
+             ? IS NULL
+             OR json_extract(payload_json, '$.createdAt') < ?
+             OR (
+               json_extract(payload_json, '$.createdAt') = ?
+               AND aggregate_id < ?
+             )
+           )
+         ORDER BY json_extract(payload_json, '$.createdAt') DESC,
+                  aggregate_id DESC
+         LIMIT ?`,
+      )
+      .all(
+        input.projectId ?? null,
+        input.projectId ?? null,
+        JSON.stringify(input.states),
+        input.cursor?.createdAt ?? null,
+        input.cursor?.createdAt ?? null,
+        input.cursor?.createdAt ?? null,
+        input.cursor?.scheduleId ?? null,
+        limit,
+      ) as Array<AggregateRow & {
+        aggregate_id: string;
+        schedule_created_at: unknown;
+      }>;
+    return rows.map((row) => {
+      if (typeof row.schedule_created_at !== "string") {
+        throw new AgentHostIntegrityError(
+          "An assistant schedule list aggregate is missing its creation timestamp.",
+        );
+      }
+      return {
+        aggregateId: row.aggregate_id,
+        state: row.state,
+        version: row.version,
+        payload: JSON.parse(row.payload_json),
+        createdAt: row.schedule_created_at,
+      };
+    });
+  }
+
+  listAssistantScheduleHistory(input: {
+    scheduleId: string;
+    limit?: number;
+    beforeVersion?: number;
+  }): Array<{
+    aggregateVersion: number;
+    eventType: string;
+    payload: unknown;
+    createdAt: string;
+  }> {
+    assertRuntimeIdentifier(input.scheduleId, "Assistant schedule ID");
+    const limit = Math.max(
+      2,
+      Math.min(501, Math.trunc(input.limit ?? 100) + 1),
+    );
+    const rows = this.database
+      .prepare(
+        `SELECT aggregate_version, event_type, payload_json,
+                created_at
+         FROM outbox_events
+         WHERE aggregate_type = 'assistant-schedule'
+           AND aggregate_id = ?
+           AND (? IS NULL OR aggregate_version < ?)
+         ORDER BY aggregate_version DESC
+         LIMIT ?`,
+      )
+      .all(
+        input.scheduleId,
+        input.beforeVersion ?? null,
+        input.beforeVersion ?? null,
+        limit,
+      ) as Array<{
+        aggregate_version: number;
+        event_type: string;
+        payload_json: string;
+        created_at: string;
+      }>;
+    return rows.map((row) => ({
+      aggregateVersion: row.aggregate_version,
+      eventType: row.event_type,
+      payload: JSON.parse(row.payload_json),
+      createdAt: row.created_at,
+    }));
+  }
+
   listOutbox(afterSequence = 0, limit = 100): OutboxEventRecord[] {
     const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     const rows = this.database

@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core와 AC-10F notification API·Inbox·Settings·page-open Web consumer 첫 slice 구현. Scheduled CRUD/history·승인 알림·native/closed-page delivery·운영 결합 canary·AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core와 AC-10F notification Web slice 및 Schedule read-only 목록·상세·이력 slice 구현. Schedule mutation·승인 알림·native/closed-page delivery·운영 결합 canary·AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -174,9 +174,30 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   scan/sort 비용이 증가한다. AC-10G 운영 전 dedicated indexed projection 또는 명시적 보존
   상한과 성능 canary를 추가해야 한다.
 
+### AC-10F Schedule read-only Web slice
+
+- Agent Host는 `assistant.schedule.get/list/history` typed RPC를 제공한다. 목록은 Project와
+  상태를 SQL에서 bounded limit 전에 적용하고 기본 범위에서 archived를 제외한다.
+  `(createdAt, scheduleId)` keyset cursor는 같은 생성시각과 재시작 뒤에도 순서를 유지하며
+  Project/state 조건에, history cursor는 exact Schedule과 version 순서에 결합된다. cursor는
+  pagination token일 뿐 권한 경계가 아니며 모든 필터는 cursor와 별도로 다시 검증한다.
+- Host read model과 Web public projection은 request blob/hash/count/reference, frozen composition
+  binding, Provider/runtime/model, queue job/event identity와 절대 경로를 반환하지 않는다.
+  composition은 `captured|missing` 상태만 공개한다. 없는 Schedule의 detail/history는 고정
+  `404`이며 모든 성공·오류 응답은 `no-store`다.
+- same-origin loopback API는 빈 값·중복·미지원 query를 거절하고 최대 50개만 허용한다.
+  Web cursor는 Project/states 또는 path의 Schedule ID와 일치하지 않으면 Host 호출 전에
+  `400`으로 닫힌다.
+- Web Agent IDE의 독립 `Schedules` surface는 목록, cursor 더 보기, Project/state 필터,
+  next/last dispatch, 정책, 구성 상태와 안전한 이력을 읽기 전용으로 표시한다. 목록·상세는
+  독립 스크롤하며 560px 이하 pane에서는 단일 목록/상세 전환과 focus restore를 사용한다.
+  Schedule Host 장애는 Chat composer와 다른 Workbench surface를 차단하지 않는다.
+- 생성·수정·활성화·일시정지·재개·보관 control은 아직 노출하지 않는다. “실행 요청 전달”은
+  Work 완료가 아니며 실제 결과와 산출물은 Inbox/Run에서 확인하도록 표시한다.
+
 ## 아직 활성화하지 않는 기능
 
-- Schedule create/edit/pause/resume/archive/history UI
+- Schedule create/edit/activate/pause/resume/archive mutation UI
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
@@ -271,9 +292,22 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   mocked policy API와 fake Notification 기반 Settings E2E는 desktop/768px/360px 3개 viewport에서
   통과했지만 실제 Host→Inbox→OS notification→ACK 결합 canary로 해석하지 않는다.
 
+## AC-10F Schedule read-only Web evidence
+
+- Host Project/state 선필터, archived 기본 제외, equal-createdAt keyset, restart continuation,
+  filter-bound cursor, detail/history 404와 content-safe projection을 검증했다.
+- same-origin list/detail/history API의 빈 값·중복·미지원 query 거절, Project/state/path-bound
+  Web cursor, 모든 성공·오류 `no-store`와 request/composition/job identity 비노출을 검증했다.
+- focused Host/API/UI 검증 6 files / 73 tests와 전체 gate 214 files / 1,463 tests,
+  secret scan, typecheck, Agent Host build, 전체 lint, production build와 Host restart recovery를
+  통과했다. mocked Schedule API E2E 6건은 desktop/768px/360px에서 pagination, keyboard/tab,
+  540px 동적 pane focus restore, keyboard Project 전환과 exact projectId 재조회, overflow·전체
+  axe 접근성과 Host 503의 composer 격리를 통과했다. 이는 실제 Provider로
+  예약 Work를 실행한 운영 canary가 아니며 Schedule mutation 완료로 해석하지 않는다.
+
 ## Rollback
 
-AC-10A~E와 AC-10F notification Web slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~E와 AC-10F notification/Schedule read-only Web slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
 `assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지

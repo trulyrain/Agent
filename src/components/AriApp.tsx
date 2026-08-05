@@ -5,6 +5,7 @@ import {
   Archive,
   ArrowUp,
   Bot,
+  CalendarClock,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -84,6 +85,7 @@ import {
 } from "./AgentIdePanels";
 import { ManagedBrowserPanel } from "./ManagedBrowserPanel";
 import { PageOpenBrowserNotificationConsumer } from "./PageOpenBrowserNotificationConsumer";
+import { AssistantSchedulesPanel } from "./AssistantSchedulesPanel";
 import {
   RunReviewPanel,
   type ReviewArtifact,
@@ -2652,6 +2654,14 @@ export function AriApp() {
             )}
           </button>
           <button
+            className={`nav-row ${inspectorOpen && inspectorView === "schedules" ? "active" : ""}`}
+            type="button"
+            onClick={() => openWorkbenchSurface("schedules")}
+          >
+            <CalendarClock size={17} />
+            <span>예약 업무</span>
+          </button>
+          <button
             className={`nav-row ${inspectorOpen && inspectorView === "agents" ? "active" : ""}`}
             type="button"
             onClick={() => openWorkbenchSurface("agents")}
@@ -3247,6 +3257,25 @@ export function AriApp() {
                   hasMore={Boolean(notificationCursors[inboxFilter])}
                   loadingMore={Boolean(notificationLedgerLoading[inboxFilter])}
                   ledgerError={notificationLedgerError}
+                  locale={state.settings?.language}
+                  timeZone={state.settings?.timezone}
+                  onClose={() => setInspectorOpen(false)}
+                />
+              );
+            }
+            if (surface === "schedules") {
+              return (
+                <AssistantSchedulesPanel
+                  key={activeProjectId ?? "all-projects"}
+                  projects={state.projects.map((project) => ({
+                    id: project.id,
+                    name: project.name,
+                  }))}
+                  threads={state.threads.map((thread) => ({
+                    id: thread.id,
+                    title: thread.title,
+                  }))}
+                  activeProjectId={activeProjectId}
                   locale={state.settings?.language}
                   timeZone={state.settings?.timezone}
                   onClose={() => setInspectorOpen(false)}

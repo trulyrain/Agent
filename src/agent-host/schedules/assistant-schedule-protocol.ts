@@ -123,6 +123,130 @@ export const assistantScheduleSchema = z.object({
 
 export type AssistantSchedule = z.infer<typeof assistantScheduleSchema>;
 
+/**
+ * Content-safe Schedule projection used by read-only Host RPCs. Request blob
+ * references, composition bindings and queue job identities deliberately stay
+ * inside the Agent Host.
+ */
+export const assistantScheduleReadModelSchema = z.object({
+  schemaVersion: z.literal(1),
+  scheduleId: idSchema,
+  version: z.number().int().positive().safe(),
+  displayName: z.string().trim().min(1).max(160),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid().optional(),
+  mode: z.literal("work"),
+  trigger: assistantScheduleTriggerSchema,
+  state: z.enum(["paused", "active", "completed", "archived"]),
+  misfirePolicy: z.enum(["skip", "run-once"]),
+  overlapPolicy: z.literal("skip"),
+  nextRunAt: timestampSchema.optional(),
+  lastScheduledFor: timestampSchema.optional(),
+  lastDispatchedAt: timestampSchema.optional(),
+  lastEvaluatedFor: timestampSchema.optional(),
+  lastOutcome: z.enum([
+    "dispatched",
+    "misfire-skipped",
+    "overlap-skipped",
+  ]).optional(),
+  compositionStatus: z.enum(["captured", "missing"]),
+  createdAt: timestampSchema,
+  updatedAt: timestampSchema,
+}).strict();
+
+export type AssistantScheduleReadModel = z.infer<
+  typeof assistantScheduleReadModelSchema
+>;
+
+export const assistantScheduleReadCursorSchema = z.string()
+  .min(1)
+  .max(1024)
+  .regex(/^[A-Za-z0-9_-]+$/u);
+
+export const assistantScheduleGetParamsSchema = z.object({
+  scheduleId: idSchema,
+}).strict();
+
+export const assistantScheduleGetResultSchema = z.object({
+  schedule: assistantScheduleReadModelSchema.optional(),
+}).strict();
+
+const assistantScheduleListStatesSchema = z.array(z.enum([
+  "paused",
+  "active",
+  "completed",
+  "archived",
+])).min(1).max(4).superRefine((states, context) => {
+  const canonicalOrder = ["paused", "active", "completed", "archived"];
+  if (
+    new Set(states).size !== states.length ||
+    states.some((state, index) =>
+      canonicalOrder.indexOf(state) <=
+      (index === 0 ? -1 : canonicalOrder.indexOf(states[index - 1]!)))
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Schedule states must be unique and use canonical order.",
+    });
+  }
+});
+
+export const assistantScheduleListParamsSchema = z.object({
+  projectId: z.string().uuid().optional(),
+  states: assistantScheduleListStatesSchema.default([
+    "paused",
+    "active",
+    "completed",
+  ]),
+  limit: z.number().int().min(1).max(500).default(100),
+  cursor: assistantScheduleReadCursorSchema.optional(),
+}).strict();
+
+export type AssistantScheduleListParams = z.input<
+  typeof assistantScheduleListParamsSchema
+>;
+
+export const assistantScheduleListResultSchema = z.object({
+  schedules: z.array(assistantScheduleReadModelSchema).max(500),
+  nextCursor: assistantScheduleReadCursorSchema.optional(),
+}).strict();
+
+export const assistantScheduleHistoryActionSchema = z.enum([
+  "created",
+  "updated",
+  "activated",
+  "paused",
+  "archived",
+  "dispatched",
+  "misfire-skipped",
+  "overlap-skipped",
+]);
+
+export const assistantScheduleHistoryEntrySchema = z.object({
+  schemaVersion: z.literal(1),
+  scheduleId: idSchema,
+  scheduleVersion: z.number().int().positive().safe(),
+  action: assistantScheduleHistoryActionSchema,
+  occurredAt: timestampSchema,
+  scheduledFor: timestampSchema.optional(),
+  nextRunAt: timestampSchema.optional(),
+}).strict();
+
+export const assistantScheduleHistoryParamsSchema = z.object({
+  scheduleId: idSchema,
+  limit: z.number().int().min(1).max(500).default(100),
+  cursor: assistantScheduleReadCursorSchema.optional(),
+}).strict();
+
+export type AssistantScheduleHistoryParams = z.input<
+  typeof assistantScheduleHistoryParamsSchema
+>;
+
+export const assistantScheduleHistoryResultSchema = z.object({
+  entries: z.array(assistantScheduleHistoryEntrySchema).max(500),
+  nextCursor: assistantScheduleReadCursorSchema.optional(),
+}).strict();
+
 export const assistantScheduleCreateParamsSchema = z.object({
   idempotencyKey: idSchema,
   scheduleId: idSchema,

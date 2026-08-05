@@ -15,6 +15,28 @@ const REQUEST = {
   sha256: "a".repeat(64),
   byteCount: 128,
 };
+const COMPOSITION = {
+  schemaVersion: 1 as const,
+  snapshotId: "snapshot:schedule-read",
+  policySnapshotHash: "b".repeat(64),
+  routingPolicy: "balanced" as const,
+  assignments: [{
+    role: "main",
+    agentDefinitionId: "agent:main",
+    agentDefinitionRevision: 1,
+    packageId: "package:main",
+    packageCatalogVersion: 1,
+    packageDigestSha256: "c".repeat(64),
+    providerConnectionId: "provider:codex",
+    providerConnectionRevision: 1,
+    modelProfileId: "model:gpt",
+    modelProfileRevision: 1,
+    reasoningEffort: "medium" as const,
+    permissionPolicyId: "policy:main",
+    permissionPolicyHash: "d".repeat(64),
+  }],
+  capturedAt: "2026-08-04T00:00:00.000Z",
+};
 
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
@@ -100,6 +122,162 @@ describe("AC-10A assistant schedule journal", () => {
     expect(() => journal.pause({ idempotencyKey: "schedule:pause:stale", scheduleId: active.schedule.scheduleId, expectedVersion: 2, timestamp: "2026-08-04T02:01:00.000Z" })).toThrow(/changed/iu);
     expect(JSON.stringify(completed.schedule)).not.toContain("Morning report request body");
     database.close();
+  });
+
+  it("pages immutable creation order after SQL project/state filters across restart", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-read-"));
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    const database = new AgentHostDatabase(databasePath);
+    const journal = new AssistantScheduleJournal(database);
+    const sameCreatedAt = "2026-08-04T00:30:00.000Z";
+    for (const suffix of ["a", "b", "c"]) {
+      journal.create({
+        idempotencyKey: `schedule:create:read-${suffix}`,
+        scheduleId: `schedule:read-${suffix}`,
+        displayName: `Read ${suffix}`,
+        projectId: PROJECT_ID,
+        request: REQUEST,
+        ...(suffix === "c" ? { composition: COMPOSITION } : {}),
+        trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
+        misfirePolicy: "skip",
+        timestamp: sameCreatedAt,
+      });
+    }
+    journal.create({
+      idempotencyKey: "schedule:create:other-project",
+      scheduleId: "schedule:other-project",
+      displayName: "Other project newer item",
+      projectId: "22222222-2222-4222-8222-222222222222",
+      request: REQUEST,
+      trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T02:00:00.000Z",
+    });
+    const archived = journal.create({
+      idempotencyKey: "schedule:create:archived-newer",
+      scheduleId: "schedule:archived-newer",
+      displayName: "Archived newer item",
+      projectId: PROJECT_ID,
+      request: REQUEST,
+      trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T01:00:00.000Z",
+    });
+    journal.archive({
+      idempotencyKey: "schedule:archive:newer",
+      scheduleId: archived.schedule.scheduleId,
+      expectedVersion: archived.schedule.version,
+      timestamp: "2026-08-04T01:01:00.000Z",
+    });
+
+    const first = journal.listReadPage({ projectId: PROJECT_ID, limit: 2 });
+    expect(first.schedules.map((schedule) => schedule.scheduleId)).toEqual([
+      "schedule:read-c",
+      "schedule:read-b",
+    ]);
+    expect(first.schedules[0]).toMatchObject({ compositionStatus: "captured" });
+    expect(first.nextCursor).toBeDefined();
+    const firstJson = JSON.stringify(first);
+    expect(firstJson).not.toContain(REQUEST.blobRef);
+    expect(firstJson).not.toContain(REQUEST.sha256);
+    expect(firstJson).not.toContain("provider:codex");
+
+    const mutable = journal.get("schedule:read-a")!;
+    journal.update({
+      idempotencyKey: "schedule:update:read-a",
+      scheduleId: mutable.scheduleId,
+      expectedVersion: mutable.version,
+      displayName: "Read a updated",
+      request: REQUEST,
+      trigger: mutable.trigger,
+      misfirePolicy: mutable.misfirePolicy,
+      timestamp: "2026-08-05T10:00:00.000Z",
+    });
+    database.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    const second = restarted.listReadPage({
+      projectId: PROJECT_ID,
+      limit: 2,
+      cursor: first.nextCursor,
+    });
+    expect(second).toMatchObject({
+      schedules: [{
+        scheduleId: "schedule:read-a",
+        displayName: "Read a updated",
+        compositionStatus: "missing",
+      }],
+    });
+    expect(second).not.toHaveProperty("nextCursor");
+    expect(restarted.listReadPage({
+      projectId: PROJECT_ID,
+      states: ["archived"],
+      limit: 1,
+    }).schedules.map((schedule) => schedule.scheduleId)).toEqual([
+      "schedule:archived-newer",
+    ]);
+    expect(() => restarted.listReadPage({
+      projectId: PROJECT_ID,
+      states: ["archived"],
+      limit: 2,
+      cursor: first.nextCursor,
+    })).toThrow(/cursor/iu);
+    restartedDatabase.close();
+  });
+
+  it("returns version-keyed content-safe history and fails closed for missing schedules", async () => {
+    const { database, databasePath, journal } = await activeDailySchedule(
+      "schedule:history-safe",
+    );
+    const lease = database.acquireLease(
+      "scheduler",
+      "host-history",
+      60_000,
+      Date.parse("2026-08-05T00:00:02.000Z"),
+    );
+    journal.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-history",
+      schedulerEpoch: lease.epoch!,
+      now: "2026-08-05T00:00:02.000Z",
+    });
+    const first = journal.historyPage({
+      scheduleId: "schedule:history-safe",
+      limit: 2,
+    });
+    expect(first.entries).toMatchObject([
+      {
+        scheduleVersion: 3,
+        action: "dispatched",
+        scheduledFor: "2026-08-05T00:00:00.000Z",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+      },
+      { scheduleVersion: 2, action: "activated" },
+    ]);
+    expect(first.nextCursor).toBeDefined();
+    const serialized = JSON.stringify(first);
+    expect(serialized).not.toContain("jobId");
+    expect(serialized).not.toContain("assistant-schedule:");
+    expect(serialized).not.toContain(REQUEST.blobRef);
+    expect(serialized).not.toContain(REQUEST.sha256);
+
+    database.close();
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    expect(restarted.historyPage({
+      scheduleId: "schedule:history-safe",
+      limit: 2,
+      cursor: first.nextCursor,
+    })).toMatchObject({
+      entries: [{ scheduleVersion: 1, action: "created" }],
+    });
+    expect(() => restarted.historyPage({
+      scheduleId: "schedule:missing",
+      limit: 10,
+    })).toThrow(/does not exist/iu);
+    restartedDatabase.close();
   });
 });
 
@@ -304,7 +482,8 @@ async function activeDailySchedule(
 ) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-due-"));
   directories.push(directory);
-  const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+  const databasePath = path.join(directory, "host.sqlite");
+  const database = new AgentHostDatabase(databasePath);
   const journal = new AssistantScheduleJournal(database);
   const created = journal.create({
     idempotencyKey: `schedule:create:${scheduleId.split(":").at(-1)}`,
@@ -322,5 +501,5 @@ async function activeDailySchedule(
     expectedVersion: created.schedule.version,
     timestamp: "2026-08-04T00:30:00.000Z",
   });
-  return { database, journal };
+  return { database, databasePath, journal };
 }

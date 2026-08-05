@@ -2,6 +2,7 @@
 
 import {
   Bot,
+  CalendarClock,
   Columns2,
   FileText,
   FolderOpen,
@@ -35,6 +36,7 @@ export type WorkbenchSurfaceKind =
   | "files"
   | "terminal"
   | "inbox"
+  | "schedules"
   | "review"
   | "repositories"
   | "usage"
@@ -78,6 +80,12 @@ const surfaceMeta: Record<
   files: { title: "Files", ariaLabel: "IDE 파일 화면", icon: FolderOpen, shortcut: "Alt+3" },
   terminal: { title: "Terminal", ariaLabel: "IDE 터미널 화면", icon: SquareTerminal, shortcut: "Alt+4" },
   inbox: { title: "Inbox", ariaLabel: "IDE 받은 요청 화면", icon: Inbox, shortcut: "Alt+5" },
+  schedules: {
+    title: "Schedules",
+    ariaLabel: "IDE 예약 업무 화면",
+    icon: CalendarClock,
+    shortcut: "Alt+0",
+  },
   review: { title: "Review", ariaLabel: "IDE 검토 화면", icon: GitPullRequest, shortcut: "Alt+6" },
   repositories: {
     title: "Repositories",
@@ -197,19 +205,21 @@ export function AgentWorkbench({
       if (isEditableTarget(event.target)) return;
       if (event.altKey && !event.ctrlKey && !event.metaKey) {
         const index = Number(event.key) - 1;
-        const kind = (
-          [
-            "run",
-            "agents",
-            "files",
-            "terminal",
-            "inbox",
-            "review",
-            "repositories",
-            "usage",
-            "browser",
-          ] as const
-        )[index];
+        const kind = event.key === "0"
+          ? "schedules"
+          : (
+              [
+                "run",
+                "agents",
+                "files",
+                "terminal",
+                "inbox",
+                "review",
+                "repositories",
+                "usage",
+                "browser",
+              ] as const
+            )[index];
         if (kind) {
           event.preventDefault();
           activateSurface(kind);
@@ -937,6 +947,7 @@ function validNode(value: unknown, depth = 0): value is WorkbenchNode {
           "files",
           "terminal",
           "inbox",
+          "schedules",
           "review",
           "repositories",
           "usage",

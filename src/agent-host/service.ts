@@ -208,6 +208,12 @@ import {
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
   assistantScheduleDispatchJobSchema,
+  assistantScheduleGetParamsSchema,
+  assistantScheduleGetResultSchema,
+  assistantScheduleHistoryParamsSchema,
+  assistantScheduleHistoryResultSchema,
+  assistantScheduleListParamsSchema,
+  assistantScheduleListResultSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionAckResultSchema,
   assistantScheduleExecutionClaimParamsSchema,
@@ -801,6 +807,26 @@ export class AgentHostService {
             ...input,
             nowMs: this.now(),
           }),
+        );
+      }
+      case "assistant.schedule.get": {
+        const input = assistantScheduleGetParamsSchema.parse(request.params);
+        return assistantScheduleGetResultSchema.parse({
+          schedule: this.assistantSchedules.getReadModel(input.scheduleId),
+        });
+      }
+      case "assistant.schedule.list": {
+        const input = assistantScheduleListParamsSchema.parse(request.params);
+        return assistantScheduleListResultSchema.parse(
+          this.assistantSchedules.listReadPage(input),
+        );
+      }
+      case "assistant.schedule.history": {
+        const input = assistantScheduleHistoryParamsSchema.parse(
+          request.params,
+        );
+        return assistantScheduleHistoryResultSchema.parse(
+          this.assistantSchedules.historyPage(input),
         );
       }
       case "assistant.schedule.execution.claim": {

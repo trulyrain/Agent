@@ -79,6 +79,9 @@ import {
   managedBrowserNavigateParamsSchema,
 } from "./browser/managed-browser-protocol";
 import {
+  assistantScheduleGetParamsSchema,
+  assistantScheduleHistoryParamsSchema,
+  assistantScheduleListParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionClaimParamsSchema,
   assistantScheduleExecutionDeferParamsSchema,
@@ -1238,6 +1241,9 @@ export const rpcMethodSchema = z.enum([
   "agent.template.get",
   "agent.template.upsertTeam",
   "agent.template.upsertProject",
+  "assistant.schedule.get",
+  "assistant.schedule.list",
+  "assistant.schedule.history",
   "assistant.schedule.execution.claim",
   "assistant.schedule.execution.renew",
   "assistant.schedule.execution.ack",
@@ -1512,6 +1518,12 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return teamTemplateUpsertParamsSchema;
     case "agent.template.upsertProject":
       return projectTemplateUpsertParamsSchema;
+    case "assistant.schedule.get":
+      return assistantScheduleGetParamsSchema;
+    case "assistant.schedule.list":
+      return assistantScheduleListParamsSchema;
+    case "assistant.schedule.history":
+      return assistantScheduleHistoryParamsSchema;
     case "assistant.schedule.execution.claim":
       return assistantScheduleExecutionClaimParamsSchema;
     case "assistant.schedule.execution.renew":
