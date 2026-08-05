@@ -30,7 +30,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$expectedProtocolVersion = 4
+$expectedHostVersion = "0.4.5-ac10f-s6"
+$expectedProtocolVersion = 5
 $expectedSchemaVersion = 9
 $launcherShutdownPath = "/internal/launcher/shutdown"
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -527,10 +528,11 @@ try {
         $null -eq $health -or
         $health.status -ne "ok" -or
         [int64]$health.pid -ne [int64]$hostProcess.Id -or
+        [string]$health.hostVersion -cne $expectedHostVersion -or
         [int]$health.protocolVersion -ne $expectedProtocolVersion -or
         [int]$health.schemaVersion -ne $expectedSchemaVersion
     ) {
-        throw "Agent Host health did not match the launched process and required protocol."
+        throw "Agent Host health did not match the launched process and exact Host contract."
     }
     $hostProcess.Refresh()
     if ($hostProcess.HasExited) {

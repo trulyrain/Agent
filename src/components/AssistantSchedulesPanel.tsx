@@ -38,7 +38,7 @@ import {
   type AssistantScheduleTransitionKind,
 } from "./AssistantScheduleTransitionDialog";
 import {
-  assistantScheduleHistoryLabel,
+  assistantScheduleHistoryPresentation,
   assistantScheduleOutcomeLabel,
   assistantScheduleScopeStates,
   assistantScheduleStateLabel,
@@ -977,24 +977,43 @@ export function AssistantSchedulesPanel({
                     <strong>기록된 상태 이력이 없습니다</strong>
                   </div>
                 )}
-                <ol className="schedule-history-list">
-                  {historyEntries.map((entry) => (
-                    <li key={`${entry.scheduleVersion}:${entry.action}`}>
-                      <span><History size={13} /></span>
-                      <div>
-                        <strong>{assistantScheduleHistoryLabel(entry.action)}</strong>
-                        <small>
-                          version {entry.scheduleVersion}
-                          {entry.scheduledFor
-                            ? ` · 예정 ${formatDateTime(entry.scheduledFor, locale, timeZone)}`
-                            : ""}
-                        </small>
-                      </div>
-                      <time dateTime={entry.occurredAt}>
-                        {formatDateTime(entry.occurredAt, locale, timeZone)}
-                      </time>
-                    </li>
-                  ))}
+                <ol
+                  className="schedule-history-list"
+                  aria-label="예약 업무 상태 이력"
+                >
+                  {historyEntries.map((entry) => {
+                    const presentation = assistantScheduleHistoryPresentation(
+                      entry,
+                      locale,
+                      timeZone,
+                    );
+                    const occurredAtLabel = formatDateTime(
+                      entry.occurredAt,
+                      locale,
+                      timeZone,
+                    );
+                    return (
+                      <li key={`${entry.scheduleVersion}:${entry.action}`}>
+                        <span
+                          className={`schedule-history-event-icon ${presentation.icon}`}
+                        >
+                          <ScheduleHistoryEventIcon kind={presentation.icon} />
+                        </span>
+                        <div>
+                          <strong>{presentation.label}</strong>
+                          {presentation.details.map((detail, index) => (
+                            <small key={`${index}:${detail}`}>{detail}</small>
+                          ))}
+                        </div>
+                        <time
+                          dateTime={entry.occurredAt}
+                          aria-label={`${presentation.label} 시각 ${occurredAtLabel}`}
+                        >
+                          {occurredAtLabel}
+                        </time>
+                      </li>
+                    );
+                  })}
                 </ol>
                 {historyCursor && (
                   <button
@@ -1223,6 +1242,20 @@ function ScheduleStateIcon({
   if (state === "paused") return <Pause size={12} />;
   if (state === "archived") return <Archive size={12} />;
   return <CalendarClock size={12} />;
+}
+
+function ScheduleHistoryEventIcon({
+  kind,
+}: {
+  kind: ReturnType<typeof assistantScheduleHistoryPresentation>["icon"];
+}) {
+  if (kind === "initial") return <Play aria-hidden="true" size={13} />;
+  if (kind === "resume") return <RotateCw aria-hidden="true" size={13} />;
+  if (kind === "pause") return <Pause aria-hidden="true" size={13} />;
+  if (kind === "archive") return <Archive aria-hidden="true" size={13} />;
+  if (kind === "dispatch") return <ChevronRight aria-hidden="true" size={13} />;
+  if (kind === "blocked") return <XCircle aria-hidden="true" size={13} />;
+  return <History aria-hidden="true" size={13} />;
 }
 
 function mergeHistory(

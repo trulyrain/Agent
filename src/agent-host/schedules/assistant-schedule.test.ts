@@ -1,11 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import RawDatabase from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentHostDatabase } from "../database";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import {
+  assistantScheduleHistoryEntrySchema,
   assistantScheduleReadModelSchema,
   assistantScheduleTriggerSchema,
 } from "./assistant-schedule-protocol";
@@ -88,6 +90,7 @@ const COMPOSITION_V2 = {
 };
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
@@ -112,6 +115,63 @@ describe("AC-10A assistant schedule recurrence", () => {
   it("rejects unsupported zones and duplicate weekdays", () => {
     expect(assistantScheduleTriggerSchema.safeParse({ kind: "daily", localTime: "09:00", timeZone: "Not/AZone" }).success).toBe(false);
     expect(assistantScheduleTriggerSchema.safeParse({ kind: "weekly", daysOfWeek: [1, 1], localTime: "09:00", timeZone: "Asia/Seoul" }).success).toBe(false);
+  });
+});
+
+describe("AC-10F assistant schedule activation history contract", () => {
+  const entry = {
+    schemaVersion: 2 as const,
+    scheduleId: "schedule:history-contract",
+    scheduleVersion: 4,
+    action: "activated" as const,
+    occurredAt: "2026-08-04T00:04:00.000Z",
+    nextRunAt: "2026-08-05T00:04:00.000Z",
+  };
+
+  it("requires exact predecessor provenance only on activated history", () => {
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...entry,
+      activation: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: 3,
+      },
+    }).success).toBe(true);
+    expect(assistantScheduleHistoryEntrySchema.safeParse(entry).success)
+      .toBe(false);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...entry,
+      nextRunAt: undefined,
+      activation: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: 3,
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...entry,
+      action: "paused",
+      activation: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: 3,
+      },
+    }).success).toBe(false);
+    expect(assistantScheduleHistoryEntrySchema.safeParse({
+      ...entry,
+      activation: {
+        schemaVersion: 1,
+        kind: "resume",
+        activationOrdinal: 2,
+        resumedFromVersion: 2,
+        pauseVersion: 3,
+        pausedAt: "2026-08-04T00:03:00.000Z",
+        pauseCause: "manual",
+      },
+    }).success).toBe(false);
   });
 });
 
@@ -651,6 +711,727 @@ describe("AC-10A assistant schedule journal", () => {
     })).toThrow(/does not exist/iu);
     restartedDatabase.close();
   });
+
+  it("distinguishes initial activation from paged pause-resume cycles across replay and restart", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-resume-history-"));
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    const database = new AgentHostDatabase(databasePath);
+    const journal = new AssistantScheduleJournal(database);
+    const created = journal.create({
+      idempotencyKey: "schedule:create:resume-history",
+      scheduleId: "schedule:resume-history",
+      displayName: "Resume history",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      composition: COMPOSITION,
+      trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:00:00.000Z",
+    });
+    const updatedBeforeStart = journal.update({
+      idempotencyKey: "schedule:update:resume-history:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      displayName: "Resume history ready",
+      timestamp: "2026-08-04T00:01:00.000Z",
+    });
+    const initial = journal.activate({
+      idempotencyKey: "schedule:activate:resume-history:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: updatedBeforeStart.schedule.version,
+      timestamp: "2026-08-04T00:02:00.000Z",
+    });
+    const firstPause = journal.pause({
+      idempotencyKey: "schedule:pause:resume-history:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: initial.schedule.version,
+      timestamp: "2026-08-04T00:03:00.000Z",
+    });
+    const updatedWhilePaused = journal.update({
+      idempotencyKey: "schedule:update:resume-history:paused",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: firstPause.schedule.version,
+      displayName: "Resume history edited while paused",
+      timestamp: "2026-08-04T00:04:00.000Z",
+    });
+    const firstResume = journal.activate({
+      idempotencyKey: "schedule:activate:resume-history:second",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: updatedWhilePaused.schedule.version,
+      timestamp: "2026-08-04T00:05:00.000Z",
+    });
+    const secondPause = journal.pause({
+      idempotencyKey: "schedule:pause:resume-history:second",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: firstResume.schedule.version,
+      timestamp: "2026-08-04T00:06:00.000Z",
+    });
+    const finalActivationInput = {
+      idempotencyKey: "schedule:activate:resume-history:third",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: secondPause.schedule.version,
+      timestamp: "2026-08-04T00:07:00.000Z",
+    };
+    const secondResume = journal.activate(finalActivationInput);
+    expect(journal.activate({
+      ...finalActivationInput,
+      timestamp: "2026-08-04T01:07:00.000Z",
+    })).toMatchObject({ replayed: true, schedule: { version: 8 } });
+    expect(database.listOutbox()).toHaveLength(8);
+
+    const history = journal.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 100,
+    }).entries;
+    const historyAt = (version: number) => history.find(
+      (entry) => entry.scheduleVersion === version,
+    );
+    expect(historyAt(initial.schedule.version)).toMatchObject({
+      schemaVersion: 2,
+      action: "activated",
+      activation: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: updatedBeforeStart.schedule.version,
+      },
+    });
+    expect(historyAt(firstResume.schedule.version)).toMatchObject({
+      action: "activated",
+      activation: {
+        kind: "resume",
+        activationOrdinal: 2,
+        resumedFromVersion: updatedWhilePaused.schedule.version,
+        pauseVersion: firstPause.schedule.version,
+        pauseCause: "manual",
+        pausedAt: historyAt(firstPause.schedule.version)?.occurredAt,
+      },
+    });
+    expect(historyAt(secondResume.schedule.version)).toMatchObject({
+      action: "activated",
+      activation: {
+        kind: "resume",
+        activationOrdinal: 3,
+        resumedFromVersion: secondPause.schedule.version,
+        pauseVersion: secondPause.schedule.version,
+        pauseCause: "manual",
+        pausedAt: historyAt(secondPause.schedule.version)?.occurredAt,
+      },
+    });
+    expect(JSON.stringify(history)).not.toContain(REQUEST.blobRef);
+    expect(JSON.stringify(history)).not.toContain(REQUEST.sha256);
+
+    const newestOnly = journal.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 1,
+    });
+    expect(newestOnly.entries).toMatchObject([{
+      scheduleVersion: secondResume.schedule.version,
+      activation: { kind: "resume", activationOrdinal: 3 },
+    }]);
+    expect(newestOnly.entries[0]).toEqual(
+      historyAt(secondResume.schedule.version),
+    );
+    database.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    expect(restarted.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 1,
+    }).entries).toEqual(newestOnly.entries);
+    expect(restartedDatabase.listOutbox()).toHaveLength(8);
+    restartedDatabase.close();
+  });
+
+  it("uses version order when the wall clock moves backward between pause and resume", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:resume-clock-rollback",
+    );
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2030-01-02T10:00:00.000Z"));
+      const paused = journal.pause({
+        idempotencyKey: "schedule:pause:resume-clock-rollback",
+        scheduleId: "schedule:resume-clock-rollback",
+        expectedVersion: 2,
+        timestamp: "2026-08-04T01:00:00.000Z",
+      });
+      vi.setSystemTime(new Date("2030-01-02T09:00:00.000Z"));
+      const resumed = journal.activate({
+        idempotencyKey: "schedule:activate:resume-clock-rollback:second",
+        scheduleId: "schedule:resume-clock-rollback",
+        expectedVersion: paused.schedule.version,
+        timestamp: "2026-08-04T01:01:00.000Z",
+      });
+      const history = journal.historyPage({
+        scheduleId: resumed.schedule.scheduleId,
+        limit: 1,
+      }).entries[0]!;
+      expect(history).toMatchObject({
+        scheduleVersion: resumed.schedule.version,
+        activation: {
+          kind: "resume",
+          pauseVersion: paused.schedule.version,
+        },
+      });
+      expect(history.activation?.kind).toBe("resume");
+      if (history.activation?.kind !== "resume") {
+        throw new Error("Expected resume activation provenance.");
+      }
+      expect(Date.parse(history.activation.pausedAt)).toBeGreaterThan(
+        Date.parse(history.occurredAt),
+      );
+    } finally {
+      vi.useRealTimers();
+      database.close();
+    }
+  });
+
+  it("derives a large-ledger activation page with two set reads instead of per-row scans", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:history-query-budget",
+    );
+    for (let index = 0; index < 512; index += 1) {
+      database.transitionState({
+        aggregateType: "history-query-noise",
+        aggregateId: `history-query-noise:${index}`,
+        expectedVersion: 0,
+        nextState: "recorded",
+        statePayload: { index },
+        eventType: "history.query.noise.recorded",
+        eventPayload: {},
+        idempotencyKey: `history-query-noise:${index}`,
+        commandPayload: { index },
+      });
+    }
+    let version = 2;
+    for (let ordinal = 2; ordinal <= 20; ordinal += 1) {
+      const paused = journal.pause({
+        idempotencyKey: `schedule:pause:history-query-budget:${ordinal}`,
+        scheduleId: "schedule:history-query-budget",
+        expectedVersion: version,
+        timestamp: `2026-08-04T${String(ordinal).padStart(2, "0")}:00:00.000Z`,
+      });
+      const resumed = journal.activate({
+        idempotencyKey: `schedule:activate:history-query-budget:${ordinal}`,
+        scheduleId: "schedule:history-query-budget",
+        expectedVersion: paused.schedule.version,
+        timestamp: `2026-08-04T${String(ordinal).padStart(2, "0")}:01:00.000Z`,
+      });
+      version = resumed.schedule.version;
+    }
+    const sqlite = (database as unknown as {
+      database: { prepare: (source: string) => unknown };
+    }).database;
+    const prepare = vi.spyOn(sqlite, "prepare");
+    try {
+      const history = journal.historyPage({
+        scheduleId: "schedule:history-query-budget",
+        limit: 500,
+      });
+      expect(history.entries.filter((entry) => entry.action === "activated"))
+        .toHaveLength(20);
+      const outboxReads = prepare.mock.calls.filter(([source]) =>
+        /FROM outbox_events/iu.test(source)
+      );
+      expect(outboxReads).toHaveLength(2);
+      expect(outboxReads[1]?.[0]).toContain("schedule_events AS MATERIALIZED");
+    } finally {
+      prepare.mockRestore();
+      database.close();
+    }
+  });
+
+  it("validates an activation-free created and updated page with two set reads", async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), "ari-schedule-history-no-activation-"),
+    );
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+    const journal = new AssistantScheduleJournal(database);
+    const created = journal.create({
+      idempotencyKey: "schedule:create:history-no-activation",
+      scheduleId: "schedule:history-no-activation",
+      displayName: "History without activation",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
+      composition: COMPOSITION,
+      trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+      misfirePolicy: "skip",
+      timestamp: "2026-08-04T00:00:00.000Z",
+    });
+    const firstUpdate = journal.update({
+      idempotencyKey: "schedule:update:history-no-activation:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      displayName: "History without activation one",
+      timestamp: "2026-08-04T00:01:00.000Z",
+    });
+    journal.update({
+      idempotencyKey: "schedule:update:history-no-activation:second",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: firstUpdate.schedule.version,
+      displayName: "History without activation two",
+      timestamp: "2026-08-04T00:02:00.000Z",
+    });
+    const sqlite = (database as unknown as {
+      database: { prepare: (source: string) => unknown };
+    }).database;
+    const prepare = vi.spyOn(sqlite, "prepare");
+    try {
+      expect(journal.historyPage({
+        scheduleId: created.schedule.scheduleId,
+        limit: 1,
+      })).toMatchObject({
+        entries: [{ scheduleVersion: 3, action: "updated" }],
+        nextCursor: expect.any(String),
+      });
+      const outboxReads = prepare.mock.calls.filter(([source]) =>
+        /FROM outbox_events/iu.test(source)
+      );
+      expect(outboxReads).toHaveLength(2);
+      expect(outboxReads[1]?.[0]).toContain("ledger_summary AS MATERIALIZED");
+    } finally {
+      prepare.mockRestore();
+      database.close();
+    }
+  });
+
+  it("finds an old corrupt activation behind a non-activation lookahead", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:history-corrupt-before-tail",
+    );
+    try {
+      const firstActive = journal.get("schedule:history-corrupt-before-tail")!;
+      database.transitionAssistantScheduleState({
+        aggregateType: "assistant-schedule",
+        aggregateId: firstActive.scheduleId,
+        expectedVersion: firstActive.version,
+        nextState: "active",
+        statePayload: {
+          ...firstActive,
+          version: firstActive.version + 1,
+          updatedAt: "2026-08-04T01:00:00.000Z",
+        },
+        eventType: "assistant.schedule.activated",
+        eventPayload: { nextRunAt: firstActive.nextRunAt! },
+        idempotencyKey: "schedule:activate:history-corrupt-before-tail:repeat",
+        commandPayload: {
+          action: "activated",
+          scheduleId: firstActive.scheduleId,
+          expectedVersion: firstActive.version,
+        },
+      }, {
+        projectId: PROJECT_ID,
+        threadId: THREAD_ID,
+        commitment: SCOPE_COMMITMENT,
+      });
+      let current = journal.get(firstActive.scheduleId)!;
+      for (let index = 0; index < 2; index += 1) {
+        const dispatched = journal.recordDispatch({
+          idempotencyKey:
+            `schedule:dispatch:history-corrupt-before-tail:${index}`,
+          scheduleId: current.scheduleId,
+          expectedVersion: current.version,
+          scheduledFor: current.nextRunAt!,
+          timestamp: `2026-08-0${5 + index}T00:00:01.000Z`,
+        });
+        current = dispatched.schedule;
+      }
+
+      expect(() => journal.historyPage({
+        scheduleId: firstActive.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("fails closed for a missing ledger version after the last activation", async () => {
+    const { database, databasePath, journal } = await activeDailySchedule(
+      "schedule:history-missing-tail-version",
+    );
+    let current = journal.get("schedule:history-missing-tail-version")!;
+    for (let index = 0; index < 3; index += 1) {
+      const dispatched = journal.recordDispatch({
+        idempotencyKey: `schedule:dispatch:history-missing-tail:${index}`,
+        scheduleId: current.scheduleId,
+        expectedVersion: current.version,
+        scheduledFor: current.nextRunAt!,
+        timestamp: `2026-08-0${5 + index}T00:00:01.000Z`,
+      });
+      current = dispatched.schedule;
+    }
+    database.close();
+    const raw = new RawDatabase(databasePath);
+    raw.prepare(
+      `DELETE FROM outbox_events
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = 3`,
+    ).run(current.scheduleId);
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: current.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed for a duplicate ledger version after the last activation", async () => {
+    const { database, databasePath, journal } = await activeDailySchedule(
+      "schedule:history-duplicate-tail-version",
+    );
+    let current = journal.get("schedule:history-duplicate-tail-version")!;
+    for (let index = 0; index < 2; index += 1) {
+      const dispatched = journal.recordDispatch({
+        idempotencyKey: `schedule:dispatch:history-duplicate-tail:${index}`,
+        scheduleId: current.scheduleId,
+        expectedVersion: current.version,
+        scheduledFor: current.nextRunAt!,
+        timestamp: `2026-08-0${5 + index}T00:00:01.000Z`,
+      });
+      current = dispatched.schedule;
+    }
+    database.close();
+    const raw = new RawDatabase(databasePath);
+    raw.prepare(
+      `INSERT INTO outbox_events(
+         event_id, aggregate_type, aggregate_id, aggregate_version,
+         event_type, payload_json, created_at
+       ) VALUES (?, 'assistant-schedule', ?, ?,
+                 'assistant.schedule.updated', '{}', ?)`
+    ).run(
+      "event:history-duplicate-tail-version",
+      current.scheduleId,
+      current.version,
+      "2026-08-06T00:00:02.000Z",
+    );
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: current.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed when SQLite stores a REAL aggregate version in the ledger", async () => {
+    const { database, databasePath, journal } = await activeDailySchedule(
+      "schedule:history-real-tail-version",
+    );
+    let current = journal.get("schedule:history-real-tail-version")!;
+    for (let index = 0; index < 2; index += 1) {
+      const dispatched = journal.recordDispatch({
+        idempotencyKey: `schedule:dispatch:history-real-tail:${index}`,
+        scheduleId: current.scheduleId,
+        expectedVersion: current.version,
+        scheduledFor: current.nextRunAt!,
+        timestamp: `2026-08-0${5 + index}T00:00:01.000Z`,
+      });
+      current = dispatched.schedule;
+    }
+    database.close();
+    const raw = new RawDatabase(databasePath);
+    raw.prepare(
+      `UPDATE outbox_events SET aggregate_version = 2.5
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = 3`,
+    ).run(current.scheduleId);
+    expect(raw.prepare(
+      `SELECT typeof(aggregate_version) AS storage_class
+       FROM outbox_events
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = 2.5`,
+    ).get(current.scheduleId)).toEqual({ storage_class: "real" });
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: current.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed for malformed or impossible off-page resume boundaries", async () => {
+    for (const corruption of [
+      {
+        suffix: "payload",
+        apply(raw: RawDatabase.Database, fixture: ResumeHistoryFixture) {
+          raw.prepare(
+            `UPDATE outbox_events SET payload_json = ?
+             WHERE aggregate_type = 'assistant-schedule'
+               AND aggregate_id = ? AND aggregate_version = ?`,
+          ).run(
+            JSON.stringify({ unexpected: "off-page-boundary-canary" }),
+            fixture.scheduleId,
+            fixture.pauseVersion,
+          );
+        },
+      },
+      {
+        suffix: "duplicate-pause",
+        apply(raw: RawDatabase.Database, fixture: ResumeHistoryFixture) {
+          raw.prepare(
+            `UPDATE outbox_events
+             SET event_type = 'assistant.schedule.paused', payload_json = '{}'
+             WHERE aggregate_type = 'assistant-schedule'
+               AND aggregate_id = ? AND aggregate_version = ?`,
+          ).run(fixture.scheduleId, fixture.updateVersion);
+        },
+      },
+      {
+        suffix: "archive-after-pause",
+        apply(raw: RawDatabase.Database, fixture: ResumeHistoryFixture) {
+          raw.prepare(
+            `UPDATE outbox_events
+             SET event_type = 'assistant.schedule.archived', payload_json = '{}'
+             WHERE aggregate_type = 'assistant-schedule'
+               AND aggregate_id = ? AND aggregate_version = ?`,
+          ).run(fixture.scheduleId, fixture.updateVersion);
+        },
+      },
+    ]) {
+      const fixture = await resumeHistoryFixture(corruption.suffix);
+      fixture.database.close();
+      const raw = new RawDatabase(fixture.databasePath);
+      corruption.apply(raw, fixture);
+      raw.close();
+      const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: fixture.scheduleId,
+        limit: 1,
+      }), corruption.suffix).toThrow(/history|payload|boundary/iu);
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed when an older corrupt activation precedes a valid latest resume", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:history-corrupt-middle-activation",
+    );
+    try {
+      const firstActive = journal.get(
+        "schedule:history-corrupt-middle-activation",
+      )!;
+      database.transitionAssistantScheduleState({
+        aggregateType: "assistant-schedule",
+        aggregateId: firstActive.scheduleId,
+        expectedVersion: firstActive.version,
+        nextState: "active",
+        statePayload: {
+          ...firstActive,
+          version: firstActive.version + 1,
+          updatedAt: "2026-08-04T01:00:00.000Z",
+        },
+        eventType: "assistant.schedule.activated",
+        eventPayload: { nextRunAt: firstActive.nextRunAt! },
+        idempotencyKey:
+          "schedule:activate:history-corrupt-middle-activation:repeat",
+        commandPayload: {
+          action: "activated",
+          scheduleId: firstActive.scheduleId,
+          expectedVersion: firstActive.version,
+        },
+      }, {
+        projectId: PROJECT_ID,
+        threadId: THREAD_ID,
+        commitment: SCOPE_COMMITMENT,
+      });
+      const paused = journal.pause({
+        idempotencyKey:
+          "schedule:pause:history-corrupt-middle-activation:latest",
+        scheduleId: firstActive.scheduleId,
+        expectedVersion: firstActive.version + 1,
+        timestamp: "2026-08-04T01:01:00.000Z",
+      });
+      journal.activate({
+        idempotencyKey:
+          "schedule:activate:history-corrupt-middle-activation:latest",
+        scheduleId: firstActive.scheduleId,
+        expectedVersion: paused.schedule.version,
+        timestamp: "2026-08-04T01:02:00.000Z",
+      });
+
+      expect(() => journal.historyPage({
+        scheduleId: firstActive.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("fails closed when the initial activation prefix is missing version one", async () => {
+    const { database, databasePath } = await activeDailySchedule(
+      "schedule:history-missing-initial-version",
+    );
+    database.close();
+    const raw = new RawDatabase(databasePath);
+    raw.prepare(
+      `DELETE FROM outbox_events
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = 1`,
+    ).run("schedule:history-missing-initial-version");
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: "schedule:history-missing-initial-version",
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed when a resume activation prefix has a missing version", async () => {
+    const fixture = await resumeHistoryFixture("missing-resume-version");
+    fixture.database.close();
+    const raw = new RawDatabase(fixture.databasePath);
+    raw.prepare(
+      `DELETE FROM outbox_events
+       WHERE aggregate_type = 'assistant-schedule'
+         AND aggregate_id = ? AND aggregate_version = ?`,
+    ).run(fixture.scheduleId, fixture.updateVersion);
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: fixture.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("fails closed when a resume activation prefix has a duplicate version", async () => {
+    const fixture = await resumeHistoryFixture("duplicate-resume-version");
+    fixture.database.close();
+    const raw = new RawDatabase(fixture.databasePath);
+    raw.prepare(
+      `INSERT INTO outbox_events(
+         event_id, aggregate_type, aggregate_id, aggregate_version,
+         event_type, payload_json, created_at
+       ) VALUES (?, 'assistant-schedule', ?, ?,
+                 'assistant.schedule.updated', '{}', ?)`
+    ).run(
+      "event:history-duplicate-resume-version",
+      fixture.scheduleId,
+      fixture.updateVersion,
+      "2026-08-04T00:03:30.000Z",
+    );
+    raw.close();
+
+    const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+    try {
+      const restarted = new AssistantScheduleJournal(restartedDatabase);
+      expect(() => restarted.historyPage({
+        scheduleId: fixture.scheduleId,
+        limit: 1,
+      })).toThrow(/activation history boundary is invalid/iu);
+    } finally {
+      restartedDatabase.close();
+    }
+  });
+
+  it("keeps a pre-S6-compatible schema-v9 ledger byte-stable across v2 history and replay reads", async () => {
+    const fixture = await resumeHistoryFixture("legacy-v4-shape");
+    fixture.database.close();
+    const before = durableScheduleSnapshot(fixture.databasePath);
+    expect(before.schemaMigrations.at(-1)?.version).toBe(9);
+    expect(before.aggregateStates).toHaveLength(1);
+    expect(JSON.parse(before.aggregateStates[0]!.payload_json))
+      .toMatchObject({ schemaVersion: 1, scheduleId: fixture.scheduleId });
+    expect(legacyV4HistoryProjection(before.outboxEvents)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ schemaVersion: 1, action: "activated" }),
+        expect.objectContaining({ schemaVersion: 1, action: "paused" }),
+      ]),
+    );
+
+    const reopenedDatabase = new AgentHostDatabase(fixture.databasePath);
+    const reopened = new AssistantScheduleJournal(reopenedDatabase);
+    expect(reopened.historyPage({
+      scheduleId: fixture.scheduleId,
+      limit: 1,
+    }).entries[0]).toMatchObject({
+      schemaVersion: 2,
+      activation: { kind: "resume" },
+    });
+    expect(reopened.replayMutation({
+      action: "activated",
+      idempotencyKey: fixture.resumeIdempotencyKey,
+      scheduleId: fixture.scheduleId,
+      expectedVersion: fixture.updateVersion,
+    })).toMatchObject({ found: true, replayed: true });
+    reopenedDatabase.close();
+
+    expect(durableScheduleSnapshot(fixture.databasePath)).toEqual(before);
+  });
+
+  it("fails closed when a repeated activation has no intervening pause boundary", async () => {
+    const { database, journal } = await activeDailySchedule(
+      "schedule:resume-history-corrupt",
+    );
+    const active = journal.get("schedule:resume-history-corrupt")!;
+    database.transitionAssistantScheduleState({
+      aggregateType: "assistant-schedule",
+      aggregateId: active.scheduleId,
+      expectedVersion: active.version,
+      nextState: "active",
+      statePayload: {
+        ...active,
+        version: active.version + 1,
+        updatedAt: "2026-08-04T01:00:00.000Z",
+      },
+      eventType: "assistant.schedule.activated",
+      eventPayload: { nextRunAt: active.nextRunAt! },
+      idempotencyKey: "schedule:activate:resume-history-corrupt-repeat",
+      commandPayload: {
+        action: "activated",
+        scheduleId: active.scheduleId,
+        expectedVersion: active.version,
+      },
+    }, {
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      commitment: SCOPE_COMMITMENT,
+    });
+    expect(() => journal.historyPage({
+      scheduleId: active.scheduleId,
+      limit: 10,
+    })).toThrow(/activation history boundary is invalid/iu);
+    database.close();
+  });
 });
 
 describe("AC-10C durable due dispatch", () => {
@@ -881,4 +1662,163 @@ async function activeDailySchedule(
     timestamp: "2026-08-04T00:30:00.000Z",
   });
   return { database, databasePath, journal };
+}
+
+type ResumeHistoryFixture = {
+  database: AgentHostDatabase;
+  databasePath: string;
+  scheduleId: string;
+  pauseVersion: number;
+  updateVersion: number;
+  resumeVersion: number;
+  resumeIdempotencyKey: string;
+};
+
+async function resumeHistoryFixture(
+  suffix: string,
+): Promise<ResumeHistoryFixture> {
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), `ari-schedule-history-${suffix}-`),
+  );
+  directories.push(directory);
+  const databasePath = path.join(directory, "host.sqlite");
+  const database = new AgentHostDatabase(databasePath);
+  const journal = new AssistantScheduleJournal(database);
+  const scheduleId = `schedule:history-${suffix}`;
+  const created = journal.create({
+    idempotencyKey: `schedule:create:history-${suffix}`,
+    scheduleId,
+    displayName: `History ${suffix}`,
+    projectId: PROJECT_ID,
+    threadId: THREAD_ID,
+    request: REQUEST,
+    scopeCommitment: SCOPE_COMMITMENT,
+    composition: COMPOSITION,
+    trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
+    misfirePolicy: "skip",
+    timestamp: "2026-08-04T00:00:00.000Z",
+  });
+  const active = journal.activate({
+    idempotencyKey: `schedule:activate:history-${suffix}:first`,
+    scheduleId,
+    expectedVersion: created.schedule.version,
+    timestamp: "2026-08-04T00:01:00.000Z",
+  });
+  const paused = journal.pause({
+    idempotencyKey: `schedule:pause:history-${suffix}`,
+    scheduleId,
+    expectedVersion: active.schedule.version,
+    timestamp: "2026-08-04T00:02:00.000Z",
+  });
+  const updated = journal.update({
+    idempotencyKey: `schedule:update:history-${suffix}`,
+    scheduleId,
+    expectedVersion: paused.schedule.version,
+    displayName: `History ${suffix} updated`,
+    timestamp: "2026-08-04T00:03:00.000Z",
+  });
+  const resumeIdempotencyKey = `schedule:activate:history-${suffix}:second`;
+  const resumed = journal.activate({
+    idempotencyKey: resumeIdempotencyKey,
+    scheduleId,
+    expectedVersion: updated.schedule.version,
+    timestamp: "2026-08-04T00:04:00.000Z",
+  });
+  return {
+    database,
+    databasePath,
+    scheduleId,
+    pauseVersion: paused.schedule.version,
+    updateVersion: updated.schedule.version,
+    resumeVersion: resumed.schedule.version,
+    resumeIdempotencyKey,
+  };
+}
+
+function durableScheduleSnapshot(databasePath: string) {
+  const raw = new RawDatabase(databasePath, {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    return {
+      databaseBytes: raw.serialize().toString("base64"),
+      schemaMigrations: raw.prepare(
+        "SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version",
+      ).all() as Array<{
+        version: number;
+        checksum: string;
+        applied_at: string;
+      }>,
+      aggregateStates: raw.prepare(
+        `SELECT aggregate_type, aggregate_id, state, version, payload_json, updated_at
+         FROM aggregate_states ORDER BY aggregate_type, aggregate_id`,
+      ).all() as Array<{
+        aggregate_type: string;
+        aggregate_id: string;
+        state: string;
+        version: number;
+        payload_json: string;
+        updated_at: string;
+      }>,
+      outboxEvents: raw.prepare(
+        `SELECT sequence, event_id, aggregate_type, aggregate_id,
+                aggregate_version, event_type, payload_json, created_at,
+                published_at
+         FROM outbox_events ORDER BY sequence`,
+      ).all() as Array<{
+        sequence: number;
+        event_id: string;
+        aggregate_type: string;
+        aggregate_id: string;
+        aggregate_version: number;
+        event_type: string;
+        payload_json: string;
+        created_at: string;
+        published_at: string | null;
+      }>,
+      durableCommands: raw.prepare(
+        `SELECT idempotency_key, method, payload_hash, state, result_json,
+                created_at, updated_at
+         FROM durable_commands ORDER BY idempotency_key`,
+      ).all() as Array<{
+        idempotency_key: string;
+        method: string;
+        payload_hash: string;
+        state: string;
+        result_json: string | null;
+        created_at: string;
+        updated_at: string;
+      }>,
+    };
+  } finally {
+    raw.close();
+  }
+}
+
+function legacyV4HistoryProjection(
+  rows: ReturnType<typeof durableScheduleSnapshot>["outboxEvents"],
+) {
+  return rows
+    .filter((row) => row.aggregate_type === "assistant-schedule")
+    .map((row) => {
+      const action = row.event_type.replace("assistant.schedule.", "");
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (action === "activated") {
+        expect(Object.keys(payload)).toEqual(["nextRunAt"]);
+        expect(typeof payload.nextRunAt).toBe("string");
+      } else {
+        expect(payload).toEqual({});
+      }
+      return {
+        schemaVersion: 1,
+        scheduleId: row.aggregate_id,
+        scheduleVersion: row.aggregate_version,
+        action,
+        occurredAt: row.created_at,
+        ...(typeof payload.nextRunAt === "string"
+          ? { nextRunAt: payload.nextRunAt }
+          : {}),
+      };
+    });
 }

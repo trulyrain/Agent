@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AGENT_HOST_PROTOCOL_VERSION } from "@/agent-host/protocol";
 import { DemoProvider, ProviderGateway } from "../providers";
 import { AriRuntime } from "../runtime";
 import { MemorySecretStore } from "../secrets/store";
@@ -211,7 +212,7 @@ describe("registered model dispatch selection", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const request = JSON.parse(String(init?.body));
       return Response.json({
-        protocolVersion: 4,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: request.requestId,
         ok: true,
         result: {
@@ -327,7 +328,7 @@ describe("registered model dispatch selection", () => {
         status,
       });
       return Response.json({
-        protocolVersion: 4,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: request.requestId,
         ok: true,
         result: {

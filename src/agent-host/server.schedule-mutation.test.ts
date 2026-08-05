@@ -140,7 +140,11 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         scheduleId: createInput.scheduleId,
         expectedVersion: 2,
       });
-      expect(activated.schedule).toMatchObject({ state: "active", version: 3 });
+      expect(activated.schedule).toMatchObject({
+        state: "active",
+        version: 3,
+        updatedAt: "2026-08-05T12:02:00.000Z",
+      });
       await expect(fixture.client.archiveAssistantSchedule({
         idempotencyKey: "schedule:archive:active-rejected",
         scheduleId: createInput.scheduleId,
@@ -161,12 +165,79 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         expectedVersion: 3,
       });
       fixture.nowMs = Date.parse("2026-08-05T12:04:00.000Z");
-      const archived = await fixture.client.archiveAssistantSchedule({
-        idempotencyKey: "schedule:archive:rpc-mutation",
+      const resumed = await fixture.client.activateAssistantSchedule({
+        idempotencyKey: "schedule:activate:rpc-mutation-resume",
         scheduleId: createInput.scheduleId,
         expectedVersion: paused.schedule.version,
       });
-      expect(archived.schedule).toMatchObject({ state: "archived", version: 5 });
+      expect(resumed.schedule).toMatchObject({
+        state: "active",
+        version: 5,
+        updatedAt: "2026-08-05T12:04:00.000Z",
+      });
+      const durableAfterResume =
+        fixture.server.service.assistantSchedules.get(createInput.scheduleId)!;
+      expect(durableAfterResume.request).toEqual(staged.request);
+      expect(durableAfterResume.composition).toEqual(createInput.composition);
+
+      const history = await fixture.client.listAssistantScheduleHistory({
+        scheduleId: createInput.scheduleId,
+        limit: 100,
+      });
+      const activatedHistory = history.entries.filter(
+        (entry) => entry.action === "activated",
+      );
+      const pauseHistory = history.entries.find(
+        (entry) => entry.scheduleVersion === paused.schedule.version,
+      );
+      expect(pauseHistory).toMatchObject({
+        schemaVersion: 2,
+        action: "paused",
+      });
+      expect(activatedHistory).toMatchObject([
+        {
+          schemaVersion: 2,
+          scheduleVersion: 5,
+          occurredAt: expect.any(String),
+          activation: {
+            schemaVersion: 1,
+            kind: "resume",
+            activationOrdinal: 2,
+            resumedFromVersion: 4,
+            pauseVersion: 4,
+            pausedAt: pauseHistory?.occurredAt,
+            pauseCause: "manual",
+          },
+        },
+        {
+          schemaVersion: 2,
+          scheduleVersion: 3,
+          occurredAt: expect.any(String),
+          activation: {
+            schemaVersion: 1,
+            kind: "initial",
+            activationOrdinal: 1,
+            startedFromVersion: 2,
+          },
+        },
+      ]);
+      expect(JSON.stringify(history)).not.toMatch(
+        /(?:blobRef|sha256|provider:codex|package:main)/u,
+      );
+
+      fixture.nowMs = Date.parse("2026-08-05T12:05:00.000Z");
+      const pausedAgain = await fixture.client.pauseAssistantSchedule({
+        idempotencyKey: "schedule:pause:rpc-mutation-after-resume",
+        scheduleId: createInput.scheduleId,
+        expectedVersion: resumed.schedule.version,
+      });
+      fixture.nowMs = Date.parse("2026-08-05T12:06:00.000Z");
+      const archived = await fixture.client.archiveAssistantSchedule({
+        idempotencyKey: "schedule:archive:rpc-mutation",
+        scheduleId: createInput.scheduleId,
+        expectedVersion: pausedAgain.schedule.version,
+      });
+      expect(archived.schedule).toMatchObject({ state: "archived", version: 7 });
       const replayProbe = await fixture.client.replayAssistantScheduleMutation({
         action: "updated",
         idempotencyKey: "schedule:update:rpc-mutation",
@@ -212,7 +283,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         schedule: { version: 2, displayName: "RPC mutation updated" },
       });
       expect(await fixture.client.getAssistantSchedule(createInput.scheduleId))
-        .toMatchObject({ schedule: { state: "archived", version: 5 } });
+        .toMatchObject({ schedule: { state: "archived", version: 7 } });
       await expect(fixture.client.updateAssistantSchedule({
         idempotencyKey: "schedule:update:rpc-mutation",
         operationIntentHash: "9".repeat(64),

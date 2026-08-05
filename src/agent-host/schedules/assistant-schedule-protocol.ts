@@ -382,15 +382,96 @@ export const assistantScheduleHistoryActionSchema = z.enum([
   "scope-blocked",
 ]);
 
-export const assistantScheduleHistoryEntrySchema = z.object({
+// These raw payload schemas are also used while reconstructing activation
+// provenance from the durable outbox. Keep them strict so an older, off-page
+// pause boundary cannot be treated as valid merely because its public history
+// projection happens to omit an unexpected field.
+export const assistantSchedulePausedHistoryPayloadSchema = z.object({}).strict();
+export const assistantScheduleScopeBlockedHistoryPayloadSchema = z.object({
+  scheduledFor: timestampSchema,
+  nextRunAt: z.union([timestampSchema, z.literal("none")]),
+}).strict();
+
+const assistantScheduleInitialActivationProvenanceSchema = z.object({
   schemaVersion: z.literal(1),
+  kind: z.literal("initial"),
+  activationOrdinal: z.literal(1),
+  startedFromVersion: z.number().int().positive().safe(),
+}).strict();
+
+const assistantScheduleResumeActivationProvenanceSchema = z.object({
+  schemaVersion: z.literal(1),
+  kind: z.literal("resume"),
+  activationOrdinal: z.number().int().min(2).safe(),
+  resumedFromVersion: z.number().int().positive().safe(),
+  pauseVersion: z.number().int().positive().safe(),
+  pausedAt: timestampSchema,
+  pauseCause: z.enum(["manual", "scope-blocked"]),
+}).strict();
+
+export const assistantScheduleActivationProvenanceSchema =
+  z.discriminatedUnion("kind", [
+    assistantScheduleInitialActivationProvenanceSchema,
+    assistantScheduleResumeActivationProvenanceSchema,
+  ]);
+
+export const assistantScheduleHistoryEntrySchema = z.object({
+  schemaVersion: z.literal(2),
   scheduleId: idSchema,
   scheduleVersion: z.number().int().positive().safe(),
   action: assistantScheduleHistoryActionSchema,
   occurredAt: timestampSchema,
   scheduledFor: timestampSchema.optional(),
   nextRunAt: timestampSchema.optional(),
-}).strict();
+  activation: assistantScheduleActivationProvenanceSchema.optional(),
+}).strict().superRefine((entry, context) => {
+  if (entry.action === "activated" && !entry.activation) {
+    context.addIssue({
+      code: "custom",
+      path: ["activation"],
+      message: "Activated Schedule history requires activation provenance.",
+    });
+    return;
+  }
+  if (entry.action === "activated" && !entry.nextRunAt) {
+    context.addIssue({
+      code: "custom",
+      path: ["nextRunAt"],
+      message: "Activated Schedule history requires nextRunAt.",
+    });
+  }
+  if (entry.action !== "activated" && entry.activation) {
+    context.addIssue({
+      code: "custom",
+      path: ["activation"],
+      message: "Only activated Schedule history may include activation provenance.",
+    });
+    return;
+  }
+  if (!entry.activation) return;
+  const sourceVersion = entry.scheduleVersion - 1;
+  if (
+    (entry.activation.kind === "initial" &&
+      entry.activation.startedFromVersion !== sourceVersion) ||
+    (entry.activation.kind === "resume" &&
+      entry.activation.resumedFromVersion !== sourceVersion)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["activation"],
+      message: "Activation provenance must reference the immediately preceding Schedule version.",
+    });
+  }
+  if (entry.activation.kind === "resume") {
+    if (entry.activation.pauseVersion > entry.activation.resumedFromVersion) {
+      context.addIssue({
+        code: "custom",
+        path: ["activation", "pauseVersion"],
+        message: "Resume provenance pauseVersion must not exceed resumedFromVersion.",
+      });
+    }
+  }
+});
 
 export const assistantScheduleHistoryParamsSchema = z.object({
   scheduleId: idSchema,

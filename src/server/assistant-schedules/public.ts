@@ -84,15 +84,40 @@ export function publicAssistantScheduleDetail(
 export function publicAssistantScheduleHistoryEntry(
   entry: AssistantScheduleHistoryEntry,
 ) {
-  return {
+  const base = {
     schemaVersion: entry.schemaVersion,
     scheduleId: entry.scheduleId,
     scheduleVersion: entry.scheduleVersion,
-    action: entry.action,
     occurredAt: entry.occurredAt,
     ...(entry.scheduledFor ? { scheduledFor: entry.scheduledFor } : {}),
     ...(entry.nextRunAt ? { nextRunAt: entry.nextRunAt } : {}),
   };
+  if (entry.action === "activated") {
+    if (!entry.activation) {
+      throw new Error("Activated Schedule history requires provenance.");
+    }
+    return {
+      ...base,
+      action: entry.action,
+      activation: entry.activation.kind === "initial"
+        ? {
+            schemaVersion: entry.activation.schemaVersion,
+            kind: entry.activation.kind,
+            activationOrdinal: entry.activation.activationOrdinal,
+            startedFromVersion: entry.activation.startedFromVersion,
+          }
+        : {
+            schemaVersion: entry.activation.schemaVersion,
+            kind: entry.activation.kind,
+            activationOrdinal: entry.activation.activationOrdinal,
+            resumedFromVersion: entry.activation.resumedFromVersion,
+            pauseVersion: entry.activation.pauseVersion,
+            pausedAt: entry.activation.pausedAt,
+            pauseCause: entry.activation.pauseCause,
+          },
+    };
+  }
+  return { ...base, action: entry.action };
 }
 
 function publicTrigger(trigger: AssistantScheduleReadModel["trigger"]) {

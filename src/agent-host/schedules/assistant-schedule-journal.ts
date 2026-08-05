@@ -13,6 +13,7 @@ import {
   assistantScheduleDispatchJobSchema,
   assistantScheduleDispatchParamsSchema,
   assistantScheduleDueDispatchParamsSchema,
+  assistantScheduleActivationProvenanceSchema,
   assistantScheduleHistoryActionSchema,
   assistantScheduleHistoryEntrySchema,
   assistantScheduleHistoryParamsSchema,
@@ -867,6 +868,23 @@ function scheduleHistoryEntry(
     eventType: string;
     payload: unknown;
     createdAt: string;
+    activationFacts?: {
+      activationOrdinal: number;
+      previousActivationVersion?: number;
+      versionSequenceValid: boolean;
+      cumulativeInvalidSegmentCount: number;
+      pauseBoundaryCount: number;
+      invalidIntervalEventCount: number;
+      createdEventCount: number;
+      pauseBoundary?: {
+        pauseVersion: number;
+        eventType:
+          | "assistant.schedule.paused"
+          | "assistant.schedule.scope-blocked";
+        createdAt: string;
+        payload: unknown;
+      };
+    };
   },
 ) {
   const prefix = "assistant.schedule.";
@@ -884,8 +902,11 @@ function scheduleHistoryEntry(
     );
   }
   const payload = safeScheduleHistoryPayload(action.data, record.payload);
+  const activation = action.data === "activated"
+    ? safeScheduleActivationProvenance(record)
+    : undefined;
   return assistantScheduleHistoryEntrySchema.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     scheduleId,
     scheduleVersion: record.aggregateVersion,
     action: action.data,
@@ -896,7 +917,97 @@ function scheduleHistoryEntry(
     ...(payload.nextRunAt && payload.nextRunAt !== "none"
       ? { nextRunAt: payload.nextRunAt }
       : {}),
+    ...(activation ? { activation } : {}),
   });
+}
+
+function safeScheduleActivationProvenance(record: {
+  aggregateVersion: number;
+  createdAt: string;
+  activationFacts?: {
+    activationOrdinal: number;
+    previousActivationVersion?: number;
+    versionSequenceValid: boolean;
+    cumulativeInvalidSegmentCount: number;
+    pauseBoundaryCount: number;
+    invalidIntervalEventCount: number;
+    createdEventCount: number;
+    pauseBoundary?: {
+      pauseVersion: number;
+      eventType:
+        | "assistant.schedule.paused"
+        | "assistant.schedule.scope-blocked";
+      createdAt: string;
+      payload: unknown;
+    };
+  };
+}) {
+  const facts = record.activationFacts;
+  const integrityError = () => new AgentHostIntegrityError(
+    "An assistant schedule activation history boundary is invalid.",
+  );
+  if (!facts) throw integrityError();
+  if (
+    !facts.versionSequenceValid ||
+    facts.cumulativeInvalidSegmentCount !== 0
+  ) {
+    throw integrityError();
+  }
+  const sourceVersion = record.aggregateVersion - 1;
+  if (facts.activationOrdinal === 1) {
+    if (
+      facts.previousActivationVersion !== undefined ||
+      facts.pauseBoundary !== undefined ||
+      facts.pauseBoundaryCount !== 0 ||
+      facts.invalidIntervalEventCount !== 0 ||
+      facts.createdEventCount !== 1
+    ) {
+      throw integrityError();
+    }
+    const parsed = assistantScheduleActivationProvenanceSchema.safeParse({
+      schemaVersion: 1,
+      kind: "initial",
+      activationOrdinal: 1,
+      startedFromVersion: sourceVersion,
+    });
+    if (!parsed.success) throw integrityError();
+    return parsed.data;
+  }
+
+  const previousActivationVersion = facts.previousActivationVersion;
+  const pauseBoundary = facts.pauseBoundary;
+  if (
+    !Number.isSafeInteger(facts.activationOrdinal) ||
+    facts.activationOrdinal < 2 ||
+    previousActivationVersion === undefined ||
+    pauseBoundary === undefined ||
+    facts.pauseBoundaryCount !== 1 ||
+    facts.invalidIntervalEventCount !== 0 ||
+    facts.createdEventCount !== 0 ||
+    previousActivationVersion >= pauseBoundary.pauseVersion ||
+    pauseBoundary.pauseVersion > sourceVersion
+  ) {
+    throw integrityError();
+  }
+  safeScheduleHistoryPayload(
+    pauseBoundary.eventType === "assistant.schedule.paused"
+      ? "paused"
+      : "scope-blocked",
+    pauseBoundary.payload,
+  );
+  const parsed = assistantScheduleActivationProvenanceSchema.safeParse({
+    schemaVersion: 1,
+    kind: "resume",
+    activationOrdinal: facts.activationOrdinal,
+    resumedFromVersion: sourceVersion,
+    pauseVersion: pauseBoundary.pauseVersion,
+    pausedAt: pauseBoundary.createdAt,
+    pauseCause: pauseBoundary.eventType === "assistant.schedule.paused"
+      ? "manual"
+      : "scope-blocked",
+  });
+  if (!parsed.success) throw integrityError();
+  return parsed.data;
 }
 
 function safeScheduleHistoryPayload(

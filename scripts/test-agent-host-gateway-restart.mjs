@@ -8,7 +8,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 
 const repositoryRoot = process.cwd();
-const expectedProtocolVersion = 4;
+const expectedHostVersion = "0.4.5-ac10f-s6";
+const expectedProtocolVersion = 5;
 const expectedSchemaVersion = 9;
 const hostEntry = path.join(repositoryRoot, ".ari-build", "agent-host", "main.js");
 const gatewayEntry = path.join(repositoryRoot, "scripts", "ari-web-server.mjs");
@@ -16,6 +17,7 @@ const nextBuildId = path.join(repositoryRoot, ".next", "BUILD_ID");
 if (!existsSync(hostEntry) || !existsSync(gatewayEntry) || !existsSync(nextBuildId)) {
   throw new Error("Agent Host and custom Next server builds are required before the restart test.");
 }
+assertHostVersionMismatchFailsClosed();
 
 const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "ari-gateway-restart-"));
 const token = randomBytes(48).toString("base64url");
@@ -92,6 +94,7 @@ try {
       hostIdentityStable: true,
       leaseEpochStable: true,
       durableEventRecovered: true,
+      hostVersion: expectedHostVersion,
       protocolVersion: expectedProtocolVersion,
       schemaVersion: expectedSchemaVersion,
     }),
@@ -244,12 +247,33 @@ function assert(condition, message) {
 
 function assertCurrentHostContract(health, label) {
   assert(
+    health?.hostVersion === expectedHostVersion,
+    `${label} did not negotiate exact Agent Host version ${expectedHostVersion}.`,
+  );
+  assert(
     health?.protocolVersion === expectedProtocolVersion,
     `${label} did not negotiate Agent Host protocol ${expectedProtocolVersion}.`,
   );
   assert(
     health?.schemaVersion === expectedSchemaVersion,
     `${label} did not negotiate Agent Host schema ${expectedSchemaVersion}.`,
+  );
+}
+
+function assertHostVersionMismatchFailsClosed() {
+  let rejected = false;
+  try {
+    assertCurrentHostContract({
+      hostVersion: `${expectedHostVersion}-stale`,
+      protocolVersion: expectedProtocolVersion,
+      schemaVersion: expectedSchemaVersion,
+    }, "Synthetic incompatible Agent Host");
+  } catch {
+    rejected = true;
+  }
+  assert(
+    rejected,
+    "The Gateway restart contract accepted an incompatible Agent Host version.",
   );
 }
 

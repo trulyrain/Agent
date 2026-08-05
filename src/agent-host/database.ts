@@ -25,7 +25,9 @@ import {
 } from "../offline-maintenance-lock";
 import { canonicalJson, payloadHash, sha256 } from "./canonical";
 import {
+  assistantSchedulePausedHistoryPayloadSchema,
   assistantScheduleSchema,
+  assistantScheduleScopeBlockedHistoryPayloadSchema,
 } from "./schedules/assistant-schedule-protocol";
 import {
   assistantScheduleScopeAggregateId,
@@ -5788,6 +5790,23 @@ export class AgentHostDatabase {
     eventType: string;
     payload: unknown;
     createdAt: string;
+    activationFacts?: {
+      activationOrdinal: number;
+      previousActivationVersion?: number;
+      versionSequenceValid: boolean;
+      cumulativeInvalidSegmentCount: number;
+      pauseBoundaryCount: number;
+      invalidIntervalEventCount: number;
+      createdEventCount: number;
+      pauseBoundary?: {
+        pauseVersion: number;
+        eventType:
+          | "assistant.schedule.paused"
+          | "assistant.schedule.scope-blocked";
+        createdAt: string;
+        payload: unknown;
+      };
+    };
   }> {
     assertRuntimeIdentifier(input.scheduleId, "Assistant schedule ID");
     const limit = Math.max(
@@ -5816,12 +5835,454 @@ export class AgentHostDatabase {
         payload_json: string;
         created_at: string;
       }>;
-    return rows.map((row) => ({
+    const records = rows.map((row) => ({
       aggregateVersion: row.aggregate_version,
       eventType: row.event_type,
       payload: JSON.parse(row.payload_json),
       createdAt: row.created_at,
     }));
+    const activatedVersions = records
+      .filter((record) => record.eventType === "assistant.schedule.activated")
+      .map((record) => record.aggregateVersion);
+    const activatedVersionSet = new Set(activatedVersions);
+
+    // A pause boundary or a corrupt activation segment may live on an older
+    // history page. Materialize the complete Schedule prefix once, validate
+    // every activation segment cumulatively through the durable aggregate's
+    // current version, and mark only the requested page rows for projection.
+    // The summary row is present even when this page (or the entire ledger) has
+    // no activation, so non-activation tails cannot bypass version or earlier-
+    // segment validation. This remains two set reads total (page + provenance),
+    // independent of activation count.
+    //
+    // Schema v9 has no index led by (aggregate_type, aggregate_id,
+    // aggregate_version), so this statement still performs one global outbox
+    // scan. Keep it set-based until a separately reviewed schema migration can
+    // add a supporting index without changing the schema-v9 baseline.
+    const provenanceRows = this.database.prepare(
+      `WITH target(aggregate_id) AS (
+         VALUES (?)
+       ),
+       current_schedule AS MATERIALIZED (
+         SELECT COUNT(state.version) AS current_schedule_count,
+                MAX(state.version) AS current_version,
+                MAX(typeof(state.version)) AS current_version_storage_class
+         FROM target
+         LEFT JOIN aggregate_states AS state
+           ON state.aggregate_type = 'assistant-schedule'
+          AND state.aggregate_id = target.aggregate_id
+       ),
+       schedule_events AS MATERIALIZED (
+         SELECT event.sequence,
+                event.aggregate_version,
+                typeof(event.aggregate_version) AS version_storage_class,
+                event.event_type,
+                event.payload_json,
+                event.created_at
+         FROM outbox_events AS event
+         INNER JOIN target ON target.aggregate_id = event.aggregate_id
+         WHERE event.aggregate_type = 'assistant-schedule'
+       ),
+       ordered AS MATERIALIZED (
+         SELECT schedule_events.*,
+                ROW_NUMBER() OVER (
+                  ORDER BY aggregate_version, sequence
+                ) AS version_row_number
+         FROM schedule_events
+       ),
+       versioned AS MATERIALIZED (
+         SELECT ordered.*,
+                COUNT(*) OVER (
+                  PARTITION BY aggregate_version
+                ) AS version_multiplicity
+         FROM ordered
+       ),
+       ledger_summary AS MATERIALIZED (
+         SELECT COUNT(*) AS ledger_event_count,
+                COALESCE(MIN(aggregate_version), 0) AS ledger_min_version,
+                COALESCE(MAX(aggregate_version), 0) AS ledger_max_version,
+                COALESCE(
+                  SUM(CASE WHEN version_multiplicity = 1 THEN 0 ELSE 1 END),
+                  0
+                ) AS ledger_duplicate_version_row_count,
+                COALESCE(
+                  SUM(CASE
+                    WHEN version_storage_class = 'integer'
+                     AND version_row_number = aggregate_version
+                    THEN 0 ELSE 1
+                  END),
+                  0
+                ) AS ledger_invalid_version_row_count
+         FROM versioned
+       ),
+       annotated AS MATERIALIZED (
+         SELECT versioned.*,
+                COALESCE(
+                  SUM(CASE WHEN event_type = 'assistant.schedule.activated'
+                           THEN 1 ELSE 0 END)
+                    OVER (
+                      ORDER BY aggregate_version, sequence
+                      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                    ),
+                  0
+                ) AS activations_before,
+                SUM(CASE WHEN event_type = 'assistant.schedule.activated'
+                         THEN 1 ELSE 0 END)
+                  OVER (
+                    ORDER BY aggregate_version, sequence
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                  ) AS activation_ordinal,
+                MAX(CASE WHEN event_type = 'assistant.schedule.activated'
+                         THEN aggregate_version END)
+                  OVER (
+                    ORDER BY aggregate_version, sequence
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                  ) AS previous_activation_version,
+                COUNT(*) OVER (
+                  ORDER BY aggregate_version, sequence
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS prefix_event_count,
+                MIN(aggregate_version) OVER (
+                  ORDER BY aggregate_version, sequence
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS prefix_min_version,
+                SUM(CASE WHEN version_multiplicity = 1 THEN 0 ELSE 1 END)
+                  OVER (
+                    ORDER BY aggregate_version, sequence
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                  ) AS duplicate_version_row_count,
+                SUM(CASE
+                      WHEN version_storage_class = 'integer'
+                       AND version_row_number = aggregate_version
+                      THEN 0 ELSE 1
+                    END) OVER (
+                      ORDER BY aggregate_version, sequence
+                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS prefix_invalid_version_row_count
+         FROM versioned
+       ),
+       segment_boundaries AS MATERIALIZED (
+         SELECT activations_before,
+                SUM(CASE WHEN event_type IN (
+                           'assistant.schedule.paused',
+                           'assistant.schedule.scope-blocked'
+                         ) THEN 1 ELSE 0 END) AS pause_boundary_count,
+                MAX(CASE WHEN event_type IN (
+                           'assistant.schedule.paused',
+                           'assistant.schedule.scope-blocked'
+                         ) THEN aggregate_version END) AS pause_version
+         FROM annotated
+         GROUP BY activations_before
+       ),
+       activation_segments AS MATERIALIZED (
+         SELECT activation.sequence,
+                activation.aggregate_version,
+                activation.activation_ordinal,
+                activation.previous_activation_version,
+                activation.prefix_event_count,
+                activation.prefix_min_version,
+                activation.duplicate_version_row_count,
+                activation.prefix_invalid_version_row_count,
+                boundary.pause_boundary_count,
+                boundary.pause_version,
+                MAX(CASE
+                      WHEN member.aggregate_version = boundary.pause_version
+                       AND member.event_type IN (
+                         'assistant.schedule.paused',
+                         'assistant.schedule.scope-blocked'
+                       )
+                      THEN member.event_type
+                    END) AS pause_event_type,
+                MAX(CASE
+                      WHEN member.aggregate_version = boundary.pause_version
+                       AND member.event_type IN (
+                         'assistant.schedule.paused',
+                         'assistant.schedule.scope-blocked'
+                       )
+                      THEN member.payload_json
+                    END) AS pause_payload_json,
+                MAX(CASE
+                      WHEN member.aggregate_version = boundary.pause_version
+                       AND member.event_type IN (
+                         'assistant.schedule.paused',
+                         'assistant.schedule.scope-blocked'
+                       )
+                      THEN member.created_at
+                    END) AS paused_at,
+                SUM(CASE
+                      WHEN member.aggregate_version >= activation.aggregate_version
+                        THEN 0
+                      WHEN activation.activation_ordinal = 1
+                        THEN CASE WHEN member.event_type IN (
+                          'assistant.schedule.created',
+                          'assistant.schedule.updated'
+                        ) THEN 0 ELSE 1 END
+                      WHEN boundary.pause_version IS NULL
+                        THEN 0
+                      WHEN member.aggregate_version < boundary.pause_version
+                        THEN CASE WHEN member.event_type IN (
+                          'assistant.schedule.dispatched',
+                          'assistant.schedule.misfire-skipped',
+                          'assistant.schedule.overlap-skipped'
+                        ) THEN 0 ELSE 1 END
+                      WHEN member.aggregate_version = boundary.pause_version
+                        THEN CASE WHEN member.event_type IN (
+                          'assistant.schedule.paused',
+                          'assistant.schedule.scope-blocked'
+                        ) THEN 0 ELSE 1 END
+                      ELSE CASE WHEN member.event_type = 'assistant.schedule.updated'
+                                THEN 0 ELSE 1 END
+                    END) AS invalid_interval_event_count,
+                SUM(CASE
+                      WHEN activation.activation_ordinal = 1
+                       AND member.aggregate_version < activation.aggregate_version
+                       AND member.event_type = 'assistant.schedule.created'
+                      THEN 1 ELSE 0
+                    END) AS created_event_count
+         FROM annotated AS activation
+         INNER JOIN segment_boundaries AS boundary
+           ON boundary.activations_before = activation.activations_before
+         INNER JOIN annotated AS member
+           ON member.activations_before = activation.activations_before
+         WHERE activation.event_type = 'assistant.schedule.activated'
+         GROUP BY activation.sequence,
+                  activation.aggregate_version,
+                  activation.activation_ordinal,
+                  activation.previous_activation_version,
+                  activation.prefix_event_count,
+                  activation.prefix_min_version,
+                  activation.duplicate_version_row_count,
+                  activation.prefix_invalid_version_row_count,
+                  boundary.pause_boundary_count,
+                  boundary.pause_version
+       ),
+       validated_segments AS MATERIALIZED (
+         SELECT activation_segments.*,
+                CASE
+                  WHEN prefix_event_count <> aggregate_version
+                    OR prefix_min_version <> 1
+                    OR duplicate_version_row_count <> 0
+                    OR prefix_invalid_version_row_count <> 0
+                    THEN 1
+                  WHEN activation_ordinal = 1
+                    THEN CASE
+                      WHEN previous_activation_version IS NULL
+                       AND pause_boundary_count = 0
+                       AND pause_version IS NULL
+                       AND pause_event_type IS NULL
+                       AND pause_payload_json IS NULL
+                       AND paused_at IS NULL
+                       AND invalid_interval_event_count = 0
+                       AND created_event_count = 1
+                      THEN 0 ELSE 1
+                    END
+                  WHEN activation_ordinal >= 2
+                    THEN CASE
+                      WHEN previous_activation_version IS NOT NULL
+                       AND pause_boundary_count = 1
+                       AND pause_version IS NOT NULL
+                       AND pause_event_type IS NOT NULL
+                       AND pause_payload_json IS NOT NULL
+                       AND paused_at IS NOT NULL
+                       AND invalid_interval_event_count = 0
+                       AND created_event_count = 0
+                       AND previous_activation_version < pause_version
+                       AND pause_version < aggregate_version
+                      THEN 0 ELSE 1
+                    END
+                  ELSE 1
+                END AS invalid_segment_count
+         FROM activation_segments
+       ),
+       cumulative_segments AS MATERIALIZED (
+         SELECT validated_segments.*,
+                SUM(invalid_segment_count) OVER (
+                  ORDER BY aggregate_version, sequence
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) AS cumulative_invalid_segment_count
+         FROM validated_segments
+       )
+       SELECT cumulative_segments.*,
+              ledger_summary.ledger_event_count,
+              ledger_summary.ledger_min_version,
+              ledger_summary.ledger_max_version,
+              ledger_summary.ledger_duplicate_version_row_count,
+              ledger_summary.ledger_invalid_version_row_count,
+              current_schedule.current_schedule_count,
+              current_schedule.current_version,
+              current_schedule.current_version_storage_class
+       FROM current_schedule
+       CROSS JOIN ledger_summary
+       LEFT JOIN cumulative_segments ON TRUE
+       ORDER BY cumulative_segments.aggregate_version ASC,
+                cumulative_segments.sequence ASC`,
+    ).all(input.scheduleId) as Array<{
+      aggregate_version: number | null;
+      sequence: number | null;
+      activation_ordinal: number | null;
+      previous_activation_version: number | null;
+      prefix_event_count: number | null;
+      prefix_min_version: number | null;
+      duplicate_version_row_count: number | null;
+      prefix_invalid_version_row_count: number | null;
+      pause_boundary_count: number | null;
+      pause_version: number | null;
+      pause_event_type:
+        | "assistant.schedule.paused"
+        | "assistant.schedule.scope-blocked"
+        | null;
+      pause_payload_json: string | null;
+      paused_at: string | null;
+      invalid_interval_event_count: number | null;
+      created_event_count: number | null;
+      invalid_segment_count: number | null;
+      cumulative_invalid_segment_count: number | null;
+      ledger_event_count: number;
+      ledger_min_version: number;
+      ledger_max_version: number;
+      ledger_duplicate_version_row_count: number;
+      ledger_invalid_version_row_count: number;
+      current_schedule_count: number;
+      current_version: number | null;
+      current_version_storage_class: string;
+    }>;
+    const summary = provenanceRows[0];
+    const currentVersion = summary?.current_version;
+    const ledgerVersionSequenceValid =
+      summary !== undefined &&
+      summary.current_schedule_count === 1 &&
+      summary.current_version_storage_class === "integer" &&
+      currentVersion !== null &&
+      Number.isSafeInteger(currentVersion) &&
+      currentVersion > 0 &&
+      summary.ledger_event_count === currentVersion &&
+      summary.ledger_min_version === 1 &&
+      summary.ledger_max_version === currentVersion &&
+      summary.ledger_duplicate_version_row_count === 0 &&
+      summary.ledger_invalid_version_row_count === 0;
+    if (!ledgerVersionSequenceValid) {
+      throw new AgentHostIntegrityError(
+        "An assistant schedule activation history boundary is invalid.",
+      );
+    }
+    const factsByVersion = new Map<number, {
+      activationOrdinal: number;
+      previousActivationVersion?: number;
+      versionSequenceValid: boolean;
+      cumulativeInvalidSegmentCount: number;
+      pauseBoundaryCount: number;
+      invalidIntervalEventCount: number;
+      createdEventCount: number;
+      pauseBoundary?: {
+        pauseVersion: number;
+        eventType:
+          | "assistant.schedule.paused"
+          | "assistant.schedule.scope-blocked";
+        createdAt: string;
+        payload: unknown;
+      };
+    }>();
+    for (const provenance of provenanceRows) {
+      if (provenance.aggregate_version === null) continue;
+      const versionSequenceValid =
+        provenance.prefix_event_count === provenance.aggregate_version &&
+        provenance.prefix_min_version === 1 &&
+        provenance.duplicate_version_row_count === 0 &&
+        provenance.prefix_invalid_version_row_count === 0;
+      if (
+        !versionSequenceValid ||
+        provenance.invalid_segment_count !== 0 ||
+        provenance.cumulative_invalid_segment_count !== 0
+      ) {
+        throw new AgentHostIntegrityError(
+          "An assistant schedule activation history boundary is invalid.",
+        );
+      }
+      if (
+        activatedVersionSet.has(provenance.aggregate_version) &&
+        factsByVersion.has(provenance.aggregate_version)
+      ) {
+        throw new AgentHostIntegrityError(
+          "An assistant schedule activation history version is duplicated.",
+        );
+      }
+      const hasBoundary =
+        provenance.pause_version !== null ||
+        provenance.pause_event_type !== null ||
+        provenance.pause_payload_json !== null ||
+        provenance.paused_at !== null;
+      let pauseBoundary: {
+        pauseVersion: number;
+        eventType:
+          | "assistant.schedule.paused"
+          | "assistant.schedule.scope-blocked";
+        createdAt: string;
+        payload: unknown;
+      } | undefined;
+      if (hasBoundary) {
+        if (
+          provenance.pause_version === null ||
+          provenance.pause_event_type === null ||
+          provenance.pause_payload_json === null ||
+          provenance.paused_at === null
+        ) {
+          throw new AgentHostIntegrityError(
+            "An assistant schedule pause history boundary is incomplete.",
+          );
+        }
+        let payload: unknown;
+        try {
+          payload = JSON.parse(provenance.pause_payload_json);
+        } catch (error) {
+          throw new AgentHostIntegrityError(
+            "An assistant schedule pause history payload is invalid.",
+            { cause: error },
+          );
+        }
+        pauseBoundary = {
+          pauseVersion: provenance.pause_version,
+          eventType: provenance.pause_event_type,
+          createdAt: provenance.paused_at,
+          payload,
+        };
+        const payloadResult = provenance.pause_event_type ===
+            "assistant.schedule.paused"
+          ? assistantSchedulePausedHistoryPayloadSchema.safeParse(payload)
+          : assistantScheduleScopeBlockedHistoryPayloadSchema.safeParse(
+              payload,
+            );
+        if (!payloadResult.success) {
+          throw new AgentHostIntegrityError(
+            "An assistant schedule pause history payload is invalid.",
+          );
+        }
+      }
+      if (!activatedVersionSet.has(provenance.aggregate_version)) continue;
+      factsByVersion.set(provenance.aggregate_version, {
+        activationOrdinal: provenance.activation_ordinal!,
+        ...(provenance.previous_activation_version === null
+          ? {}
+          : {
+              previousActivationVersion:
+                provenance.previous_activation_version,
+            }),
+        versionSequenceValid,
+        cumulativeInvalidSegmentCount:
+          provenance.cumulative_invalid_segment_count!,
+        pauseBoundaryCount: provenance.pause_boundary_count!,
+        invalidIntervalEventCount: provenance.invalid_interval_event_count!,
+        createdEventCount: provenance.created_event_count!,
+        ...(pauseBoundary ? { pauseBoundary } : {}),
+      });
+    }
+    return records.map((record) => {
+      if (record.eventType !== "assistant.schedule.activated") return record;
+      const activationFacts = factsByVersion.get(record.aggregateVersion);
+      return {
+        ...record,
+        ...(activationFacts ? { activationFacts } : {}),
+      };
+    });
   }
 
   listOutbox(afterSequence = 0, limit = 100): OutboxEventRecord[] {

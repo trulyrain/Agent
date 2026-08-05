@@ -112,10 +112,13 @@ describe("Agent Cloud launcher contract", () => {
     ).toBeGreaterThan(hostStart);
   });
 
-  it("accepts readiness only from the spawned PID and exact protocol contract", () => {
+  it("accepts readiness only from the spawned PID and exact Host contract", () => {
     expect(source).toContain("$health.status -ne \"ok\"");
     expect(source).toContain(
       "[int64]$health.pid -ne [int64]$hostProcess.Id",
+    );
+    expect(source).toContain(
+      "[string]$health.hostVersion -cne $expectedHostVersion",
     );
     expect(source).toContain(
       "[int]$health.protocolVersion -ne $expectedProtocolVersion",
@@ -123,8 +126,30 @@ describe("Agent Cloud launcher contract", () => {
     expect(source).toContain(
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
-    expect(source).toContain("$expectedProtocolVersion = 4");
+    expect(source).toContain(
+      '$expectedHostVersion = "0.4.5-ac10f-s6"',
+    );
+    expect(source).toContain("$expectedProtocolVersion = 5");
     expect(source).toContain("$expectedSchemaVersion = 9");
+  });
+
+  it("makes the Gateway restart canary fail closed on an exact Host version mismatch", async () => {
+    const restartSource = await readFile(
+      path.join(process.cwd(), "scripts", "test-agent-host-gateway-restart.mjs"),
+      "utf8",
+    );
+
+    expect(restartSource).toContain(
+      'const expectedHostVersion = "0.4.5-ac10f-s6";',
+    );
+    expect(restartSource).toContain(
+      "health?.hostVersion === expectedHostVersion",
+    );
+    expect(restartSource).toContain("assertHostVersionMismatchFailsClosed();");
+    expect(restartSource).toContain(
+      "protocolVersion: expectedProtocolVersion",
+    );
+    expect(restartSource).toContain("schemaVersion: expectedSchemaVersion");
   });
 
   it("keeps a bounded work-session restart guard alive for the launcher lifetime", async () => {

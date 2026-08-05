@@ -60,7 +60,7 @@ export function assistantScheduleOutcomeLabel(
     dispatched: "실행 요청 전달",
     "misfire-skipped": "지연되어 건너뜀",
     "overlap-skipped": "이전 실행 중이라 건너뜀",
-    "scope-blocked": "프로젝트 변경으로 일시정지",
+    "scope-blocked": "실행 범위 검증으로 일시정지",
   }[outcome];
 }
 
@@ -76,8 +76,88 @@ export function assistantScheduleHistoryLabel(
     dispatched: "실행 요청 전달",
     "misfire-skipped": "지연되어 건너뜀",
     "overlap-skipped": "이전 실행 중이라 건너뜀",
-    "scope-blocked": "프로젝트 변경으로 일시정지",
+    "scope-blocked": "실행 범위 검증으로 일시정지",
   }[action];
+}
+
+export type AssistantScheduleHistoryPresentation = {
+  label: string;
+  details: string[];
+  icon: "history" | "initial" | "resume" | "pause" | "archive" |
+    "dispatch" | "blocked";
+};
+
+export function assistantScheduleHistoryPresentation(
+  entry: PublicAssistantScheduleHistoryEntry,
+  locale = "ko-KR",
+  timeZone?: string,
+): AssistantScheduleHistoryPresentation {
+  if (entry.action === "activated" && "activation" in entry) {
+    const activation = entry.activation;
+    if (activation.kind === "initial") {
+      return {
+        label: "처음 활성화",
+        icon: "initial",
+        details: [
+          `활성화 ${activation.activationOrdinal}회차 · 버전 ${activation.startedFromVersion} 설정에서 시작`,
+          activationResultDetail(entry, locale, timeZone),
+        ],
+      };
+    }
+    const pauseCause = activation.pauseCause === "manual"
+      ? "직접 일시정지"
+      : "실행 범위 검증으로 일시정지";
+    return {
+      label: "일정 재개",
+      icon: "resume",
+      details: [
+        `${pauseCause} · 버전 ${activation.pauseVersion} · ${formatDateTime(activation.pausedAt, locale, timeZone)}`,
+        `활성화 ${activation.activationOrdinal}회차 · 버전 ${activation.resumedFromVersion} 설정에서 재개 · 기존 실행 이력 유지`,
+        activationResultDetail(entry, locale, timeZone),
+      ],
+    };
+  }
+
+  return {
+    label: assistantScheduleHistoryLabel(entry.action),
+    icon: historyIcon(entry.action),
+    details: genericHistoryDetails(entry, locale, timeZone),
+  };
+}
+
+function activationResultDetail(
+  entry: PublicAssistantScheduleHistoryEntry,
+  locale: string,
+  timeZone?: string,
+) {
+  return `결과 버전 ${entry.scheduleVersion}${entry.nextRunAt
+    ? ` · 다음 실행 ${formatDateTime(entry.nextRunAt, locale, timeZone)}`
+    : " · 다음 실행 시각 없음"}`;
+}
+
+function genericHistoryDetails(
+  entry: PublicAssistantScheduleHistoryEntry,
+  locale: string,
+  timeZone?: string,
+) {
+  const details = [`버전 ${entry.scheduleVersion}`];
+  if (entry.scheduledFor) {
+    details.push(`예정 ${formatDateTime(entry.scheduledFor, locale, timeZone)}`);
+  }
+  if (entry.nextRunAt) {
+    details.push(`다음 실행 ${formatDateTime(entry.nextRunAt, locale, timeZone)}`);
+  }
+  return details;
+}
+
+function historyIcon(
+  action: PublicAssistantScheduleHistoryEntry["action"],
+): AssistantScheduleHistoryPresentation["icon"] {
+  if (action === "paused") return "pause";
+  if (action === "archived") return "archive";
+  if (action === "dispatched") return "dispatch";
+  if (action === "scope-blocked") return "blocked";
+  return "history";
 }
 
 export function assistantScheduleTriggerLabel(

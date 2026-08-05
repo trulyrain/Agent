@@ -579,11 +579,28 @@ AC-10F-S5는 일반 편집의 frozen composition retain을 기본으로 두고 p
 operation intent와 version CAS에 묶이고 Registry capture 실패 전에 원문 staging을 시작하지 않는다.
 브라우저는 성공 뒤 상세를 재조회해 새 frozen summary를 표시하며 `409`에서는 로컬 초안을 보존한다.
 focused Vitest 3 files / 45 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
-같은 최종 트리의 전체 gate는 Vitest 231 files / 1,635 tests 중 230 files·1,632 tests 통과,
+S5 당시 트리의 전체 gate는 Vitest 231 files / 1,635 tests 중 230 files·1,632 tests 통과,
 1 file·3 tests 의도된 skip과 production build·Host restart recovery까지 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, pause→resume의
-전용 provenance/history는 아직 없다. cross-process stale lock은
+AC-10F-S6는 DB schema v9와 기존 outbox event를 그대로 두고 history read model을 v2로
+올렸다. Host는 page query + materialized/window set query의 2 reads로 durable event sequence의
+최초/재개 활성화 회차, exact source version과 직전 pause/scope-blocked 경계를 도출한다.
+aggregate version만 순서 authority로 사용해 clock rollback을 허용하고 모든 과거 activation
+segment와 version `1..N` 연속성·유일성을 누적 검증한다. 경계 없는 반복 활성화,
+손상 payload·중복 pause·불가능한 archive 구간은 페이지 밖 event까지 fail closed한다.
+Web은 safe provenance만 명시적으로 화이트리스트하며 UI는 `처음 활성화`/`일정 재개`, 회차·pause
+원인·버전·시각을 entry 자체에서 표시한다. global RPC protocol v5와 Host `0.4.5-ac10f-s6`를
+launcher/restart까지 exact 검증해 구형 v4와 stale same-protocol build를 거절한다. 기존 schema9
+fixture는 read 전후 DB bytes와 durable rows가 같고 legacy v4 projection도 유지됐다.
+통합 Vitest 13 files / 163 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
+schema v9에는 Schedule identity 선두 index가 없어 두 번째 set query가 unrelated global outbox를
+한 번 scan하고 전체 activation segment를 내부 결과로 materialize하는 P2가 남는다. bounded summary와
+requested-row query, 별도 schema migration 및 query-plan/row-count canary 후에만 운영 가능하다.
+같은 S6 최종 트리의 전체 gate는 Vitest 231 files / 1,661 tests 중 230 files·1,658 tests 통과,
+1 file·3 tests 의도된 skip과 production build·exact Host v5/schema v9 restart recovery까지 통과했다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, 보관 복원은 아직 없다.
+cross-process stale lock은
 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있고, crash 뒤 operation-lock publish
 temporary hardlink 정리와 DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차도 남는다.
 둘 이상의 Web process를 지원하려면 startup recovery와 lifecycle prepare의 process 외부

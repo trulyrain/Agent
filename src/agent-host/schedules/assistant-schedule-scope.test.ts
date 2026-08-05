@@ -698,6 +698,99 @@ describe("AC-10G assistant Schedule scope guard", () => {
     database.close();
   });
 
+  it("attributes a resumed activation to the exact scope-blocked pause boundary", async () => {
+    const { database, scopes } = await fixture("resume-provenance");
+    const schedules = new AssistantScheduleJournal(database);
+    const commitment = installOpenScopes(scopes);
+    const created = schedules.create({
+      idempotencyKey: "schedule:create:scope-resume-provenance",
+      scheduleId: "schedule:scope-resume-provenance",
+      displayName: "Scope resume provenance",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      composition: COMPOSITION,
+      scopeCommitment: commitment,
+      trigger: {
+        kind: "daily",
+        localTime: "09:00",
+        timeZone: "Asia/Seoul",
+      },
+      misfirePolicy: "skip",
+      timestamp: SOURCE_UPDATED_AT,
+    });
+    const active = schedules.activate({
+      idempotencyKey: "schedule:activate:scope-resume-provenance:first",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: created.schedule.version,
+      timestamp: SOURCE_UPDATED_AT,
+    });
+    forceProjectScopeGeneration(database, scopes);
+    const lease = database.acquireLease(
+      "scheduler",
+      "host-scope-resume-provenance",
+      60_000,
+      Date.parse("2026-08-06T00:00:01.000Z"),
+    );
+    const blocked = schedules.dispatchDue({
+      schedulerLeaseName: "scheduler",
+      ownerId: "host-scope-resume-provenance",
+      schedulerEpoch: lease.epoch!,
+      now: "2026-08-06T00:00:01.000Z",
+    })[0]!;
+    expect(blocked).toMatchObject({
+      outcome: "scope-blocked",
+      schedule: { state: "paused", version: active.schedule.version + 1 },
+    });
+
+    const projectScope = scopes.get({
+      scopeKind: "project",
+      projectId: PROJECT_ID,
+    })!;
+    const threadScope = scopes.get({
+      scopeKind: "thread",
+      threadId: THREAD_ID,
+    })!;
+    const resumed = schedules.activate({
+      idempotencyKey: "schedule:activate:scope-resume-provenance:second",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: blocked.schedule.version,
+      scopeCommitment: {
+        project: {
+          version: projectScope.version,
+          eligibilityHash: projectScope.eligibilityHash,
+        },
+        thread: {
+          version: threadScope.version,
+          eligibilityHash: threadScope.eligibilityHash,
+          projectId: PROJECT_ID,
+        },
+      },
+      timestamp: "2026-08-06T00:00:02.000Z",
+    });
+    const history = schedules.historyPage({
+      scheduleId: created.schedule.scheduleId,
+      limit: 10,
+    }).entries;
+    const blockedEntry = history.find(
+      (entry) => entry.scheduleVersion === blocked.schedule.version,
+    )!;
+    expect(history.find(
+      (entry) => entry.scheduleVersion === resumed.schedule.version,
+    )).toMatchObject({
+      action: "activated",
+      activation: {
+        kind: "resume",
+        activationOrdinal: 2,
+        resumedFromVersion: blocked.schedule.version,
+        pauseVersion: blocked.schedule.version,
+        pausedAt: blockedEntry.occurredAt,
+        pauseCause: "scope-blocked",
+      },
+    });
+    database.close();
+  });
+
   it("orders lifecycle prepare and Schedule create without a race escape", async () => {
     const first = await fixture("create-first");
     const firstSchedules = new AssistantScheduleJournal(first.database);

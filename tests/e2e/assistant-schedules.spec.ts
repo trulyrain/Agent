@@ -75,9 +75,28 @@ test("Schedules reads list, detail and history with state-accurate controls", as
   await expect(composition).not.toContainText("model:terra-internal");
 
   await panel.getByRole("tab", { name: "이력" }).click();
-  await expect(panel.getByText("일정 활성화", { exact: true })).toBeVisible();
+  await expect(panel.getByText("일정 재개", { exact: true })).toBeVisible();
+  await expect(panel.getByLabel(/일정 재개 시각/u)).toBeVisible();
+  await expect(panel.getByText(
+    "직접 일시정지 · 버전 4",
+    { exact: false },
+  )).toBeVisible();
+  await expect(panel.getByText(
+    "활성화 2회차 · 버전 5 설정에서 재개 · 기존 실행 이력 유지",
+    { exact: true },
+  )).toBeVisible();
+  await expect(panel.getByText(
+    /결과 버전 6 · 다음 실행/u,
+  )).toBeVisible();
+  await expect(panel.getByText("처음 활성화", { exact: true })).toHaveCount(0);
   await expect(panel.getByRole("tabpanel", { name: "이력" }).getByText(
     "실행 요청 전달",
+    { exact: true },
+  )).toBeVisible();
+  await panel.getByRole("button", { name: "이전 이력 더 보기" }).click();
+  await expect(panel.getByText("처음 활성화", { exact: true })).toBeVisible();
+  await expect(panel.getByText(
+    "활성화 1회차 · 버전 1 설정에서 시작",
     { exact: true },
   )).toBeVisible();
   await expect(panel.getByRole("button", { name: "일시정지", exact: true })).toBeVisible();
@@ -704,30 +723,65 @@ async function mockScheduleApi(page: Page, options: {
     const url = new URL(route.request().url());
     const pathname = decodeURIComponent(url.pathname);
     if (pathname.endsWith("/history")) {
+      const older = url.searchParams.get("cursor") === "history-older";
       await route.fulfill({
         status: 200,
         contentType: "application/json",
         headers: { "cache-control": "no-store" },
         body: JSON.stringify({
-          entries: [
-            {
-              schemaVersion: 1,
-              scheduleId: "schedule:research",
-              scheduleVersion: 3,
-              action: "dispatched",
-              occurredAt: "2026-08-05T00:00:01.000Z",
-              scheduledFor: "2026-08-05T00:00:00.000Z",
-              nextRunAt: "2026-08-06T00:00:00.000Z",
-            },
-            {
-              schemaVersion: 1,
-              scheduleId: "schedule:research",
-              scheduleVersion: 2,
-              action: "activated",
-              occurredAt: "2026-08-04T00:00:00.000Z",
-              nextRunAt: "2026-08-05T00:00:00.000Z",
-            },
-          ],
+          entries: older
+            ? [
+                {
+                  schemaVersion: 2,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 4,
+                  action: "paused",
+                  occurredAt: "2026-08-04T01:00:00.000Z",
+                },
+                {
+                  schemaVersion: 2,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 2,
+                  action: "activated",
+                  occurredAt: "2026-08-03T00:00:00.000Z",
+                  nextRunAt: "2026-08-04T00:00:00.000Z",
+                  activation: {
+                    schemaVersion: 1,
+                    kind: "initial",
+                    activationOrdinal: 1,
+                    startedFromVersion: 1,
+                  },
+                },
+              ]
+            : [
+                {
+                  schemaVersion: 2,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 7,
+                  action: "dispatched",
+                  occurredAt: "2026-08-05T00:00:01.000Z",
+                  scheduledFor: "2026-08-05T00:00:00.000Z",
+                  nextRunAt: "2026-08-06T00:00:00.000Z",
+                },
+                {
+                  schemaVersion: 2,
+                  scheduleId: "schedule:research",
+                  scheduleVersion: 6,
+                  action: "activated",
+                  occurredAt: "2026-08-04T03:00:00.000Z",
+                  nextRunAt: "2026-08-05T00:00:00.000Z",
+                  activation: {
+                    schemaVersion: 1,
+                    kind: "resume",
+                    activationOrdinal: 2,
+                    resumedFromVersion: 5,
+                    pauseVersion: 4,
+                    pausedAt: "2026-08-04T01:00:00.000Z",
+                    pauseCause: "manual",
+                  },
+                },
+              ],
+          ...(older ? {} : { nextCursor: "history-older" }),
         }),
       });
       return;

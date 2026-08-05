@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import type { PublicAssistantSchedule } from "@/server/assistant-schedules/public";
+import type {
+  PublicAssistantSchedule,
+  PublicAssistantScheduleHistoryEntry,
+} from "@/server/assistant-schedules/public";
 import {
   assistantScheduleHistoryLabel,
+  assistantScheduleHistoryPresentation,
   assistantScheduleOutcomeLabel,
   assistantScheduleTriggerLabel,
   mergeAssistantSchedulePage,
@@ -45,6 +49,57 @@ describe("assistant Schedule UI state", () => {
       .toBe("실행 요청 전달");
   });
 
+  it("presents initial activation from entry provenance without page inference", () => {
+    expect(assistantScheduleHistoryPresentation(history({
+      scheduleVersion: 2,
+      action: "activated",
+      nextRunAt: "2026-08-06T00:00:00.000Z",
+      activation: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: 1,
+      },
+    }), "ko-KR", "UTC")).toEqual({
+      label: "처음 활성화",
+      icon: "initial",
+      details: [
+        "활성화 1회차 · 버전 1 설정에서 시작",
+        expect.stringMatching(/^결과 버전 2 · 다음 실행/u),
+      ],
+    });
+  });
+
+  it.each([
+    ["manual", "직접 일시정지"],
+    ["scope-blocked", "실행 범위 검증으로 일시정지"],
+  ] as const)("presents resume with its exact %s pause boundary", (
+    pauseCause,
+    pauseLabel,
+  ) => {
+    const presentation = assistantScheduleHistoryPresentation(history({
+      scheduleVersion: 8,
+      action: "activated",
+      nextRunAt: "2026-08-06T00:00:00.000Z",
+      activation: {
+        schemaVersion: 1,
+        kind: "resume",
+        activationOrdinal: 3,
+        resumedFromVersion: 7,
+        pauseVersion: 5,
+        pausedAt: "2026-08-05T01:00:00.000Z",
+        pauseCause,
+      },
+    }), "ko-KR", "UTC");
+    expect(presentation.label).toBe("일정 재개");
+    expect(presentation.icon).toBe("resume");
+    expect(presentation.details[0]).toContain(`${pauseLabel} · 버전 5`);
+    expect(presentation.details[1]).toBe(
+      "활성화 3회차 · 버전 7 설정에서 재개 · 기존 실행 이력 유지",
+    );
+    expect(presentation.details[2]).toMatch(/^결과 버전 8 · 다음 실행/u);
+  });
+
   it("merges cursor pages without duplicates and preserves page order", () => {
     const first = schedule("schedule:first", 1);
     const changed = schedule("schedule:first", 2);
@@ -64,6 +119,21 @@ describe("assistant Schedule UI state", () => {
       .toBeUndefined();
   });
 });
+
+function history(
+  input: Omit<Extract<
+    PublicAssistantScheduleHistoryEntry,
+    { action: "activated" }
+  >, "schemaVersion" |
+    "scheduleId" | "occurredAt">,
+): PublicAssistantScheduleHistoryEntry {
+  return {
+    schemaVersion: 2,
+    scheduleId: "schedule:history",
+    occurredAt: "2026-08-05T02:00:00.000Z",
+    ...input,
+  } as PublicAssistantScheduleHistoryEntry;
+}
 
 function schedule(
   scheduleId: string,

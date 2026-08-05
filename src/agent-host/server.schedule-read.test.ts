@@ -128,7 +128,17 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         limit: 1,
       });
       expect(firstHistory.entries).toMatchObject([
-        { scheduleVersion: 2, action: "activated" },
+        {
+          schemaVersion: 2,
+          scheduleVersion: 2,
+          action: "activated",
+          activation: {
+            schemaVersion: 1,
+            kind: "initial",
+            activationOrdinal: 1,
+            startedFromVersion: 1,
+          },
+        },
       ]);
       const secondHistory = await fixture.client.listAssistantScheduleHistory({
         scheduleId: "schedule:rpc-read",
@@ -136,7 +146,7 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         cursor: firstHistory.nextCursor,
       });
       expect(secondHistory.entries).toMatchObject([
-        { scheduleVersion: 1, action: "created" },
+        { schemaVersion: 2, scheduleVersion: 1, action: "created" },
       ]);
       expect(JSON.stringify([firstHistory, secondHistory]))
         .not.toContain(REQUEST.sha256);

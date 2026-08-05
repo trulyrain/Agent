@@ -558,6 +558,43 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     expect(host.createAssistantSchedule).not.toHaveBeenCalled();
   });
 
+  it("rejects caller-controlled activation timing and provenance before any Host call", async () => {
+    const injectedValues = [
+      { timestamp: "2026-08-05T00:00:00.000Z" },
+      { occurredAt: "2026-08-05T00:00:00.000Z" },
+      { nextRunAt: "2099-01-01T00:00:00.000Z" },
+      {
+        activation: {
+          schemaVersion: 1,
+          kind: "initial",
+          activationOrdinal: 1,
+          startedFromVersion: 1,
+        },
+      },
+      {
+        provenance: {
+          kind: "resume",
+          pauseVersion: 1,
+        },
+      },
+    ];
+
+    for (const injected of injectedValues) {
+      const response = await activateSchedule(jsonRequest(
+        `/api/assistant/schedules/${scheduleId}/activate`,
+        "POST",
+        { operationId, expectedVersion: 1, ...injected },
+      ), context());
+      expect(response.status).toBe(400);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+
+    for (const method of Object.values(host)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+    expect(binding.captureScope).not.toHaveBeenCalled();
+  });
+
   it("rejects mutation query parameters before Host work", async () => {
     const response = await createSchedule(jsonRequest(
       "/api/assistant/schedules?activate=true",

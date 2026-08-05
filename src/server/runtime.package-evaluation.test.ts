@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AGENT_HOST_PROTOCOL_VERSION } from "@/agent-host/protocol";
 import {
   canonicalAgentPackagePayload,
   type AgentPackageManifest,
@@ -79,7 +80,7 @@ describe("AC-08E package evaluation", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const request = JSON.parse(String(init?.body)) as { requestId: string; method: string };
       return Response.json({
-        protocolVersion: 4,
+        protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
         requestId: request.requestId,
         ok: true,
         result: request.method === "agent.package.get"

@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. resume 전용 이력·승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core, AC-10F notification Web·Schedule read model·paused-first mutation·Host 기준 trigger preview·고정 Agent/model/revision 요약·명시적 구성 재고정·pause→resume provenance, AC-10G-1 request stage lease/reference-aware GC와 AC-10G-2 durable Project/Thread lifecycle fence·startup recovery 구현. 승인 알림·native/closed-page delivery·운영 결합 canary·나머지 AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -289,11 +289,13 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 
 ## 아직 활성화하지 않는 기능
 
-- 기본 state history를 넘는 pause→resume 전용 provenance/continuation history와 보관 복원
+- 보관된 Schedule 복원
 - native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
   → ack를 한 번에 검증하는 결합 canary
+- history query의 unrelated global outbox scan과 전체 activation 내부 materialization을
+  제거하는 별도 query/index migration
 - `public`/`confidential` Project sensitivity snapshot과 migration
 - cross-process stale lock의 PID reuse 오인으로 인한 가용성 저하 방지, crash 뒤 metadata
   temporary hardlink 정리 강화, DB 이동·동일 경로 교체 시 sidecar namespace 이관/복원 절차
@@ -473,8 +475,9 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
 - v1 parse bytes와 기존 policy hash를 유지하며 기존 예약을 자동 변환하지 않는다. v2는 별도
   policy domain을 쓰고 표시 이름은 실행 권한 hash에서 제외한다. SQLite journal hash와
   v2 schema가 표시 snapshot 무결성을 지키며 v1/v2 모두 재시작 round-trip을 통과했다.
-- exact health negotiation의 Host version은 `0.4.4-ac10f-s4`, global RPC protocol은 v4다.
-  v3 이하 envelope와 RPC 결과 형상이 다른 구형 Host/Web 조합은 Schedule 응답을 해석하기
+- S4에서 exact health negotiation의 Host version `0.4.4-ac10f-s4`, global RPC protocol v4를
+  도입했다. S6의 history v2 계약으로 현재 Host version은 `0.4.5-ac10f-s6`, protocol은 v5이며
+  v4 이하 envelope와 RPC 결과 형상이 다른 구형 Host/Web 조합은 Schedule 응답을 해석하기
   전에 health compatibility에서 거절한다.
 - Web 목록과 mutation 응답은 계속 compact하다. 상세 GET만 `available|legacy|missing`과
   Agent/owner/model 이름, revision, reasoning을 화이트리스트로 공개하며 내부 ID, package,
@@ -498,9 +501,43 @@ Provider 테스트만으로 운영 Provider 예약 업무나 AC-10 전체가 검
 - focused Vitest 3 files / 45 tests와 Schedule Playwright desktop/768px/360px 9 cases에서
   기본 retain, 명시적 refresh payload,
   authoritative detail refetch, 갱신 요약, CAS 충돌 초안 보존과 keyboard/axe 회귀를 검증했다.
-- 같은 최종 트리의 `npm run check`에서 secret scan, typecheck, Agent Host build, full lint,
+- S5 당시 트리의 `npm run check`에서 secret scan, typecheck, Agent Host build, full lint,
   Vitest 231 files / 1,635 tests(230 files·1,632 tests 통과, 1 file·3 tests skip), production build와
   Host restart recovery(protocol v4/schema v9)가 통과했다.
+
+## AC-10F-S6 pause→resume provenance evidence
+
+- durable DB schema v9와 기존 `assistant.schedule.activated` outbox payload는 변경하지 않는다.
+  Host history read는 page query 1회와 SQLite materialized/window set query 1회로 immutable event
+  sequence의 활성화 회차와 직전 활성화 이후 경계를 계산한다. 활성화 개수마다 global outbox를
+  다시 scan하지 않는다. 최초 활성화는 exact `startedFromVersion`, 재개는 exact
+  `resumedFromVersion`, pause 원인·버전·시각을 포함한다.
+- aggregate version만 lifecycle 순서의 authority다. Windows/NTP clock이 pause 뒤 역행해도 정상
+  재개를 거절하지 않으며 timestamp는 형식과 표시 provenance로만 사용한다. 최신 activation까지
+  모든 이전 segment와 aggregate version `1..N` 연속성·유일성도 누적 검증한다. 경계가 없거나,
+  pause payload가 손상됐거나, 한 구간에 pause가 중복되거나 pause 뒤 archive 같은 불가능한 event가
+  있으면 그 pause가 이전 page에 있어도 fail closed한다.
+- Web/API는 provenance를 명시적으로 화이트리스트하며 request/blob, Agent/model 내부 ID,
+  queue/outbox 식별자를 공개하지 않는다. 브라우저는 페이지 순서로 회차를 추론하지 않고 각
+  entry의 Host-owned provenance만 렌더링한다.
+- UI는 `처음 활성화`와 `일정 재개`, 회차, exact source/pause version, pause 원인과 다음 실행을
+  desktop/768px/360px에서 표시한다. replay는 event를 늘리지 않고, 페이지 밖 pause 경계와
+  재시작 뒤에도 같은 결과를 반환한다.
+- global RPC protocol은 v5, Host version은 `0.4.5-ac10f-s6`, DB schema는 v9다. launcher와
+  restart canary도 exact Host version을 확인하므로 protocol/schema만 같은 stale build를 거절한다.
+  구형 v4 request/response/health는 fail closed하며 기존 DB event는 migration 없이 read-time에
+  결정적으로 v2 entry로 투영된다. pre-S6-compatible schema9 fixture는 history/replay read 전후
+  DB bytes와 migration/aggregate/outbox/command rows가 동일하고 legacy v4 projection도 유지됐다.
+- 512개 unrelated outbox와 20회 활성화에서 outbox set read가 정확히 2회임을 포함한 통합
+  Vitest 13 files / 163 tests와 Schedule Playwright desktop/768px/360px 9 cases가 통과했다.
+  schema v9에는 Schedule identity 선두 index가 없어 set query가 global outbox를 한 번 scan하는
+  P2와, limit과 무관하게 전체 activation segment를 내부 DB 결과로 materialize하는 P2가 남는다.
+  운영 전에 bounded summary/requested-row query, 별도 schema migration과 query-plan/row-count
+  canary로 제거한다.
+  같은 S6 최종 트리의 `npm run check`는 secret scan, typecheck, Agent Host build, full lint,
+  Vitest 231 files / 1,661 tests 중 230 files·1,658 tests 통과와 1 file·3 tests 의도된 skip,
+  production build, exact Host v5/schema v9 restart recovery를 통과했다.
+  보관 복원과 실제 Provider 운영 결합 canary는 이 evidence에 포함되지 않는다.
 
 ## AC-10G-2 lifecycle fence evidence
 

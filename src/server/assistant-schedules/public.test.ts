@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   publicAssistantSchedule,
   publicAssistantScheduleDetail,
+  publicAssistantScheduleHistoryEntry,
 } from "./public";
 
 describe("AC-10F-S4 Schedule public composition projection", () => {
@@ -78,6 +79,76 @@ describe("AC-10F-S4 Schedule public composition projection", () => {
     } as never);
     expect(detail.compositionSummaryStatus).toBe(status);
     expect(detail).not.toHaveProperty("compositionSummary");
+  });
+});
+
+describe("AC-10F-S6 Schedule activation history projection", () => {
+  it.each([
+    {
+      activation: {
+        schemaVersion: 1 as const,
+        kind: "initial" as const,
+        activationOrdinal: 1,
+        startedFromVersion: 3,
+        privateBinding: "agent:internal",
+      },
+      expected: {
+        schemaVersion: 1,
+        kind: "initial",
+        activationOrdinal: 1,
+        startedFromVersion: 3,
+      },
+    },
+    {
+      activation: {
+        schemaVersion: 1 as const,
+        kind: "resume" as const,
+        activationOrdinal: 2,
+        resumedFromVersion: 7,
+        pauseVersion: 5,
+        pausedAt: "2026-08-05T01:00:00.000Z",
+        pauseCause: "manual" as const,
+        privateRequestRef: "blobs/sha256/private",
+      },
+      expected: {
+        schemaVersion: 1,
+        kind: "resume",
+        activationOrdinal: 2,
+        resumedFromVersion: 7,
+        pauseVersion: 5,
+        pausedAt: "2026-08-05T01:00:00.000Z",
+        pauseCause: "manual",
+      },
+    },
+  ])("whitelists $activation.kind provenance without internal fields", ({
+    activation,
+    expected,
+  }) => {
+    const projected = publicAssistantScheduleHistoryEntry({
+      schemaVersion: 2,
+      scheduleId: "schedule:test",
+      scheduleVersion: 8,
+      action: "activated",
+      occurredAt: "2026-08-05T02:00:00.000Z",
+      nextRunAt: "2026-08-06T00:00:00.000Z",
+      activation,
+      privatePath: "C:\\private-workspace",
+    } as never);
+    expect(projected).toMatchObject({ activation: expected });
+    expect(JSON.stringify(projected)).not.toMatch(
+      /agent:internal|blobs\/sha256|private-workspace/u,
+    );
+  });
+
+  it("does not add activation metadata to non-activation history", () => {
+    const projected = publicAssistantScheduleHistoryEntry({
+      schemaVersion: 2,
+      scheduleId: "schedule:test",
+      scheduleVersion: 2,
+      action: "paused",
+      occurredAt: "2026-08-05T01:00:00.000Z",
+    } as never);
+    expect(projected).not.toHaveProperty("activation");
   });
 });
 

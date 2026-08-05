@@ -152,7 +152,7 @@ describe("AC-10F-S1 assistant Schedule read routes", () => {
 
   it("lists safe history and binds its cursor to the exact schedule", async () => {
     host.listAssistantScheduleHistory.mockResolvedValueOnce({
-      entries: [historyEntry()],
+      entries: [initialActivationHistoryEntry(), resumeActivationHistoryEntry()],
       nextCursor: "Host_history-1",
     });
     const context = { params: Promise.resolve({ scheduleId }) };
@@ -162,8 +162,43 @@ describe("AC-10F-S1 assistant Schedule read routes", () => {
     expect(first.status).toBe(200);
     expect(first.headers.get("cache-control")).toBe("no-store");
     const body = await first.json();
-    expect(JSON.stringify(body)).not.toContain("job-internal");
-    expect(JSON.stringify(body)).not.toContain("event-internal");
+    expect(body.entries).toEqual([
+      {
+        schemaVersion: 2,
+        scheduleId,
+        scheduleVersion: 3,
+        action: "activated",
+        occurredAt: "2026-08-05T00:00:01.000Z",
+        nextRunAt: "2026-08-06T00:00:00.000Z",
+        activation: {
+          schemaVersion: 1,
+          kind: "initial",
+          activationOrdinal: 1,
+          startedFromVersion: 2,
+        },
+      },
+      {
+        schemaVersion: 2,
+        scheduleId,
+        scheduleVersion: 5,
+        action: "activated",
+        occurredAt: "2026-08-05T01:00:01.000Z",
+        nextRunAt: "2026-08-07T00:00:00.000Z",
+        activation: {
+          schemaVersion: 1,
+          kind: "resume",
+          activationOrdinal: 2,
+          resumedFromVersion: 4,
+          pauseVersion: 4,
+          pausedAt: "2026-08-05T00:30:00.000Z",
+          pauseCause: "manual",
+        },
+      },
+    ]);
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain("job-internal");
+    expect(serialized).not.toContain("event-internal");
+    expect(serialized).not.toContain("history-internal-canary");
 
     host.listAssistantScheduleHistory.mockResolvedValueOnce({ entries: [] });
     const second = await listHistory(request(
@@ -300,7 +335,7 @@ function schedule() {
 
 function historyEntry() {
   return {
-    schemaVersion: 1 as const,
+    schemaVersion: 2 as const,
     scheduleId,
     scheduleVersion: 3,
     action: "dispatched" as const,
@@ -309,5 +344,50 @@ function historyEntry() {
     nextRunAt: "2026-08-06T00:00:00.000Z",
     jobId: "job-internal",
     eventId: "event-internal",
+  };
+}
+
+function initialActivationHistoryEntry() {
+  return {
+    schemaVersion: 2 as const,
+    scheduleId,
+    scheduleVersion: 3,
+    action: "activated" as const,
+    occurredAt: "2026-08-05T00:00:01.000Z",
+    nextRunAt: "2026-08-06T00:00:00.000Z",
+    activation: {
+      schemaVersion: 1 as const,
+      kind: "initial" as const,
+      activationOrdinal: 1 as const,
+      startedFromVersion: 2,
+      internalCanary: "history-internal-canary-initial",
+    },
+    jobId: "job-internal",
+    eventId: "event-internal",
+    internalCanary: "history-internal-canary-top",
+  };
+}
+
+function resumeActivationHistoryEntry() {
+  return {
+    schemaVersion: 2 as const,
+    scheduleId,
+    scheduleVersion: 5,
+    action: "activated" as const,
+    occurredAt: "2026-08-05T01:00:01.000Z",
+    nextRunAt: "2026-08-07T00:00:00.000Z",
+    activation: {
+      schemaVersion: 1 as const,
+      kind: "resume" as const,
+      activationOrdinal: 2,
+      resumedFromVersion: 4,
+      pauseVersion: 4,
+      pausedAt: "2026-08-05T00:30:00.000Z",
+      pauseCause: "manual" as const,
+      internalCanary: "history-internal-canary-resume",
+    },
+    jobId: "job-internal",
+    eventId: "event-internal",
+    internalCanary: "history-internal-canary-top",
   };
 }
