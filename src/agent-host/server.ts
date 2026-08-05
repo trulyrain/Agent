@@ -67,13 +67,17 @@ import {
 import {
   ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE,
   ASSISTANT_SCHEDULE_REQUEST_ENDPOINT,
+  ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES,
+  ASSISTANT_SCHEDULE_REQUEST_STAGE_ENDPOINT,
   assistantScheduleExecutionRequestParamsSchema,
+  assistantScheduleRequestStageResultSchema,
 } from "./schedules/assistant-schedule-protocol";
 
 const MAX_RPC_BODY_BYTES = 52 * 1024 * 1024;
 const MAX_RUNTIME_STAGE_CONTROL_BODY_BYTES = 4 * 1024;
 const MAX_TERMINAL_STAGE_CONTROL_BODY_BYTES = 8 * 1024;
 const MAX_ASSISTANT_SCHEDULE_REQUEST_CONTROL_BYTES = 4 * 1024;
+const ASSISTANT_SCHEDULE_REQUEST_STAGE_RECEIVE_TIMEOUT_MS = 10_000;
 const RUNTIME_STAGE_RECEIVE_TIMEOUT_MS = 10_000;
 const MAX_EPHEMERAL_PORT_ATTEMPTS = 32;
 const FETCH_BLOCKED_PORTS = new Set([
@@ -455,6 +459,23 @@ export class AgentHostServer {
     }
     if (
       request.method === "POST" &&
+      request.url === ASSISTANT_SCHEDULE_REQUEST_STAGE_ENDPOINT
+    ) {
+      if (!authorized(request.headers.authorization, this.token)) {
+        closeAfterResponse(request, response);
+        return internalFailure(
+          response,
+          new AgentHostError(
+            "unauthorized",
+            "The scheduled request stage is not authorized.",
+            401,
+          ),
+        );
+      }
+      return this.stageAssistantScheduleRequest(request, response);
+    }
+    if (
+      request.method === "POST" &&
       request.url === ASSISTANT_SCHEDULE_REQUEST_ENDPOINT
     ) {
       if (!authorized(request.headers.authorization, this.token)) {
@@ -701,6 +722,44 @@ export class AgentHostServer {
       bytes?.fill(0);
       closeAfterResponse(request, response);
       return internalFailure(response, error);
+    }
+  }
+
+  private async stageAssistantScheduleRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if (request.headers["content-type"] !== ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE) {
+      closeAfterResponse(request, response);
+      return internalFailure(
+        response,
+        new AgentHostError(
+          "schedule_request_content_type_invalid",
+          "The scheduled request stage content type is invalid.",
+          415,
+        ),
+      );
+    }
+    let bytes: Buffer | undefined;
+    try {
+      bytes = await readAssistantScheduleRequestBody(
+        request,
+        ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES,
+        ASSISTANT_SCHEDULE_REQUEST_STAGE_RECEIVE_TIMEOUT_MS,
+      );
+      const result = assistantScheduleRequestStageResultSchema.parse(
+        await this.service.stageAssistantScheduleRequest(bytes),
+      );
+      return json(response, 200, {
+        schemaVersion: 1,
+        ok: true,
+        result,
+      });
+    } catch (error) {
+      closeAfterResponse(request, response);
+      return internalFailure(response, error);
+    } finally {
+      bytes?.fill(0);
     }
   }
 
@@ -1165,6 +1224,100 @@ async function readBoundedBinaryBody(
       throw new AgentHostError(
         "runtime_stage_receive_timeout",
         "The Runtime stage body was not received in time.",
+        408,
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function readAssistantScheduleRequestBody(
+  request: IncomingMessage,
+  maximumBytes: number,
+  timeoutMs: number,
+): Promise<Buffer> {
+  if (
+    request.headers["content-encoding"] !== undefined ||
+    request.headers["transfer-encoding"] !== undefined
+  ) {
+    throw new AgentHostError(
+      "schedule_request_encoding_invalid",
+      "The scheduled request must use an unencoded fixed-length body.",
+      415,
+    );
+  }
+  const contentLength = request.headers["content-length"];
+  if (
+    Array.isArray(contentLength) ||
+    typeof contentLength !== "string" ||
+    !/^[1-9][0-9]*$/.test(contentLength)
+  ) {
+    throw new AgentHostError(
+      "schedule_request_length_invalid",
+      "The scheduled request content length is invalid.",
+      411,
+    );
+  }
+  const expectedBytes = Number(contentLength);
+  if (
+    !Number.isSafeInteger(expectedBytes) ||
+    expectedBytes < 1 ||
+    expectedBytes > maximumBytes
+  ) {
+    throw new AgentHostError(
+      "schedule_request_payload_too_large",
+      "The scheduled request exceeds the allowed size.",
+      413,
+    );
+  }
+  const body = Buffer.allocUnsafe(expectedBytes);
+  let offset = 0;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    request.destroy();
+  }, timeoutMs);
+  timeout.unref();
+  try {
+    for await (const chunk of request) {
+      const source = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      try {
+        if (offset + source.byteLength > expectedBytes) {
+          throw new AgentHostError(
+            "schedule_request_length_mismatch",
+            "The scheduled request body length does not match.",
+            400,
+          );
+        }
+        source.copy(body, offset);
+        offset += source.byteLength;
+      } finally {
+        source.fill(0);
+      }
+    }
+    if (timedOut) {
+      throw new AgentHostError(
+        "schedule_request_receive_timeout",
+        "The scheduled request body was not received in time.",
+        408,
+      );
+    }
+    if (offset !== expectedBytes) {
+      throw new AgentHostError(
+        "schedule_request_length_mismatch",
+        "The scheduled request body length does not match.",
+        400,
+      );
+    }
+    return body;
+  } catch (error) {
+    body.fill(0);
+    if (timedOut) {
+      throw new AgentHostError(
+        "schedule_request_receive_timeout",
+        "The scheduled request body was not received in time.",
         408,
       );
     }

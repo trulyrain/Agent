@@ -17,6 +17,7 @@ import {
   assistantScheduleHistoryParamsSchema,
   assistantScheduleListParamsSchema,
   assistantScheduleReadModelSchema,
+  assistantScheduleReplayParamsSchema,
   assistantScheduleSchema,
   assistantScheduleTransitionParamsSchema,
   assistantScheduleUpdateParamsSchema,
@@ -27,10 +28,13 @@ import {
   type AssistantScheduleHistoryParams,
   type AssistantScheduleListParams,
   type AssistantScheduleReadModel,
+  type AssistantScheduleReplayParams,
   type AssistantScheduleTransitionParams,
   type AssistantScheduleUpdateParams,
 } from "./assistant-schedule-protocol";
 import { nextScheduleOccurrence } from "./assistant-schedule-recurrence";
+import { assistantSchedulePolicySnapshotMatches } from "./assistant-schedule-policy";
+import { scheduledWorkBindings } from "../orchestration/scheduled-work-contract";
 
 const TYPE = "assistant-schedule";
 const LIST_CURSOR_DOMAIN = "ari:assistant-schedule-list-cursor:v1";
@@ -176,8 +180,38 @@ export class AssistantScheduleJournal {
     };
   }
 
+  replayMutation(raw: AssistantScheduleReplayParams) {
+    const input = assistantScheduleReplayParamsSchema.parse(raw);
+    const result = this.database.replayCompletedStateTransition(
+      input.idempotencyKey,
+      scheduleReplayCommandPayload(input),
+    );
+    if (!result) return { found: false as const };
+    const schedule = assistantScheduleSchema.safeParse(result.resultPayload);
+    const expectedResultVersion = input.action === "created"
+      ? 1
+      : input.expectedVersion + 1;
+    if (
+      !schedule.success ||
+      schedule.data.scheduleId !== input.scheduleId ||
+      schedule.data.version !== expectedResultVersion
+    ) {
+      throw new AgentHostIntegrityError(
+        "The assistant schedule replay result is invalid.",
+      );
+    }
+    return {
+      found: true as const,
+      schedule: schedule.data,
+      replayed: true as const,
+    };
+  }
+
   create(raw: AssistantScheduleCreateParams) {
     const input = assistantScheduleCreateParamsSchema.parse(raw);
+    if (input.composition && !this.get(input.scheduleId)) {
+      validateScheduleComposition(input.composition);
+    }
     const schedule = assistantScheduleSchema.parse({
       schemaVersion: 1,
       scheduleId: input.scheduleId,
@@ -195,68 +229,142 @@ export class AssistantScheduleJournal {
       createdAt: input.timestamp,
       updatedAt: input.timestamp,
     });
-    return this.commit(input.idempotencyKey, 0, schedule, "created", {});
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: 0,
+      schedule,
+      action: "created",
+      eventPayload: {},
+      commandPayload: scheduleCreateCommandPayload(input),
+    });
   }
 
   update(raw: AssistantScheduleUpdateParams) {
     const input = assistantScheduleUpdateParamsSchema.parse(raw);
-    const current = this.require(input.scheduleId, input.expectedVersion, "paused");
-    const schedule = assistantScheduleSchema.parse({
-      ...current,
-      version: current.version + 1,
-      displayName: input.displayName,
-      request: input.request,
-      ...(input.composition
-        ? { composition: input.composition }
-        : current.composition
-          ? { composition: current.composition }
-          : {}),
-      trigger: input.trigger,
-      misfirePolicy: input.misfirePolicy,
-      updatedAt: input.timestamp,
+    const current = this.requireExisting(input.scheduleId);
+    const exact = current.version === input.expectedVersion;
+    if (exact && input.composition) {
+      validateScheduleComposition(input.composition);
+    }
+    if (exact && current.state !== "paused") {
+      throw scheduleStateConflict();
+    }
+    const schedule = exact
+      ? assistantScheduleSchema.parse({
+          ...current,
+          version: current.version + 1,
+          displayName: input.displayName ?? current.displayName,
+          request: input.request ?? current.request,
+          ...(input.composition
+            ? { composition: input.composition }
+            : current.composition
+              ? { composition: current.composition }
+              : {}),
+          trigger: input.trigger ?? current.trigger,
+          misfirePolicy: input.misfirePolicy ?? current.misfirePolicy,
+          updatedAt: input.timestamp,
+        })
+      : current;
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: input.expectedVersion,
+      schedule,
+      action: "updated",
+      eventPayload: {},
+      commandPayload: scheduleUpdateCommandPayload(input),
     });
-    return this.commit(input.idempotencyKey, current.version, schedule, "updated", {});
   }
 
   activate(raw: AssistantScheduleTransitionParams) {
     const input = assistantScheduleTransitionParamsSchema.parse(raw);
-    const current = this.require(input.scheduleId, input.expectedVersion, "paused");
-    const nextRunAt = nextScheduleOccurrence(current.trigger, input.timestamp);
-    if (!nextRunAt) throw new AgentHostConflictError("The one-off schedule has no future occurrence.");
-    const schedule = assistantScheduleSchema.parse({
-      ...current,
-      version: current.version + 1,
-      state: "active",
-      nextRunAt,
-      updatedAt: input.timestamp,
+    const current = this.requireExisting(input.scheduleId);
+    const exact = current.version === input.expectedVersion;
+    if (exact && current.state !== "paused") throw scheduleStateConflict();
+    if (exact && (!current.threadId || !current.composition)) {
+      throw new AgentHostConflictError(
+        "The assistant schedule requires a thread and frozen composition before activation.",
+      );
+    }
+    if (exact) validateScheduleComposition(current.composition!);
+    const nextRunAt = exact
+      ? nextScheduleOccurrence(current.trigger, input.timestamp)
+      : undefined;
+    if (exact && !nextRunAt) {
+      throw new AgentHostConflictError(
+        "The one-off schedule has no future occurrence.",
+      );
+    }
+    const schedule = exact
+      ? assistantScheduleSchema.parse({
+          ...current,
+          version: current.version + 1,
+          state: "active",
+          nextRunAt,
+          updatedAt: input.timestamp,
+        })
+      : current;
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: input.expectedVersion,
+      schedule,
+      action: "activated",
+      eventPayload: nextRunAt ? { nextRunAt } : {},
+      commandPayload: transitionCommandPayload("activated", input),
     });
-    return this.commit(input.idempotencyKey, current.version, schedule, "activated", { nextRunAt });
   }
 
   pause(raw: AssistantScheduleTransitionParams) {
     const input = assistantScheduleTransitionParamsSchema.parse(raw);
-    const current = this.require(input.scheduleId, input.expectedVersion, "active");
-    const schedule = assistantScheduleSchema.parse({
-      ...current,
-      version: current.version + 1,
-      state: "paused",
-      nextRunAt: undefined,
-      updatedAt: input.timestamp,
+    const current = this.requireExisting(input.scheduleId);
+    const exact = current.version === input.expectedVersion;
+    if (exact && current.state !== "active") throw scheduleStateConflict();
+    const schedule = exact
+      ? assistantScheduleSchema.parse({
+          ...current,
+          version: current.version + 1,
+          state: "paused",
+          nextRunAt: undefined,
+          updatedAt: input.timestamp,
+        })
+      : current;
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: input.expectedVersion,
+      schedule,
+      action: "paused",
+      eventPayload: {},
+      commandPayload: transitionCommandPayload("paused", input),
     });
-    return this.commit(input.idempotencyKey, current.version, schedule, "paused", {});
   }
 
   archive(raw: AssistantScheduleTransitionParams) {
     const input = assistantScheduleTransitionParamsSchema.parse(raw);
-    const current = this.require(input.scheduleId, input.expectedVersion, "paused", "completed");
-    const schedule = assistantScheduleSchema.parse({
-      ...current,
-      version: current.version + 1,
-      state: "archived",
-      nextRunAt: undefined,
-      updatedAt: input.timestamp,
+    const current = this.requireExisting(input.scheduleId);
+    const exact = current.version === input.expectedVersion;
+    if (
+      exact &&
+      current.state !== "paused" &&
+      current.state !== "completed"
+    ) {
+      throw scheduleStateConflict();
+    }
+    const schedule = exact
+      ? assistantScheduleSchema.parse({
+          ...current,
+          version: current.version + 1,
+          state: "archived",
+          nextRunAt: undefined,
+          updatedAt: input.timestamp,
+        })
+      : current;
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: input.expectedVersion,
+      schedule,
+      action: "archived",
+      eventPayload: {},
+      commandPayload: transitionCommandPayload("archived", input),
     });
-    return this.commit(input.idempotencyKey, current.version, schedule, "archived", {});
   }
 
   recordDispatch(raw: AssistantScheduleDispatchParams) {
@@ -275,9 +383,21 @@ export class AssistantScheduleJournal {
       lastDispatchedAt: input.timestamp,
       updatedAt: input.timestamp,
     });
-    return this.commit(input.idempotencyKey, current.version, schedule, "dispatched", {
-      scheduledFor: input.scheduledFor,
-      nextRunAt: nextRunAt ?? "none",
+    return this.commit({
+      idempotencyKey: input.idempotencyKey,
+      expectedVersion: current.version,
+      schedule,
+      action: "dispatched",
+      eventPayload: {
+        scheduledFor: input.scheduledFor,
+        nextRunAt: nextRunAt ?? "none",
+      },
+      commandPayload: {
+        action: "dispatched",
+        scheduleId: input.scheduleId,
+        expectedVersion: input.expectedVersion,
+        scheduledFor: input.scheduledFor,
+      },
     });
   }
 
@@ -405,30 +525,128 @@ export class AssistantScheduleJournal {
     return current;
   }
 
-  private commit(
-    idempotencyKey: string,
-    expectedVersion: number,
-    schedule: AssistantSchedule,
-    action: string,
-    eventPayload: Record<string, string>,
-  ) {
-    const snapshot = JSON.parse(JSON.stringify(schedule)) as AssistantSchedule;
+  private requireExisting(scheduleId: string) {
+    const current = this.get(scheduleId);
+    if (!current) throw scheduleStateConflict();
+    return current;
+  }
+
+  private commit(input: {
+    idempotencyKey: string;
+    expectedVersion: number;
+    schedule: AssistantSchedule;
+    action: string;
+    eventPayload: Record<string, string>;
+    commandPayload: Record<string, unknown>;
+  }) {
+    const snapshot = assistantScheduleSchema.parse(
+      JSON.parse(JSON.stringify(input.schedule)),
+    );
     const result = this.database.transitionState({
       aggregateType: TYPE,
-      aggregateId: schedule.scheduleId,
-      expectedVersion,
-      nextState: schedule.state,
+      aggregateId: input.schedule.scheduleId,
+      expectedVersion: input.expectedVersion,
+      nextState: input.schedule.state,
       statePayload: snapshot,
-      eventType: `assistant.schedule.${action}`,
-      eventPayload,
-      idempotencyKey,
-      commandPayload: { action, schedule: snapshot },
+      eventType: `assistant.schedule.${input.action}`,
+      eventPayload: input.eventPayload,
+      idempotencyKey: input.idempotencyKey,
+      commandPayload: input.commandPayload,
+      resultPayload: snapshot,
     });
-    return { schedule: this.get(schedule.scheduleId)!, replayed: result.replayed };
+    return {
+      schedule: assistantScheduleSchema.parse(result.resultPayload),
+      replayed: result.replayed,
+    };
   }
 }
 
-function scheduleReadModel(
+function scheduleCreateCommandPayload(input: AssistantScheduleCreateParams) {
+  if (input.operationIntentHash) {
+    return {
+      action: "created",
+      scheduleId: input.scheduleId,
+      operationIntentHash: input.operationIntentHash,
+    };
+  }
+  return {
+    action: "created",
+    scheduleId: input.scheduleId,
+    projectId: input.projectId,
+    threadId: input.threadId ?? "none",
+    displayName: input.displayName,
+    request: input.request,
+    composition: input.composition ?? "none",
+    trigger: input.trigger,
+    misfirePolicy: input.misfirePolicy,
+  };
+}
+
+function scheduleUpdateCommandPayload(input: AssistantScheduleUpdateParams) {
+  if (input.operationIntentHash) {
+    return {
+      action: "updated",
+      scheduleId: input.scheduleId,
+      expectedVersion: input.expectedVersion,
+      operationIntentHash: input.operationIntentHash,
+    };
+  }
+  return {
+    action: "updated",
+    scheduleId: input.scheduleId,
+    expectedVersion: input.expectedVersion,
+    displayName: input.displayName ?? "preserve",
+    request: input.request ?? "preserve",
+    composition: input.composition ?? "preserve",
+    trigger: input.trigger ?? "preserve",
+    misfirePolicy: input.misfirePolicy ?? "preserve",
+  };
+}
+
+function validateScheduleComposition(
+  composition: AssistantSchedule["composition"],
+): void {
+  if (!composition || !assistantSchedulePolicySnapshotMatches(composition)) {
+    throw new AgentHostConflictError(
+      "The assistant schedule policy snapshot commitment does not match.",
+    );
+  }
+  scheduledWorkBindings(composition);
+}
+
+function transitionCommandPayload(
+  action: "activated" | "paused" | "archived",
+  input: AssistantScheduleTransitionParams,
+) {
+  return {
+    action,
+    scheduleId: input.scheduleId,
+    expectedVersion: input.expectedVersion,
+  };
+}
+
+function scheduleReplayCommandPayload(input: AssistantScheduleReplayParams) {
+  return input.action === "created"
+    ? {
+        action: "created",
+        scheduleId: input.scheduleId,
+        operationIntentHash: input.operationIntentHash,
+      }
+    : {
+        action: "updated",
+        scheduleId: input.scheduleId,
+        expectedVersion: input.expectedVersion,
+        operationIntentHash: input.operationIntentHash,
+      };
+}
+
+function scheduleStateConflict() {
+  return new AgentHostConflictError(
+    "The assistant schedule changed or is not in the required state.",
+  );
+}
+
+export function scheduleReadModel(
   schedule: AssistantSchedule,
 ): AssistantScheduleReadModel {
   return assistantScheduleReadModelSchema.parse({

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-const MAX_REQUEST_BYTES = 1024 * 1024;
+import { ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES } from "./assistant-schedule-protocol";
+
 const BLOB_REFERENCE = /^blobs\/sha256\/[a-f0-9]{2}\/[a-f0-9]{64}$/u;
 
 export class AssistantScheduleRequestStore {
@@ -11,7 +12,10 @@ export class AssistantScheduleRequestStore {
   }
 
   async put(bytes: Uint8Array) {
-    if (bytes.byteLength < 1 || bytes.byteLength > MAX_REQUEST_BYTES) {
+    if (
+      bytes.byteLength < 1 ||
+      bytes.byteLength > ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES
+    ) {
       throw new Error("Assistant schedule request must contain 1 to 1048576 bytes.");
     }
     new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -28,7 +32,7 @@ export class AssistantScheduleRequestStore {
     if (!BLOB_REFERENCE.test(blobRef) || blobRef.slice(-64) !== expectedSha256) {
       throw new Error("Assistant schedule request reference is invalid.");
     }
-    if (!Number.isSafeInteger(expectedByteCount) || expectedByteCount < 1 || expectedByteCount > MAX_REQUEST_BYTES) {
+    if (!Number.isSafeInteger(expectedByteCount) || expectedByteCount < 1 || expectedByteCount > ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES) {
       throw new Error("Assistant schedule request byte count is invalid.");
     }
     await this.ensureSafeDirectory(this.root);

@@ -8,10 +8,24 @@ import {
   encodeAssistantScheduleListWebCursor,
   type AssistantScheduleState,
 } from "@/server/assistant-schedules/cursor";
-import { assistantScheduleApiError } from "@/server/assistant-schedules/http";
+import {
+  assertNoAssistantScheduleQuery,
+  assistantScheduleApiError,
+  parseAssistantScheduleMutationJson,
+} from "@/server/assistant-schedules/http";
+import {
+  assistantScheduleCreateIntentHash,
+  assistantScheduleCreateWebSchema,
+  assistantScheduleId,
+  assistantScheduleIdempotencyKey,
+  captureAssistantScheduleComposition,
+  encodeAssistantScheduleInstruction,
+  sha256Bytes,
+} from "@/server/assistant-schedules/mutations";
 import { publicAssistantSchedule } from "@/server/assistant-schedules/public";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
+import { StoreConflictError } from "@/server/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -83,6 +97,104 @@ export async function GET(request: Request) {
   } catch (error) {
     return assistantScheduleApiError(error);
   }
+}
+
+export async function POST(request: Request) {
+  let instructionBytes: Uint8Array | undefined;
+  try {
+    assertLoopbackSameOrigin(request);
+    assertNoAssistantScheduleQuery(request);
+    await ariRuntime.initialize();
+    const input = assistantScheduleCreateWebSchema.parse(
+      await parseAssistantScheduleMutationJson(request),
+    );
+    instructionBytes = encodeAssistantScheduleInstruction(input.instruction);
+    const instructionSha256 = sha256Bytes(instructionBytes);
+    const client = requireAgentHostClient();
+    const scheduleId = assistantScheduleId(input.operationId);
+    const idempotencyKey = assistantScheduleIdempotencyKey(
+      "create",
+      input.operationId,
+    );
+    const operationIntentHash = assistantScheduleCreateIntentHash(
+      {
+        operationId: input.operationId,
+        displayName: input.displayName,
+        projectId: input.projectId,
+        threadId: input.threadId,
+        trigger: input.trigger,
+        misfirePolicy: input.misfirePolicy,
+        specialistRoles: input.specialistRoles,
+      },
+      instructionSha256,
+    );
+    const replayParams = {
+      action: "created",
+      idempotencyKey,
+      scheduleId,
+      operationIntentHash,
+    } as const;
+    const replay = await client.replayAssistantScheduleMutation(replayParams);
+    if (replay.found) {
+      const current = await client.getAssistantSchedule(scheduleId);
+      return scheduleMutationResponse(current.schedule ?? replay.schedule, true);
+    }
+    if ((await client.getAssistantSchedule(scheduleId)).schedule) {
+      const racedReplay = await client.replayAssistantScheduleMutation(
+        replayParams,
+      );
+      if (racedReplay.found) {
+        const current = await client.getAssistantSchedule(scheduleId);
+        return scheduleMutationResponse(
+          current.schedule ?? racedReplay.schedule,
+          true,
+        );
+      }
+      throw new StoreConflictError(
+        "같은 예약 업무 ID가 이미 존재하지만 완료된 생성 요청과 일치하지 않습니다.",
+      );
+    }
+    const composition = await captureAssistantScheduleComposition({
+      operationId: input.operationId,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      specialistRoles: input.specialistRoles,
+    });
+    const staged = await client.stageAssistantScheduleRequest(instructionBytes);
+    const result = await client.createAssistantSchedule({
+      idempotencyKey,
+      operationIntentHash,
+      scheduleId,
+      displayName: input.displayName,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      request: staged.request,
+      composition,
+      trigger: input.trigger,
+      misfirePolicy: input.misfirePolicy,
+    });
+    const current = await client.getAssistantSchedule(scheduleId);
+    return scheduleMutationResponse(
+      current.schedule ?? result.schedule,
+      result.replayed,
+    );
+  } catch (error) {
+    return assistantScheduleApiError(error);
+  } finally {
+    instructionBytes?.fill(0);
+  }
+}
+
+function scheduleMutationResponse(
+  schedule: Parameters<typeof publicAssistantSchedule>[0],
+  replayed: boolean,
+) {
+  return NextResponse.json({
+    schedule: publicAssistantSchedule(schedule),
+    replayed,
+  }, {
+    headers: { "cache-control": "no-store" },
+  });
 }
 
 function canonicalStates(values: string[]): AssistantScheduleState[] {

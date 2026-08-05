@@ -4585,6 +4585,43 @@ export class AgentHostDatabase {
     return this.transitionStateInternal(input, false);
   }
 
+  /**
+   * Read-only exact replay probe for an already completed state transition.
+   * A miss never allocates a durable command or changes aggregate/outbox state.
+   */
+  replayCompletedStateTransition(
+    idempotencyKey: string,
+    commandPayload: unknown,
+  ): StateTransitionResult | undefined {
+    assertRuntimeIdempotencyKey(idempotencyKey);
+    const commandKey = durableCommandKey(idempotencyKey);
+    const hash = payloadHash(commandPayload);
+    const existing = this.database
+      .prepare(
+        `SELECT method, payload_hash, state, result_json
+         FROM durable_commands WHERE idempotency_key = ?`,
+      )
+      .get(commandKey) as (CommandRow & { method: string }) | undefined;
+    if (!existing) return undefined;
+    if (existing.method !== "state.transition" || existing.payload_hash !== hash) {
+      throw new AgentHostConflictError(
+        "The idempotency key was already used with a different payload.",
+      );
+    }
+    if (existing.state !== "completed" || !existing.result_json) {
+      throw new AgentHostConflictError(
+        "The idempotent command is not complete.",
+      );
+    }
+    return {
+      ...(JSON.parse(existing.result_json) as Omit<
+        StateTransitionResult,
+        "replayed"
+      >),
+      replayed: true,
+    };
+  }
+
   transitionAssistantNotificationState(
     input: StateTransitionInput,
   ): StateTransitionResult {

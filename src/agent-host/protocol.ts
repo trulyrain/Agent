@@ -79,9 +79,13 @@ import {
   managedBrowserNavigateParamsSchema,
 } from "./browser/managed-browser-protocol";
 import {
+  assistantScheduleCreateRpcParamsSchema,
   assistantScheduleGetParamsSchema,
   assistantScheduleHistoryParamsSchema,
   assistantScheduleListParamsSchema,
+  assistantScheduleReplayParamsSchema,
+  assistantScheduleTransitionRpcParamsSchema,
+  assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionClaimParamsSchema,
   assistantScheduleExecutionDeferParamsSchema,
@@ -1244,6 +1248,12 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.get",
   "assistant.schedule.list",
   "assistant.schedule.history",
+  "assistant.schedule.create",
+  "assistant.schedule.update",
+  "assistant.schedule.activate",
+  "assistant.schedule.pause",
+  "assistant.schedule.archive",
+  "assistant.schedule.replay",
   "assistant.schedule.execution.claim",
   "assistant.schedule.execution.renew",
   "assistant.schedule.execution.ack",
@@ -1288,7 +1298,8 @@ export const rpcRequestSchema = z
         request.method === "orchestration.command" ||
         request.method === "remote.device.revoke" ||
         packageMutationMethod(request.method) ||
-        notificationMutationMethod(request.method)
+        notificationMutationMethod(request.method) ||
+        scheduleMutationMethod(request.method)
       ) &&
       !request.idempotencyKey
     ) {
@@ -1305,7 +1316,8 @@ export const rpcRequestSchema = z
         request.method === "orchestration.command" ||
         request.method === "remote.device.revoke" ||
         packageMutationMethod(request.method) ||
-        notificationMutationMethod(request.method)) &&
+        notificationMutationMethod(request.method) ||
+        scheduleMutationMethod(request.method)) &&
       request.idempotencyKey &&
       (!isRecord(request.params) ||
         request.params.idempotencyKey !== request.idempotencyKey)
@@ -1524,6 +1536,16 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantScheduleListParamsSchema;
     case "assistant.schedule.history":
       return assistantScheduleHistoryParamsSchema;
+    case "assistant.schedule.create":
+      return assistantScheduleCreateRpcParamsSchema;
+    case "assistant.schedule.update":
+      return assistantScheduleUpdateRpcParamsSchema;
+    case "assistant.schedule.activate":
+    case "assistant.schedule.pause":
+    case "assistant.schedule.archive":
+      return assistantScheduleTransitionRpcParamsSchema;
+    case "assistant.schedule.replay":
+      return assistantScheduleReplayParamsSchema;
     case "assistant.schedule.execution.claim":
       return assistantScheduleExecutionClaimParamsSchema;
     case "assistant.schedule.execution.renew":
@@ -1664,6 +1686,15 @@ function notificationMutationMethod(method: RpcMethod): boolean {
   return method === "assistant.notification.policy.update" ||
     method === "assistant.notification.markRead" ||
     method === "assistant.notification.archive";
+}
+
+function scheduleMutationMethod(method: RpcMethod): boolean {
+  return method === "assistant.schedule.create" ||
+    method === "assistant.schedule.update" ||
+    method === "assistant.schedule.activate" ||
+    method === "assistant.schedule.pause" ||
+    method === "assistant.schedule.archive" ||
+    method === "assistant.schedule.replay";
 }
 
 function terminalMutationMethod(method: RpcMethod): boolean {

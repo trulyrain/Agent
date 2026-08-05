@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import RawDatabase from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { canonicalJson, sha256 } from "./canonical";
+import { canonicalJson, payloadHash, sha256 } from "./canonical";
 import {
   AgentHostDatabase,
   type RuntimeSessionStartInput,
@@ -2842,6 +2842,60 @@ describe("AgentHostDatabase", () => {
       }),
     ).toThrow(AgentHostConflictError);
     database.close();
+  });
+
+  it("probes completed state transition replay without creating a command on miss", async () => {
+    const { database } = await temporaryDatabase();
+    const input = transition("state-replay-probe");
+    expect(database.replayCompletedStateTransition(
+      input.idempotencyKey,
+      input.commandPayload,
+    )).toBeUndefined();
+    expect(database.aggregateState("run", "run-1")).toBeUndefined();
+    expect(database.listOutbox()).toEqual([]);
+
+    const first = database.transitionState(input);
+    expect(database.replayCompletedStateTransition(
+      input.idempotencyKey,
+      input.commandPayload,
+    )).toMatchObject({
+      eventId: first.eventId,
+      version: first.version,
+      replayed: true,
+    });
+    expect(() => database.replayCompletedStateTransition(
+      input.idempotencyKey,
+      { different: true },
+    )).toThrow(/different payload/iu);
+    expect(database.listOutbox()).toHaveLength(1);
+    database.close();
+  });
+
+  it("rejects an incomplete state transition replay probe", async () => {
+    const { database } = await temporaryDatabase();
+    const filePath = database.filePath;
+    const idempotencyKey = "state-replay-incomplete";
+    const commandPayload = { action: "probe-incomplete" };
+    database.close();
+    const raw = new RawDatabase(filePath);
+    raw.prepare(
+      `INSERT INTO durable_commands(
+         idempotency_key, method, payload_hash, state, created_at, updated_at
+       ) VALUES (?, 'state.transition', ?, 'in_progress', ?, ?)`,
+    ).run(
+      sha256(`ari-idempotency-v1\0${idempotencyKey}`),
+      payloadHash(commandPayload),
+      "2026-08-05T00:00:00.000Z",
+      "2026-08-05T00:00:00.000Z",
+    );
+    raw.close();
+
+    const reopened = new AgentHostDatabase(filePath);
+    expect(() => reopened.replayCompletedStateTransition(
+      idempotencyKey,
+      commandPayload,
+    )).toThrow(/not complete/iu);
+    reopened.close();
   });
 
   it("keeps queued work durable and fences claim, retry, timeout recovery and completion", async () => {

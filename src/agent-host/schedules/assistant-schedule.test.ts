@@ -6,25 +6,26 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentHostDatabase } from "../database";
 import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import { assistantScheduleTriggerSchema } from "./assistant-schedule-protocol";
+import { assistantSchedulePolicySnapshotHash } from "./assistant-schedule-policy";
 import { nextScheduleOccurrence } from "./assistant-schedule-recurrence";
 
 const directories: string[] = [];
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const THREAD_ID = "33333333-3333-4333-8333-333333333333";
 const REQUEST = {
   blobRef: `blobs/sha256/aa/${"a".repeat(64)}`,
   sha256: "a".repeat(64),
   byteCount: 128,
 };
-const COMPOSITION = {
+const COMPOSITION_CORE = {
   schemaVersion: 1 as const,
   snapshotId: "snapshot:schedule-read",
-  policySnapshotHash: "b".repeat(64),
   routingPolicy: "balanced" as const,
-  assignments: [{
-    role: "main",
-    agentDefinitionId: "agent:main",
+  assignments: ["main", "verifier", "researcher"].map((role) => ({
+    role,
+    agentDefinitionId: `agent:${role}`,
     agentDefinitionRevision: 1,
-    packageId: "package:main",
+    packageId: `package:${role}`,
     packageCatalogVersion: 1,
     packageDigestSha256: "c".repeat(64),
     providerConnectionId: "provider:codex",
@@ -32,10 +33,14 @@ const COMPOSITION = {
     modelProfileId: "model:gpt",
     modelProfileRevision: 1,
     reasoningEffort: "medium" as const,
-    permissionPolicyId: "policy:main",
+    permissionPolicyId: `policy:${role}`,
     permissionPolicyHash: "d".repeat(64),
-  }],
+  })),
   capturedAt: "2026-08-04T00:00:00.000Z",
+};
+const COMPOSITION = {
+  ...COMPOSITION_CORE,
+  policySnapshotHash: assistantSchedulePolicySnapshotHash(COMPOSITION_CORE),
 };
 
 afterEach(async () => {
@@ -77,7 +82,9 @@ describe("AC-10A assistant schedule journal", () => {
       scheduleId: "schedule:morning-report",
       displayName: "Morning report",
       projectId: PROJECT_ID,
+      threadId: THREAD_ID,
       request: REQUEST,
+      composition: COMPOSITION,
       trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
       misfirePolicy: "skip",
       timestamp: "2026-08-04T00:30:00.000Z",
@@ -88,7 +95,9 @@ describe("AC-10A assistant schedule journal", () => {
       scheduleId: "schedule:morning-report",
       displayName: "Morning report",
       projectId: PROJECT_ID,
+      threadId: THREAD_ID,
       request: REQUEST,
+      composition: COMPOSITION,
       trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
       misfirePolicy: "skip",
       timestamp: "2026-08-04T00:30:00.000Z",
@@ -113,7 +122,7 @@ describe("AC-10A assistant schedule journal", () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-once-")); directories.push(directory);
     const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
     const journal = new AssistantScheduleJournal(database);
-    const created = journal.create({ idempotencyKey: "schedule:create:once", scheduleId: "schedule:one-off", displayName: "One off", projectId: PROJECT_ID, request: REQUEST, trigger: { kind: "once", at: "2026-08-04T02:00:00.000Z" }, misfirePolicy: "run-once", timestamp: "2026-08-04T01:00:00.000Z" });
+    const created = journal.create({ idempotencyKey: "schedule:create:once", scheduleId: "schedule:one-off", displayName: "One off", projectId: PROJECT_ID, threadId: THREAD_ID, request: REQUEST, composition: COMPOSITION, trigger: { kind: "once", at: "2026-08-04T02:00:00.000Z" }, misfirePolicy: "run-once", timestamp: "2026-08-04T01:00:00.000Z" });
     const active = journal.activate({ idempotencyKey: "schedule:activate:once", scheduleId: created.schedule.scheduleId, expectedVersion: 1, timestamp: "2026-08-04T01:00:00.000Z" });
     expect(() => journal.recordDispatch({ idempotencyKey: "schedule:dispatch:wrong", scheduleId: active.schedule.scheduleId, expectedVersion: 2, scheduledFor: "2026-08-04T02:01:00.000Z", timestamp: "2026-08-04T02:01:00.000Z" })).toThrow(/changed/iu);
     const completed = journal.recordDispatch({ idempotencyKey: "schedule:dispatch:once", scheduleId: active.schedule.scheduleId, expectedVersion: 2, scheduledFor: active.schedule.nextRunAt!, timestamp: "2026-08-04T02:00:01.000Z" });
@@ -122,6 +131,137 @@ describe("AC-10A assistant schedule journal", () => {
     expect(() => journal.pause({ idempotencyKey: "schedule:pause:stale", scheduleId: active.schedule.scheduleId, expectedVersion: 2, timestamp: "2026-08-04T02:01:00.000Z" })).toThrow(/changed/iu);
     expect(JSON.stringify(completed.schedule)).not.toContain("Morning report request body");
     database.close();
+  });
+
+  it("replays every user mutation exactly after later transitions and restart", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-replay-"));
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    const database = new AgentHostDatabase(databasePath);
+    const journal = new AssistantScheduleJournal(database);
+    const createInput = {
+      idempotencyKey: "schedule:create:lost-response",
+      operationIntentHash: "1".repeat(64),
+      scheduleId: "schedule:lost-response",
+      displayName: "Lost response",
+      projectId: PROJECT_ID,
+      threadId: THREAD_ID,
+      request: REQUEST,
+      composition: COMPOSITION,
+      trigger: { kind: "once" as const, at: "2099-01-01T00:00:00.000Z" },
+      misfirePolicy: "skip" as const,
+      timestamp: "2026-08-04T01:00:00.000Z",
+    };
+    expect(journal.replayMutation({
+      action: "created",
+      idempotencyKey: createInput.idempotencyKey,
+      scheduleId: createInput.scheduleId,
+      operationIntentHash: createInput.operationIntentHash,
+    })).toEqual({ found: false });
+    expect(database.listOutbox()).toEqual([]);
+    expect(journal.get(createInput.scheduleId)).toBeUndefined();
+    const created = journal.create(createInput);
+    const updateInput = {
+      idempotencyKey: "schedule:update:lost-response",
+      operationIntentHash: "2".repeat(64),
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 1,
+      displayName: "Lost response updated",
+      timestamp: "2026-08-04T01:01:00.000Z",
+    };
+    const updated = journal.update(updateInput);
+    expect(updated.schedule.request).toEqual(REQUEST);
+    const activated = journal.activate({
+      idempotencyKey: "schedule:activate:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 2,
+      timestamp: "2026-08-04T01:02:00.000Z",
+    });
+    const paused = journal.pause({
+      idempotencyKey: "schedule:pause:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 3,
+      timestamp: "2026-08-04T01:03:00.000Z",
+    });
+    const archived = journal.archive({
+      idempotencyKey: "schedule:archive:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 4,
+      timestamp: "2026-08-04T01:04:00.000Z",
+    });
+
+    expect(journal.create({
+      ...createInput,
+      composition: { ...COMPOSITION, capturedAt: "2026-08-04T02:00:00.000Z" },
+      timestamp: "2026-08-04T02:00:00.000Z",
+    })).toMatchObject({ replayed: true, schedule: { version: 1 } });
+    expect(journal.update({
+      ...updateInput,
+      composition: { ...COMPOSITION, capturedAt: "2026-08-04T02:01:00.000Z" },
+      timestamp: "2026-08-04T02:01:00.000Z",
+    })).toMatchObject({
+      replayed: true,
+      schedule: { version: 2, displayName: "Lost response updated" },
+    });
+    expect(journal.activate({
+      idempotencyKey: "schedule:activate:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 2,
+      timestamp: "2026-08-04T02:02:00.000Z",
+    })).toMatchObject({ replayed: true, schedule: { version: 3, state: "active" } });
+    expect(journal.pause({
+      idempotencyKey: "schedule:pause:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 3,
+      timestamp: "2026-08-04T02:03:00.000Z",
+    })).toMatchObject({ replayed: true, schedule: { version: 4, state: "paused" } });
+    expect(journal.get(created.schedule.scheduleId)).toEqual(archived.schedule);
+    expect(database.listOutbox()).toHaveLength(5);
+    expect(journal.replayMutation({
+      action: "updated",
+      idempotencyKey: updateInput.idempotencyKey,
+      scheduleId: updateInput.scheduleId,
+      expectedVersion: updateInput.expectedVersion,
+      operationIntentHash: updateInput.operationIntentHash,
+    })).toMatchObject({
+      found: true,
+      replayed: true,
+      schedule: { version: 2, displayName: "Lost response updated" },
+    });
+    expect(() => journal.replayMutation({
+      action: "updated",
+      idempotencyKey: updateInput.idempotencyKey,
+      scheduleId: updateInput.scheduleId,
+      expectedVersion: updateInput.expectedVersion,
+      operationIntentHash: "9".repeat(64),
+    })).toThrow(/different payload/iu);
+    expect(() => journal.update({
+      ...updateInput,
+      operationIntentHash: "9".repeat(64),
+      timestamp: "2026-08-04T02:04:00.000Z",
+    })).toThrow(/different payload/iu);
+    database.close();
+
+    const restartedDatabase = new AgentHostDatabase(databasePath);
+    const restarted = new AssistantScheduleJournal(restartedDatabase);
+    expect(restarted.replayMutation({
+      action: "created",
+      idempotencyKey: createInput.idempotencyKey,
+      scheduleId: createInput.scheduleId,
+      operationIntentHash: createInput.operationIntentHash,
+    })).toMatchObject({
+      found: true,
+      replayed: true,
+      schedule: { version: 1, state: "paused" },
+    });
+    expect(restarted.archive({
+      idempotencyKey: "schedule:archive:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 4,
+      timestamp: "2026-08-04T03:00:00.000Z",
+    })).toMatchObject({ replayed: true, schedule: { version: 5, state: "archived" } });
+    expect(restartedDatabase.listOutbox()).toHaveLength(5);
+    restartedDatabase.close();
   });
 
   it("pages immutable creation order after SQL project/state filters across restart", async () => {
@@ -490,7 +630,9 @@ async function activeDailySchedule(
     scheduleId,
     displayName: "Scheduled report",
     projectId: PROJECT_ID,
+    threadId: THREAD_ID,
     request: REQUEST,
+    composition: COMPOSITION,
     trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
     misfirePolicy,
     timestamp: "2026-08-04T00:30:00.000Z",

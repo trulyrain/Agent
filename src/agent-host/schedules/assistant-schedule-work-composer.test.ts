@@ -190,11 +190,11 @@ describe("AC-10D scheduled Work composition", () => {
   });
 
   it("rejects legacy role aliases before creating a durable Run", async () => {
-    const { database, schedules, composer } = await fixture();
+    const { database, schedules } = await fixture();
     const research = publishPackage(database, "ari.legacy.research", "agent:legacy-research", "1".repeat(64));
     const verifier = publishPackage(database, "ari.legacy.verifier", "agent:legacy-verifier", "2".repeat(64));
     const main = publishPackage(database, "ari.legacy.main", "agent:legacy-main", "3".repeat(64));
-    const job = queueOccurrence(database, schedules, {
+    expect(() => queueOccurrence(database, schedules, {
       schemaVersion: 1,
       snapshotId: "snapshot:scheduled:legacy-role",
       policySnapshotHash: "7".repeat(64),
@@ -205,15 +205,7 @@ describe("AC-10D scheduled Work composition", () => {
         binding("main", main),
       ],
       capturedAt: "2026-08-04T00:30:00.000Z",
-    });
-    const lease = database.currentLease("scheduler", Date.parse("2026-08-05T00:00:02.000Z"));
-
-    expect(composer.composeDue({
-      schedulerLeaseName: "scheduler",
-      ownerId: "host-a",
-      schedulerEpoch: lease.epoch!,
-      nowMs: Date.parse("2026-08-05T00:00:02.000Z"),
-    })).toEqual([{ jobId: job.jobId, state: "failed" }]);
+    })).toThrow(/unsupported or legacy Agent role/iu);
     expect(database.orchestrationJournalV8().threadHistory(THREAD_ID)).toEqual([]);
     database.close();
   });

@@ -179,7 +179,10 @@ import {
 } from "./forge/forge-host-protocol";
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
-import { AssistantScheduleJournal } from "./schedules/assistant-schedule-journal";
+import {
+  AssistantScheduleJournal,
+  scheduleReadModel,
+} from "./schedules/assistant-schedule-journal";
 import { AssistantScheduleWorkComposer } from "./schedules/assistant-schedule-work-composer";
 import { AssistantScheduleRequestStore } from "./schedules/assistant-schedule-request-store";
 import { AssistantNotificationJournal, notificationDeliveryJobType } from "./schedules/assistant-notification-journal";
@@ -207,6 +210,7 @@ import {
 } from "./schedules/assistant-notification-protocol";
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
+  assistantScheduleCreateRpcParamsSchema,
   assistantScheduleDispatchJobSchema,
   assistantScheduleGetParamsSchema,
   assistantScheduleGetResultSchema,
@@ -214,6 +218,11 @@ import {
   assistantScheduleHistoryResultSchema,
   assistantScheduleListParamsSchema,
   assistantScheduleListResultSchema,
+  assistantScheduleMutationResultSchema,
+  assistantScheduleReplayParamsSchema,
+  assistantScheduleReplayResultSchema,
+  assistantScheduleTransitionRpcParamsSchema,
+  assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionAckResultSchema,
   assistantScheduleExecutionClaimParamsSchema,
@@ -828,6 +837,83 @@ export class AgentHostService {
         return assistantScheduleHistoryResultSchema.parse(
           this.assistantSchedules.historyPage(input),
         );
+      }
+      case "assistant.schedule.replay": {
+        const input = assistantScheduleReplayParamsSchema.parse(
+          request.params,
+        );
+        const result = this.assistantSchedules.replayMutation({
+          ...input,
+          idempotencyKey: requiredIdempotencyKey(request),
+        });
+        return assistantScheduleReplayResultSchema.parse(
+          result.found
+            ? {
+                found: true,
+                schedule: scheduleReadModel(result.schedule),
+                replayed: true,
+              }
+            : { found: false },
+        );
+      }
+      case "assistant.schedule.create": {
+        const input = assistantScheduleCreateRpcParamsSchema.parse(
+          request.params,
+        );
+        if (!this.assistantSchedules.get(input.scheduleId)) {
+          await this.verifyAssistantScheduleRequest(input.request);
+        }
+        const result = this.assistantSchedules.create({
+          ...input,
+          idempotencyKey: requiredIdempotencyKey(request),
+          timestamp: new Date(this.now()).toISOString(),
+        });
+        return assistantScheduleMutationResultSchema.parse({
+          schedule: scheduleReadModel(result.schedule),
+          replayed: result.replayed,
+        });
+      }
+      case "assistant.schedule.update": {
+        const input = assistantScheduleUpdateRpcParamsSchema.parse(
+          request.params,
+        );
+        if (
+          input.request &&
+          this.assistantSchedules.get(input.scheduleId)?.version ===
+            input.expectedVersion
+        ) {
+          await this.verifyAssistantScheduleRequest(input.request);
+        }
+        const result = this.assistantSchedules.update({
+          ...input,
+          idempotencyKey: requiredIdempotencyKey(request),
+          timestamp: new Date(this.now()).toISOString(),
+        });
+        return assistantScheduleMutationResultSchema.parse({
+          schedule: scheduleReadModel(result.schedule),
+          replayed: result.replayed,
+        });
+      }
+      case "assistant.schedule.activate":
+      case "assistant.schedule.pause":
+      case "assistant.schedule.archive": {
+        const input = assistantScheduleTransitionRpcParamsSchema.parse(
+          request.params,
+        );
+        const command = {
+          ...input,
+          idempotencyKey: requiredIdempotencyKey(request),
+          timestamp: new Date(this.now()).toISOString(),
+        };
+        const result = request.method === "assistant.schedule.activate"
+          ? this.assistantSchedules.activate(command)
+          : request.method === "assistant.schedule.pause"
+            ? this.assistantSchedules.pause(command)
+            : this.assistantSchedules.archive(command);
+        return assistantScheduleMutationResultSchema.parse({
+          schedule: scheduleReadModel(result.schedule),
+          replayed: result.replayed,
+        });
       }
       case "assistant.schedule.execution.claim": {
         const input = assistantScheduleExecutionClaimParamsSchema.parse(
@@ -1639,6 +1725,56 @@ export class AgentHostService {
       execution.request.sha256,
       execution.request.byteCount,
     );
+  }
+
+  async stageAssistantScheduleRequest(bytes: Uint8Array) {
+    const requestStore = this.requiredAssistantScheduleRequestStore();
+    try {
+      return { request: await requestStore.put(bytes) };
+    } catch (error) {
+      throw new AgentHostError(
+        "schedule_request_stage_failed",
+        "The assistant schedule request could not be stored safely.",
+        409,
+        { cause: error },
+      );
+    }
+  }
+
+  private async verifyAssistantScheduleRequest(input: {
+    blobRef: string;
+    sha256: string;
+    byteCount: number;
+  }): Promise<void> {
+    const requestStore = this.requiredAssistantScheduleRequestStore();
+    let bytes: Buffer | undefined;
+    try {
+      bytes = await requestStore.get(
+        input.blobRef,
+        input.sha256,
+        input.byteCount,
+      );
+    } catch (error) {
+      throw new AgentHostError(
+        "schedule_request_invalid",
+        "The assistant schedule request is missing or failed integrity verification.",
+        409,
+        { cause: error },
+      );
+    } finally {
+      bytes?.fill(0);
+    }
+  }
+
+  private requiredAssistantScheduleRequestStore() {
+    if (!this.assistantScheduleRequests) {
+      throw new AgentHostError(
+        "schedule_request_store_unavailable",
+        "The scheduled request store is not configured.",
+        503,
+      );
+    }
+    return this.assistantScheduleRequests;
   }
 
   private requiredScheduledExecutionClaim(

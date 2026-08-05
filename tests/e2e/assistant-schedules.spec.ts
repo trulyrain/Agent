@@ -1,11 +1,28 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Page,
+} from "@playwright/test";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
 const threadId = "22222222-2222-4222-8222-222222222222";
-type ProjectRecord = { id: string; name: string; status?: string };
+type ProjectRecord = {
+  id: string;
+  name: string;
+  status?: string;
+  sensitivity?: "public" | "internal" | "confidential";
+};
+type ThreadRecord = {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: "chat" | "work";
+  status: "active" | "archived";
+};
 
-test("Schedules reads list, detail and history without exposing mutation controls", async ({ page, request }) => {
+test("Schedules reads list, detail and history with state-accurate controls", async ({ page, request }) => {
   const bootstrapResponse = await request.get("/api/bootstrap");
   expect(bootstrapResponse.ok()).toBeTruthy();
   const bootstrap = await bootstrapResponse.json() as {
@@ -34,7 +51,8 @@ test("Schedules reads list, detail and history without exposing mutation control
   await openSchedules(page);
 
   const panel = page.locator(".schedule-panel");
-  await expect(panel.getByText("예약 업무 · 읽기 전용")).toBeVisible();
+  await expect(panel.getByText("예약 업무 · Host에서 실행")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "새 예약" })).toBeVisible();
   await expect(panel.getByRole("button", { name: /매일 리서치/ }))
     .toBeVisible();
   await panel.getByRole("button", { name: "이전 일정 더 보기" }).click();
@@ -53,9 +71,8 @@ test("Schedules reads list, detail and history without exposing mutation control
     "실행 요청 전달",
     { exact: true },
   )).toBeVisible();
-  await expect(panel.getByRole("button", {
-    name: /일정 (생성|수정|활성화|일시정지|보관)/,
-  })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "일시정지", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "수정", exact: true })).toHaveCount(0);
 
   const overflow = await panel.evaluate((element) => ({
     panel: element.scrollWidth - element.clientWidth,
@@ -129,6 +146,187 @@ test("Schedule Host failure stays isolated from the conversation composer", asyn
   await expect(page.getByPlaceholder("Ari에게 메시지 보내기")).toBeVisible();
 });
 
+test("Schedule mutations stay paused-first, version-fenced and recover from edit conflict", async ({ page, request }) => {
+  const fixture = await createWorkFixture(request);
+  const mock = await mockScheduleMutationApi(page, fixture);
+  await page.goto("/");
+
+  await selectProject(page, fixture.publicProject.name);
+  await openSchedules(page);
+  let panel = page.locator(".schedule-panel");
+  await panel.getByRole("button", { name: "새 예약" }).click();
+  let editor = page.getByRole("dialog", { name: "새 예약 업무" });
+  const eligibleProjectIds = await editor.getByLabel("프로젝트", { exact: true })
+    .locator("option")
+    .evaluateAll((options) => options.map((option) =>
+      (option as HTMLOptionElement).value
+    ));
+  expect(eligibleProjectIds).not.toContain(fixture.publicProject.id);
+  expect(eligibleProjectIds).not.toContain(fixture.archivedProject.id);
+  await expect(editor.getByLabel("프로젝트", { exact: true }))
+    .not.toHaveValue(fixture.publicProject.id);
+  await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
+  await panel.getByRole("button", { name: "Schedules 닫기" }).click();
+
+  await selectProject(page, fixture.project.name);
+  await openSchedules(page);
+
+  panel = page.locator(".schedule-panel");
+  const newSchedule = panel.getByRole("button", { name: "새 예약" });
+  await newSchedule.click();
+  editor = page.getByRole("dialog", { name: "새 예약 업무" });
+  await expect(editor).toBeVisible();
+  await expect(editor.getByLabel("프로젝트", { exact: true }))
+    .toHaveValue(fixture.project.id);
+  await editor.getByLabel("이름").fill("매일 품질 리서치");
+
+  await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
+  const discard = page.getByRole("dialog", { name: "예약 업무 변경 취소" });
+  await expect(discard).toBeVisible();
+  await expect(discard.getByRole("button", { name: "계속 편집" })).toBeFocused();
+  await discard.getByRole("button", { name: "계속 편집" }).click();
+  editor = page.getByRole("dialog", { name: "새 예약 업무" });
+  await expect(editor.getByLabel("이름")).toHaveValue("매일 품질 리서치");
+
+  await editor.getByLabel("대화", { exact: true })
+    .selectOption(fixture.thread.id);
+  const exactInstruction = "  공식 출처를 조사하고 근거를 정리해줘.\n";
+  await editor.getByLabel("Work 지시").fill(exactInstruction);
+  const editorLayout = await editor.evaluate((element) => {
+    const footer = element.querySelector<HTMLElement>(".schedule-editor-footer");
+    const footerBounds = footer?.getBoundingClientRect();
+    return {
+      dialogOverflow: element.scrollWidth - element.clientWidth,
+      bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+      footerTop: footerBounds?.top ?? -1,
+      footerBottom: footerBounds?.bottom ?? Number.MAX_SAFE_INTEGER,
+      viewportHeight: window.innerHeight,
+    };
+  });
+  expect(editorLayout.dialogOverflow).toBeLessThanOrEqual(1);
+  expect(editorLayout.bodyOverflow).toBeLessThanOrEqual(1);
+  expect(editorLayout.footerTop).toBeGreaterThanOrEqual(0);
+  expect(editorLayout.footerBottom).toBeLessThanOrEqual(editorLayout.viewportHeight + 1);
+  const editorAccessibility = await new AxeBuilder({ page })
+    .include(".schedule-editor-dialog")
+    .analyze();
+  expect(editorAccessibility.violations.filter((violation) =>
+    violation.impact === "serious" || violation.impact === "critical"
+  )).toEqual([]);
+  await editor.getByRole("button", { name: "일시정지 상태로 저장" }).click();
+
+  await expect(editor).toBeHidden();
+  await expect(panel.getByRole("heading", { name: "매일 품질 리서치" }))
+    .toBeVisible();
+  await expect(panel.getByText(
+    "예약 업무를 일시정지 상태로 저장했습니다. 활성화 전까지 실행되지 않습니다.",
+  )).toBeVisible();
+  await expect(panel.getByLabel("예약 업무 상세", { exact: true })
+    .getByText("일시정지", { exact: true })).toBeVisible();
+  expect(mock.requests.create).toHaveLength(1);
+  expect(mock.requests.create[0]).toMatchObject({
+    projectId: fixture.project.id,
+    threadId: fixture.thread.id,
+    instruction: exactInstruction,
+    specialistRoles: ["researcher"],
+  });
+  expect(mock.requests.create[0]).not.toHaveProperty("requestedAt");
+
+  await panel.getByRole("button", { name: "수정", exact: true }).click();
+  editor = page.getByRole("dialog", { name: "예약 업무 수정" });
+  await expect(editor.getByLabel("Work 지시 교체")).toHaveValue("");
+  await editor.getByLabel("이름").fill("매일 검증 리서치");
+  await editor.getByRole("button", { name: "변경사항 저장" }).click();
+  await expect(editor).toBeHidden();
+  expect(mock.requests.update).toHaveLength(1);
+  expect(mock.requests.update[0]).toMatchObject({ expectedVersion: 1 });
+  expect(mock.requests.update[0]).not.toHaveProperty("instruction");
+  expect(mock.requests.update[0]).not.toHaveProperty("specialistRoles");
+  expect(mock.requests.update[0]).not.toHaveProperty("requestedAt");
+
+  const activate = panel.getByRole("button", { name: "활성화", exact: true });
+  await activate.click();
+  let transition = page.getByRole("dialog", { name: "예약 업무 활성화" });
+  await transition.getByRole("button", { name: "취소" }).click();
+  await expect(activate).toBeFocused();
+  await activate.click();
+  transition = page.getByRole("dialog", { name: "예약 업무 활성화" });
+  await transition.getByRole("button", { name: "예약 업무 활성화", exact: true }).click();
+  await expect(transition).toBeHidden();
+  await expect(panel.getByRole("button", { name: "일시정지", exact: true })).toBeVisible();
+  expect(mock.requests.activate[0]).toMatchObject({ expectedVersion: 2 });
+  expect(mock.requests.activate[0]).not.toHaveProperty("requestedAt");
+
+  await panel.getByRole("button", { name: "일시정지", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 일시정지" });
+  await transition.getByRole("button", { name: "예약 업무 일시정지", exact: true }).click();
+  await expect(panel.getByRole("button", { name: "활성화", exact: true })).toBeVisible();
+  expect(mock.requests.pause[0]).toMatchObject({ expectedVersion: 3 });
+
+  mock.conflictOnNextUpdate = true;
+  await panel.getByRole("button", { name: "수정", exact: true }).click();
+  editor = page.getByRole("dialog", { name: "예약 업무 수정" });
+  await editor.getByLabel("이름").fill("충돌한 로컬 초안");
+  await editor.getByRole("button", { name: "변경사항 저장" }).click();
+  await expect(editor.getByRole("alert")).toContainText("변경 충돌");
+  await expect(editor.getByLabel("이름")).toHaveValue("충돌한 로컬 초안");
+  await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
+  await page.getByRole("dialog", { name: "예약 업무 변경 취소" })
+    .getByRole("button", { name: "변경 버리기" }).click();
+  await expect(panel.getByRole("heading", { name: "서버에서 변경된 일정" }))
+    .toBeVisible();
+
+  await panel.getByRole("button", { name: "보관", exact: true }).click();
+  transition = page.getByRole("dialog", { name: "예약 업무 보관" });
+  await transition.getByRole("button", { name: "예약 업무 보관", exact: true }).click();
+  await expect(panel.getByText("표시할 예약 업무가 없습니다")).toBeVisible();
+  await panel.getByRole("combobox", { name: "상태" }).selectOption("archived");
+  if ((page.viewportSize()?.width ?? 1000) <= 600) {
+    await panel.getByRole("button", { name: /서버에서 변경된 일정/ }).click();
+  }
+  await expect(panel.getByRole("heading", { name: "서버에서 변경된 일정" }))
+    .toBeVisible();
+
+  await panel.getByRole("combobox", { name: "상태" }).selectOption("current");
+  await expect(panel.getByText("표시할 예약 업무가 없습니다")).toBeVisible();
+  await newSchedule.click();
+  editor = page.getByRole("dialog", { name: "새 예약 업무" });
+  await editor.getByLabel("이름").fill("충돌 범위 검증 일정");
+  await editor.getByLabel("프로젝트", { exact: true })
+    .selectOption(fixture.project.id);
+  await editor.getByLabel("대화", { exact: true })
+    .selectOption(fixture.thread.id);
+  await editor.getByLabel("Work 지시").fill("충돌 시 목록과 포커스를 검증해줘.");
+  await editor.getByRole("button", { name: "일시정지 상태로 저장" }).click();
+  await expect(panel.getByRole("heading", { name: "충돌 범위 검증 일정" }))
+    .toBeVisible();
+
+  mock.conflictOnNextUpdate = true;
+  mock.archiveOnNextConflict = true;
+  await panel.getByRole("button", { name: "수정", exact: true }).click();
+  editor = page.getByRole("dialog", { name: "예약 업무 수정" });
+  await editor.getByLabel("이름").fill("보관 충돌 로컬 초안");
+  await editor.getByRole("button", { name: "변경사항 저장" }).click();
+  await expect(editor.getByRole("alert")).toContainText("변경 충돌");
+  await expect(editor.getByLabel("이름")).toHaveValue("보관 충돌 로컬 초안");
+  await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
+  await page.getByRole("dialog", { name: "예약 업무 변경 취소" })
+    .getByRole("button", { name: "변경 버리기" }).click();
+  await expect(panel.getByText("표시할 예약 업무가 없습니다")).toBeVisible();
+  await expect(newSchedule).toBeFocused();
+  await panel.getByRole("combobox", { name: "상태" }).selectOption("archived");
+  if ((page.viewportSize()?.width ?? 1000) <= 600) {
+    await panel.getByRole("button", { name: /다른 실행에서 보관된 일정/ }).click();
+  }
+  await expect(panel.getByRole("heading", { name: "다른 실행에서 보관된 일정" }))
+    .toBeVisible();
+
+  const editorOverflow = await page.evaluate(() => ({
+    body: document.body.scrollWidth - document.body.clientWidth,
+  }));
+  expect(editorOverflow.body).toBeLessThanOrEqual(1);
+});
+
 async function openSchedules(page: Page) {
   const nav = page.locator(".primary-nav");
   const schedules = nav.getByRole("button", { name: "예약 업무" });
@@ -153,6 +351,191 @@ async function selectProject(page: Page, projectName: string) {
   await expect(item).toBeVisible();
   await item.focus();
   await item.press("Enter");
+}
+
+async function createWorkFixture(request: APIRequestContext) {
+  const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const projectResponse = await request.post("/api/projects", {
+    data: {
+      name: `Schedule mutation ${suffix}`,
+      sensitivity: "internal",
+    },
+  });
+  expect(projectResponse.status()).toBe(201);
+  const project = (await projectResponse.json() as { project: ProjectRecord }).project;
+  const threadResponse = await request.post("/api/threads", {
+    data: {
+      projectId: project.id,
+      mode: "work",
+      title: "Schedule Work",
+    },
+  });
+  expect(threadResponse.status()).toBe(201);
+  const thread = (await threadResponse.json() as { thread: ThreadRecord }).thread;
+  const publicProjectResponse = await request.post("/api/projects", {
+    data: {
+      name: `Schedule public ${suffix}`,
+      sensitivity: "public",
+    },
+  });
+  expect(publicProjectResponse.status()).toBe(201);
+  const publicProject = (await publicProjectResponse.json() as {
+    project: ProjectRecord;
+  }).project;
+  const archivedProjectResponse = await request.post("/api/projects", {
+    data: {
+      name: `Schedule archived ${suffix}`,
+      sensitivity: "internal",
+    },
+  });
+  expect(archivedProjectResponse.status()).toBe(201);
+  const archivedProject = (await archivedProjectResponse.json() as {
+    project: ProjectRecord;
+  }).project;
+  const archiveResponse = await request.patch(
+    `/api/projects/${encodeURIComponent(archivedProject.id)}`,
+    { data: { archived: true } },
+  );
+  expect(archiveResponse.ok()).toBeTruthy();
+  return { project, thread, publicProject, archivedProject };
+}
+
+async function mockScheduleMutationApi(
+  page: Page,
+  fixture: { project: ProjectRecord; thread: ThreadRecord },
+) {
+  type Body = Record<string, unknown>;
+  const requests = {
+    create: [] as Body[],
+    update: [] as Body[],
+    activate: [] as Body[],
+    pause: [] as Body[],
+    archive: [] as Body[],
+  };
+  const control = {
+    requests,
+    conflictOnNextUpdate: false,
+    archiveOnNextConflict: false,
+  };
+  let schedule: ReturnType<typeof mutationSchedule> | undefined;
+
+  await page.route(/\/api\/assistant\/schedules(?:\/.*)?(?:\?.*)?$/u, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = decodeURIComponent(url.pathname);
+    const method = request.method();
+    const json = async () => await request.postDataJSON() as Body;
+    const respond = async (status: number, body: unknown) => route.fulfill({
+      status,
+      contentType: "application/json",
+      headers: { "cache-control": "no-store" },
+      body: JSON.stringify(body),
+    });
+
+    if (method === "GET" && pathname === "/api/assistant/schedules") {
+      const requestedProject = url.searchParams.get("projectId");
+      const states = url.searchParams.getAll("state");
+      const visible = schedule &&
+        (!requestedProject || requestedProject === schedule.projectId) &&
+        (states.length === 0 || states.includes(schedule.state));
+      await respond(200, { schedules: visible ? [schedule] : [] });
+      return;
+    }
+    if (method === "GET" && pathname.endsWith("/history")) {
+      await respond(200, { entries: [] });
+      return;
+    }
+    if (method === "GET") {
+      await respond(schedule ? 200 : 404, schedule
+        ? { schedule }
+        : { error: "예약 업무를 찾을 수 없습니다." });
+      return;
+    }
+    if (method === "POST" && pathname === "/api/assistant/schedules") {
+      const body = await json();
+      requests.create.push(body);
+      schedule = mutationSchedule(fixture, body);
+      await respond(200, { schedule });
+      return;
+    }
+    if (method === "PATCH") {
+      const body = await json();
+      requests.update.push(body);
+      if (!schedule) {
+        await respond(404, { error: "예약 업무를 찾을 수 없습니다." });
+        return;
+      }
+      if (control.conflictOnNextUpdate) {
+        control.conflictOnNextUpdate = false;
+        const archiveOnConflict = control.archiveOnNextConflict;
+        control.archiveOnNextConflict = false;
+        schedule = {
+          ...schedule,
+          version: schedule.version + 1,
+          displayName: archiveOnConflict
+            ? "다른 실행에서 보관된 일정"
+            : "서버에서 변경된 일정",
+          ...(archiveOnConflict
+            ? { state: "archived" as const, nextRunAt: undefined }
+            : {}),
+          updatedAt: "2026-08-05T02:00:00.000Z",
+        };
+        await respond(409, { error: "예약 업무가 변경되었습니다." });
+        return;
+      }
+      schedule = {
+        ...schedule,
+        version: schedule.version + 1,
+        displayName: String(body.displayName ?? schedule.displayName),
+        trigger: (body.trigger ?? schedule.trigger) as typeof schedule.trigger,
+        misfirePolicy: (body.misfirePolicy ?? schedule.misfirePolicy) as "skip" | "run-once",
+        updatedAt: "2026-08-05T01:00:00.000Z",
+      };
+      await respond(200, { schedule });
+      return;
+    }
+
+    const action = pathname.split("/").at(-1) as "activate" | "pause" | "archive";
+    const body = await json();
+    requests[action].push(body);
+    if (!schedule) {
+      await respond(404, { error: "예약 업무를 찾을 수 없습니다." });
+      return;
+    }
+    schedule = {
+      ...schedule,
+      version: schedule.version + 1,
+      state: action === "activate" ? "active" : action === "pause" ? "paused" : "archived",
+      ...(action === "activate"
+        ? { nextRunAt: "2099-01-01T00:00:00.000Z" }
+        : { nextRunAt: undefined }),
+      updatedAt: "2026-08-05T03:00:00.000Z",
+    };
+    await respond(200, { schedule });
+  });
+  return control;
+}
+
+function mutationSchedule(
+  fixture: { project: ProjectRecord; thread: ThreadRecord },
+  body: Record<string, unknown>,
+) {
+  return {
+    schemaVersion: 1 as const,
+    scheduleId: "schedule:web:mutation-test",
+    version: 1,
+    displayName: String(body.displayName),
+    projectId: fixture.project.id,
+    threadId: fixture.thread.id,
+    mode: "work" as const,
+    trigger: body.trigger as Record<string, unknown>,
+    state: "paused" as "paused" | "active" | "completed" | "archived",
+    misfirePolicy: (body.misfirePolicy ?? "skip") as "skip" | "run-once",
+    overlapPolicy: "skip" as const,
+    compositionStatus: "captured" as const,
+    createdAt: "2026-08-05T00:00:00.000Z",
+    updatedAt: "2026-08-05T00:00:00.000Z",
+  };
 }
 
 async function mockScheduleApi(page: Page, options: {

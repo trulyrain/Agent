@@ -1,6 +1,6 @@
 # Ari Agent Cloud 설계 패킷
 
-상태: **AC-08A~G·AC-09A~G 완료, AC-10A~D loopback/mock executor·AC-10E Host notification core·AC-10F notification Web 및 Schedule read-only 목록·상세·이력 slice 구현. 실제 Provider 운영 결합 canary·Schedule mutation·승인/native/closed-page 알림·AC-10G·AC-07 원격 canary 보류**
+상태: **AC-08A~G·AC-09A~G 완료, AC-10A~D loopback/mock executor·AC-10E Host notification core·AC-10F notification Web·Schedule 목록/상세/이력·paused-first mutation slice 구현. 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·staging GC·Project/Thread lifecycle guard·실제 Provider 운영 결합 canary·AC-10G·승인/native/closed-page 알림·AC-07 원격 canary 보류**
 작성 기준일: 2026-08-05
 Orca 분석 기준: `stablyai/orca` commit `a4cfc82d69a1d5123f5270cd64e2f45a80b25383`
 
@@ -62,11 +62,11 @@ hash/count로 결합하고, production stdout은 완전한 strict UTF-8 JSONL �
 대체한다. telemetry가 없는 attempt는 token/cost 숫자를 만들지 않고
 `unavailable`로 남긴다.
 
-2026-07-23 현재 상태는 다음과 같다.
+2026-08-05 현재 상태는 다음과 같다.
 
 | 상태 | 근거와 범위 |
 |---|---|
-| 전체 코드 gate 통과 | `npm run check`: secret scan, app typecheck, Agent Host build, lint, Vitest 148 files/1,149 tests(1 file/1 test 의도된 skip), Next.js production build, Gateway restart 통과 |
+| 전체 코드 gate 통과 | `npm run check`: secret scan, app typecheck, Agent Host build, lint, Vitest 218 files/1,493 tests(1 file/3 tests 의도된 skip), Next.js production build, Gateway restart 통과 |
 | 전체 UI gate 통과 | Playwright 81 passed / 60 viewport-specific skipped. dual workspace, Coder worktree 권한, Settings, terminal과 업무 진행률 접근성을 desktop/tablet/mobile에서 재검증 |
 | Host-owned Runtime 연결 | protocol v3/schema v5, authenticated LocalService Broker, immutable bundle, N-API data channel, controller journal, RuntimeSession supervisor, framed JSONL, runtime-exit ACK와 terminal delivery ledger가 실제 Host 경로로 연결됨 |
 | 실제 Host canary 통과 | `gpt-5.6-terra` read-only 실행이 Host에서 `completed`와 controller `empty`로 수렴하고 terminal delivery claim 1건을 생성. 측정 usage input 12,226 / cached input 12,032 / output 11 |
@@ -81,6 +81,7 @@ hash/count로 결합하고, production stdout은 완전한 strict UTF-8 JSONL �
 | AC-07 코드 기준선 | ES256 WebAuthn과 short-lived hash-only session, 최소 remote projection, raw-answer 비저장 clarification gate, authenticated WebSocket epoch revoke, Inbox/R1/Run/diff/artifact PWA 및 private TLS/overlay startup gate를 연결했다. 자동화된 보안·반응형 E2E는 통과했으며 기본 listener는 loopback-only다. 실제 Windows Hello·외부 모바일·사설 TLS revoke canary와 일반 remote bind 승인은 보류한다. |
 | AC-08 Custom Agent Platform | schema v1 manifest/review, content-addressed staging, Host-owned immutable catalog, 평가 통과 default와 exact dispatch, Agent Studio, Ed25519 Publisher·Tool/MCP registry, 팀/Project template을 연결했다. package/model/runtime/예산 정책과 project digest pin은 신규 Run snapshot에 고정되고 rollback은 기존 Run을 바꾸지 않는다. |
 | AC-09 Managed Tools & Browser | **완료**. set-only credential, MCP HTTPS/stdio probe·invocation, exact approval, cancel/restart stale 방지, production Browser session/artifact, Agent Studio와 Tools & Browser Workbench를 연결했다. package-bound Work와 R0 Chat의 실제 Codex Tool round-trip을 각각 3회 완료했다. 보호 MCP bundle/native Job Object는 실제 probe/invoke와 cancel/Host-crash orphan 0을 통과했다. Browser도 실제 Chromium navigation/capture, Host-crash descendant orphan 0, DPAPI cookie request와 safe DOM/SQLite/artifact/argv/ciphertext leak 0을 통과했다. |
+| AC-10 Scheduled Assistant | **부분 충족**. one-off/daily/weekly·DST-safe durable dispatch, precomposed mock Work, Host 알림과 Web Inbox/Settings에 이어 Schedule 목록/상세/이력과 paused-first 생성·수정·활성화(재개)·일시정지·보관을 연결했다. Web은 등록·평가된 Main/Verifier/전문 Agent 구성을 서버에서 고정하고, 원문은 write-only binary staging으로만 전달하며 expected version·operation intent·idempotency replay로 fence한다. focused Host/API/UI 6 files / 73 tests와 Schedules Playwright 9 cases가 통과했지만, 서버 trigger preview·안전한 Agent/model 요약·구성 재고정·resume 전용 이력·staging blob GC·Project/Thread lifecycle guard·실제 Provider 운영 결합 canary가 없으므로 AC-10 전체 완료로 판정하지 않는다. |
 
 Coder의 최신 경계는 `workspaceAccess: git-worktree`를 명시한 Agent만
 선택되며 LLM process는 계속 read-only로 실행된다. Coder의 strict JSON

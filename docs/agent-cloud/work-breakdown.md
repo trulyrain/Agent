@@ -432,7 +432,7 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 6. AC-10F Scheduled UI와 history
 7. AC-10G restart/DST/clock/budget/secret/accessibility canary
 
-### AC-10A~E 현재 판정
+### AC-10A~F 현재 판정
 
 2026-08-05 기준 paused-first `assistant-schedule` aggregate, one-off/daily/weekly
 recurrence, IANA timezone, DST gap skip/overlap earlier, activate/pause/archive와 exact
@@ -494,16 +494,38 @@ claim limit/lease/defer는 서버가 고정한다. 표시 성공 뒤에만 ACK�
 defer하지 않으며 stable tag와 durable lease로 중복 가능성을 줄인다. ACK/defer 응답 유실의
 durable exact replay는 아직 보장하지 않는다.
 
-이어지는 Schedule read-only slice는 Host `get/list/history` RPC, Project/state 선필터,
+이어지는 Schedule read model slice는 Host `get/list/history` RPC, Project/state 선필터,
 archived 기본 제외, `(createdAt, scheduleId)`/version cursor와 content-safe projection을
 추가했다. same-origin Web API는 filter/path-bound cursor와 모든 응답 `no-store`를 유지한다.
-Agent IDE의 독립 Schedules surface는 desktop/768px/360px에서 목록·상세·안전한 이력,
+Agent IDE의 독립 Schedules surface는 desktop/768px/360px에서 목록·상세·안전한 상태 이력,
 pagination, keyboard/tab과 compact focus restore를 제공하며 Host 장애를 composer와 격리한다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push, Schedule
-create/edit/activate/pause/resume/archive mutation UI는 아직 구현하지 않았다. 따라서 AC10-07/08은
-각각 부분 충족이며, 이 후속과 AC-10G 및 AC-10D 운영 결합 canary 전에는 Scheduled
-기능 전체를 완료로 표시하지 않는다.
+AC-10F mutation slice는 private typed Host RPC와 same-origin `POST/PATCH/action`
+API를 통해 paused-first 생성, paused 상태 수정, 활성화(재개), 일시정지와
+비파괴 보관을 제공한다. 브라우저는 Project/Thread ID와 전문 역할만 제출하고,
+서버가 active internal Project·active Work Thread, 평가·publish된 Agent package,
+Main 1개·Verifier 1개·전문 Agent 1개 이상의 exact Provider/model/runtime/policy revision을
+고정한다. Work 지시는 strict UTF-8 1 MiB write-only binary endpoint로 staging하고,
+안전한 Host read model이나 Web 응답에서 원문·blob/hash/reference·구성 내부 ID를
+반환하지 않는다. create/update는 operation intent hash와 idempotency key로 exact replay하며,
+lost-response·동시 replay race에서 Registry recapture와 원문 재-staging 전에 완료된 전이를
+재사용한다. 상태 전이는 expected version으로 fence하고 매 응답 후 authoritative
+read model을 다시 읽는다. 수정 시 새 지시를 입력하지 않으면 기존 write-only
+지시와 frozen composition을 읽거나 교체하지 않는다.
+
+UI는 상태별 수정/활성화/일시정지/보관 control, 확인 dialog, dirty-discard,
+409 초안 보존과 authoritative refetch를 제공한다. focused Host/API/UI 6 files /
+73 tests와 Playwright desktop/768px/360px 9 cases는 통과했다. 이 evidence는 실제
+Provider 예약 Work 완료나 AC-10 전체 검증이 아니다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, 서버가 계산한
+save-before trigger preview, 안전한 Agent/model 요약, 구성 재고정, pause→resume의
+전용 provenance/history는 아직 없다. mutation 전 staging 후 version race나 Host 실패가
+나면 참조되지 않은 content-addressed blob이 남을 수 있으며, retention/GC 또는
+stage lease/finalize가 AC-10G 운영 게이트로 남는다. 또한 Ari JSON의 Project/Thread
+archive·이동·삭제와 Host Schedule 의존성을 하나의 정책으로 지키는 lifecycle guard가
+없다. 따라서 AC10-07/08은 각각 부분 충족이며, 이 후속과 AC-10G 및
+AC-10D 운영 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지 않는다.
 
 ## 첫 구현 묶음
 

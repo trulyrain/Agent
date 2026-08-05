@@ -1,0 +1,550 @@
+"use client";
+
+import {
+  AlertTriangle,
+  CalendarClock,
+  LoaderCircle,
+  LockKeyhole,
+  X,
+} from "lucide-react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+
+import type { PublicAssistantSchedule } from "@/server/assistant-schedules/public";
+import { AccessibleDialog } from "./AccessibleDialog";
+import {
+  assistantScheduleDraftFingerprint,
+  assistantScheduleInstructionBytes,
+  assistantScheduleSubmissionFields,
+  createAssistantScheduleDraft,
+  validateAssistantScheduleDraft,
+  type AssistantScheduleDraft,
+  type AssistantScheduleEditorMode,
+  type AssistantScheduleEditorSubmission,
+  type AssistantScheduleSpecialistRole,
+} from "./assistant-schedule-editor";
+
+type ProjectOption = {
+  id: string;
+  name: string;
+  status: "active" | "archived";
+  sensitivity?: "public" | "internal" | "confidential";
+};
+type ThreadOption = {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: "chat" | "work";
+  status: "active" | "archived";
+};
+
+const weekdays = [
+  [1, "월"], [2, "화"], [3, "수"], [4, "목"],
+  [5, "금"], [6, "토"], [7, "일"],
+] as const;
+const specialistRoles: Array<{
+  id: AssistantScheduleSpecialistRole;
+  label: string;
+  description: string;
+}> = [
+  { id: "researcher", label: "Research", description: "공식 출처 조사와 근거 정리" },
+  { id: "coder", label: "Coder", description: "승인된 workspace의 구현 작업" },
+  { id: "analyst", label: "Analyst", description: "자료 분석과 결과 구조화" },
+];
+
+export function AssistantScheduleEditorDialog({
+  mode,
+  schedule,
+  projects,
+  threads,
+  activeProjectId,
+  appTimeZone,
+  onSubmit,
+  onConflict,
+  onClose,
+}: {
+  mode: AssistantScheduleEditorMode;
+  schedule?: PublicAssistantSchedule;
+  projects: ProjectOption[];
+  threads: ThreadOption[];
+  activeProjectId?: string;
+  appTimeZone?: string;
+  onSubmit: (input: AssistantScheduleEditorSubmission) => Promise<void>;
+  onConflict: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const creatableProjects = projects.filter((project) =>
+    project.status === "active" &&
+    (project.sensitivity ?? "internal") === "internal"
+  );
+  const [initialDraft] = useState<AssistantScheduleDraft>(() =>
+    createAssistantScheduleDraft({
+      mode,
+      schedule,
+      activeProjectId,
+      firstProjectId: creatableProjects[0]?.id,
+      appTimeZone,
+    })
+  );
+  const [draft, setDraft] = useState<AssistantScheduleDraft>(initialDraft);
+  const [baseline] = useState(() =>
+    assistantScheduleDraftFingerprint(initialDraft)
+  );
+  const [errors, setErrors] = useState(
+    {} as ReturnType<typeof validateAssistantScheduleDraft>,
+  );
+  const [serverError, setServerError] = useState<string>();
+  const [saving, setSaving] = useState(false);
+  const [conflicted, setConflicted] = useState(false);
+  const [discardConfirm, setDiscardConfirm] = useState(false);
+  const pendingOperation = useRef<{
+    fingerprint: string;
+    operationId: string;
+  } | undefined>(undefined);
+  const domId = useId().replaceAll(":", "");
+  const dirty = assistantScheduleDraftFingerprint(draft) !== baseline;
+  const instructionBytes = assistantScheduleInstructionBytes(draft.instruction);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  const availableThreads = useMemo(() => threads.filter((thread) =>
+    mode === "edit"
+      ? thread.id === draft.threadId
+      : thread.projectId === draft.projectId &&
+        thread.mode === "work" &&
+        thread.status === "active"
+  ), [draft.projectId, draft.threadId, mode, threads]);
+
+  function requestClose() {
+    if (saving) return;
+    if (dirty) {
+      setDiscardConfirm(true);
+      return;
+    }
+    onClose();
+  }
+
+  function update(next: Partial<AssistantScheduleDraft>) {
+    setServerError(undefined);
+    setErrors({});
+    setDraft((current) => ({ ...current, ...next }));
+  }
+
+  function toggleDay(day: number) {
+    update({
+      daysOfWeek: draft.daysOfWeek.includes(day)
+        ? draft.daysOfWeek.filter((value) => value !== day)
+        : [...draft.daysOfWeek, day].sort((left, right) => left - right),
+    });
+  }
+
+  function toggleRole(role: AssistantScheduleSpecialistRole) {
+    update({
+      specialistRoles: draft.specialistRoles.includes(role)
+        ? draft.specialistRoles.filter((value) => value !== role)
+        : [...draft.specialistRoles, role],
+    });
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (saving || conflicted) return;
+    const nextErrors = validateAssistantScheduleDraft(draft, mode);
+    setErrors(nextErrors);
+    const firstError = Object.keys(nextErrors)[0];
+    if (firstError) {
+      queueMicrotask(() => document.getElementById(
+        `${domId}-schedule-${firstError}`,
+      )?.focus());
+      return;
+    }
+
+    const fingerprint = assistantScheduleDraftFingerprint(draft);
+    if (pendingOperation.current?.fingerprint !== fingerprint) {
+      pendingOperation.current = {
+        fingerprint,
+        operationId: crypto.randomUUID(),
+      };
+    }
+    setSaving(true);
+    setServerError(undefined);
+    try {
+      await onSubmit(assistantScheduleSubmissionFields(
+        draft,
+        mode,
+        pendingOperation.current,
+        schedule?.version,
+      ));
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error
+        ? Number(error.status)
+        : undefined;
+      if (status === 409) {
+        setConflicted(true);
+        await onConflict();
+        setServerError(
+          "서버에서 이 예약 업무가 변경되었습니다. 초안은 유지했지만 자동으로 덮어쓰지 않았습니다. 최신 상태를 확인한 뒤 편집기를 다시 열어 주세요.",
+        );
+      } else {
+        setServerError(messageFromError(error));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (discardConfirm) {
+    return (
+      <AccessibleDialog
+        title="예약 업무 변경 취소"
+        onClose={() => setDiscardConfirm(false)}
+        className="schedule-discard-dialog"
+      >
+        <div className="schedule-transition-icon pause">
+          <AlertTriangle aria-hidden="true" size={22} />
+        </div>
+        <h2>저장하지 않은 변경을 버릴까요?</h2>
+        <p>입력한 예약 업무 내용은 복구할 수 없습니다.</p>
+        <div className="modal-actions">
+          <button type="button" autoFocus onClick={() => setDiscardConfirm(false)}>
+            계속 편집
+          </button>
+          <button type="button" className="danger-button" onClick={onClose}>
+            변경 버리기
+          </button>
+        </div>
+      </AccessibleDialog>
+    );
+  }
+
+  return (
+    <AccessibleDialog
+      title={mode === "create" ? "새 예약 업무" : "예약 업무 수정"}
+      onClose={requestClose}
+      className="schedule-editor-dialog"
+    >
+      <form onSubmit={(event) => void submit(event)} noValidate>
+        <header className="schedule-editor-header">
+          <div>
+            <CalendarClock aria-hidden="true" size={19} />
+            <span>
+              <strong>{mode === "create" ? "새 예약 업무" : "예약 업무 수정"}</strong>
+              <small>{mode === "create"
+                ? "저장 후 일시정지 상태에서 검토합니다."
+                : "수정해도 일정은 일시정지 상태를 유지합니다."}</small>
+            </span>
+          </div>
+          <button
+            type="button"
+            className="icon-button"
+            onClick={requestClose}
+            disabled={saving}
+            aria-label="예약 업무 편집기 닫기"
+          >
+            <X size={18} />
+          </button>
+        </header>
+
+        <div className="schedule-editor-scroll">
+          {serverError && (
+            <div className="schedule-editor-alert" role="alert">
+              <AlertTriangle aria-hidden="true" size={18} />
+              <span><strong>{conflicted ? "변경 충돌" : "저장하지 못했습니다"}</strong>{serverError}</span>
+            </div>
+          )}
+
+          <fieldset className="schedule-editor-section">
+            <legend>업무</legend>
+            <p>실행할 Work와 결과를 기록할 위치를 정합니다.</p>
+            <label htmlFor={`${domId}-schedule-displayName`}>
+              <span>이름</span>
+              <input
+                id={`${domId}-schedule-displayName`}
+                autoFocus
+                value={draft.displayName}
+                maxLength={160}
+                aria-invalid={Boolean(errors.displayName)}
+                aria-describedby={errors.displayName
+                  ? `${domId}-schedule-displayName-error`
+                  : undefined}
+                onChange={(event) => update({ displayName: event.target.value })}
+                placeholder="예: 매일 Cesium 릴리스 조사"
+              />
+              {errors.displayName && <small id={`${domId}-schedule-displayName-error`} className="field-error">{errors.displayName}</small>}
+            </label>
+
+            <div className="schedule-editor-grid">
+              <label htmlFor={`${domId}-schedule-projectId`}>
+                <span id={`${domId}-schedule-projectId-label`}>프로젝트</span>
+                <select
+                  id={`${domId}-schedule-projectId`}
+                  aria-labelledby={`${domId}-schedule-projectId-label`}
+                  value={draft.projectId}
+                  disabled={mode === "edit"}
+                  aria-invalid={Boolean(errors.projectId)}
+                  aria-describedby={errors.projectId
+                    ? `${domId}-schedule-projectId-error`
+                    : undefined}
+                  onChange={(event) => update({
+                    projectId: event.target.value,
+                    threadId: "",
+                  })}
+                >
+                  <option value="">프로젝트 선택</option>
+                  {(mode === "create"
+                    ? creatableProjects
+                    : projects.filter((project) => project.id === draft.projectId)
+                  ).map((project) => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+                {errors.projectId && <small id={`${domId}-schedule-projectId-error`} className="field-error">{errors.projectId}</small>}
+              </label>
+              <label htmlFor={`${domId}-schedule-threadId`}>
+                <span id={`${domId}-schedule-threadId-label`}>대화</span>
+                <select
+                  id={`${domId}-schedule-threadId`}
+                  aria-labelledby={`${domId}-schedule-threadId-label`}
+                  value={draft.threadId}
+                  disabled={mode === "edit"}
+                  aria-invalid={Boolean(errors.threadId)}
+                  aria-describedby={errors.threadId
+                    ? `${domId}-schedule-threadId-error`
+                    : undefined}
+                  onChange={(event) => update({ threadId: event.target.value })}
+                >
+                  <option value="">Work 대화 선택</option>
+                  {availableThreads.map((thread) => (
+                    <option key={thread.id} value={thread.id}>{thread.title}</option>
+                  ))}
+                </select>
+                {mode === "create" && availableThreads.length === 0 && (
+                  <small>선택한 프로젝트에 활성 Work 대화가 없습니다. 프로젝트에서 Work 새 대화를 먼저 만드세요.</small>
+                )}
+                {errors.threadId && <small id={`${domId}-schedule-threadId-error`} className="field-error">{errors.threadId}</small>}
+              </label>
+            </div>
+            {mode === "edit" && (
+              <p className="schedule-editor-hint">
+                프로젝트와 대화는 기존 실행 이력의 연결을 보존하기 위해 변경할 수 없습니다.
+              </p>
+            )}
+
+            <label htmlFor={`${domId}-schedule-instruction`}>
+              <span>{mode === "create" ? "Work 지시" : "Work 지시 교체"}</span>
+              <textarea
+                id={`${domId}-schedule-instruction`}
+                value={draft.instruction}
+                rows={6}
+                aria-invalid={Boolean(errors.instruction)}
+                aria-describedby={`${domId}-schedule-instruction-help${
+                  errors.instruction ? ` ${domId}-schedule-instruction-error` : ""
+                }`}
+                onChange={(event) => update({ instruction: event.target.value })}
+                placeholder={mode === "create"
+                  ? "Ari와 Agent들이 수행할 업무와 원하는 결과를 설명하세요."
+                  : "비워 두면 기존 지시를 유지합니다. 새 지시로 교체할 때만 입력하세요."}
+              />
+              <small id={`${domId}-schedule-instruction-help`}>
+                {mode === "edit"
+                  ? "기존 지시는 보안상 다시 표시하지 않습니다. "
+                  : ""}
+                UTF-8 {instructionBytes.toLocaleString()} / 1,048,576 bytes
+              </small>
+              {errors.instruction && <small id={`${domId}-schedule-instruction-error`} className="field-error">{errors.instruction}</small>}
+            </label>
+          </fieldset>
+
+          <fieldset className="schedule-editor-section">
+            <legend>일정</legend>
+            <p>반복 일정은 지정한 IANA 시간대를 유지합니다.</p>
+            <label htmlFor={`${domId}-schedule-triggerKind`}>
+              <span>반복</span>
+              <select
+                id={`${domId}-schedule-triggerKind`}
+                value={draft.triggerKind}
+                onChange={(event) => update({
+                  triggerKind: event.target.value as AssistantScheduleDraft["triggerKind"],
+                })}
+              >
+                <option value="once">한 번</option>
+                <option value="daily">매일</option>
+                <option value="weekly">매주</option>
+              </select>
+            </label>
+
+            {draft.triggerKind === "once" ? (
+              <label htmlFor={`${domId}-schedule-onceAt`}>
+                <span>실행 시각</span>
+                <input
+                  id={`${domId}-schedule-onceAt`}
+                  type="datetime-local"
+                  value={draft.onceAt}
+                  aria-invalid={Boolean(errors.onceAt)}
+                  aria-describedby={`${domId}-schedule-onceAt-help${
+                    errors.onceAt ? ` ${domId}-schedule-onceAt-error` : ""
+                  }`}
+                  onChange={(event) => update({ onceAt: event.target.value })}
+                />
+                <small id={`${domId}-schedule-onceAt-help`}>이 브라우저의 지역 시간으로 입력하며 서버에는 절대 시각으로 저장합니다.</small>
+                {errors.onceAt && <small id={`${domId}-schedule-onceAt-error`} className="field-error">{errors.onceAt}</small>}
+              </label>
+            ) : (
+              <div className="schedule-editor-grid">
+                <label htmlFor={`${domId}-schedule-localTime`}>
+                  <span>실행 시간</span>
+                  <input
+                    id={`${domId}-schedule-localTime`}
+                    type="time"
+                    value={draft.localTime}
+                    aria-invalid={Boolean(errors.localTime)}
+                    aria-describedby={errors.localTime
+                      ? `${domId}-schedule-localTime-error`
+                      : undefined}
+                    onChange={(event) => update({ localTime: event.target.value })}
+                  />
+                  {errors.localTime && <small id={`${domId}-schedule-localTime-error`} className="field-error">{errors.localTime}</small>}
+                </label>
+                <label htmlFor={`${domId}-schedule-timeZone`}>
+                  <span>시간대</span>
+                  <input
+                    id={`${domId}-schedule-timeZone`}
+                    value={draft.timeZone}
+                    aria-invalid={Boolean(errors.timeZone)}
+                    aria-describedby={errors.timeZone
+                      ? `${domId}-schedule-timeZone-error`
+                      : undefined}
+                    placeholder="Asia/Seoul"
+                    onChange={(event) => update({ timeZone: event.target.value })}
+                  />
+                  {errors.timeZone && <small id={`${domId}-schedule-timeZone-error`} className="field-error">{errors.timeZone}</small>}
+                </label>
+              </div>
+            )}
+
+            {draft.triggerKind === "weekly" && (
+              <div
+                id={`${domId}-schedule-daysOfWeek`}
+                className="schedule-weekdays"
+                role="group"
+                aria-label="실행 요일"
+                aria-describedby={errors.daysOfWeek
+                  ? `${domId}-schedule-daysOfWeek-error`
+                  : undefined}
+                tabIndex={-1}
+              >
+                <span>실행 요일</span>
+                <div>
+                  {weekdays.map(([day, label]) => (
+                    <button
+                      key={day}
+                      type="button"
+                      aria-pressed={draft.daysOfWeek.includes(day)}
+                      onClick={() => toggleDay(day)}
+                    >{label}</button>
+                  ))}
+                </div>
+                {errors.daysOfWeek && <small id={`${domId}-schedule-daysOfWeek-error`} className="field-error">{errors.daysOfWeek}</small>}
+              </div>
+            )}
+
+            {draft.triggerKind !== "once" && (
+              <p className="schedule-editor-policy-note">
+                DST로 존재하지 않는 지역 시각은 건너뛰고, 두 번 발생하는 시각은 앞선 시각 한 번만 실행합니다.
+              </p>
+            )}
+
+            <label htmlFor={`${domId}-schedule-misfirePolicy`}>
+              <span>PC가 꺼져 있었을 때</span>
+              <select
+                id={`${domId}-schedule-misfirePolicy`}
+                value={draft.misfirePolicy}
+                onChange={(event) => update({
+                  misfirePolicy: event.target.value as AssistantScheduleDraft["misfirePolicy"],
+                })}
+              >
+                <option value="skip">지난 실행은 건너뛰기</option>
+                <option value="run-once">복구 후 한 번만 실행</option>
+              </select>
+            </label>
+          </fieldset>
+
+          <fieldset className="schedule-editor-section">
+            <legend>Agent 구성</legend>
+            {mode === "create" ? (
+              <>
+                <p>등록·검증된 Main/Verifier와 함께 사용할 전문 역할을 선택합니다. 서버가 저장 시점의 실행 구성을 고정합니다.</p>
+                <div
+                  id={`${domId}-schedule-specialistRoles`}
+                  className="schedule-role-options"
+                  role="group"
+                  aria-label="전문 Agent 역할"
+                  aria-describedby={errors.specialistRoles
+                    ? `${domId}-schedule-specialistRoles-error`
+                    : undefined}
+                  tabIndex={-1}
+                >
+                  {specialistRoles.map((role) => (
+                    <label key={role.id}>
+                      <input
+                        type="checkbox"
+                        checked={draft.specialistRoles.includes(role.id)}
+                        onChange={() => toggleRole(role.id)}
+                      />
+                      <span><strong>{role.label}</strong><small>{role.description}</small></span>
+                    </label>
+                  ))}
+                </div>
+                {errors.specialistRoles && <small id={`${domId}-schedule-specialistRoles-error`} className="field-error">{errors.specialistRoles}</small>}
+              </>
+            ) : (
+              <div className="schedule-editor-locked">
+                <LockKeyhole aria-hidden="true" size={18} />
+                <span><strong>저장된 실행 구성을 유지합니다</strong><small>Agent와 모델을 조용히 대체하지 않습니다. 구성 재고정은 별도 검증 흐름이 준비된 뒤 제공합니다.</small></span>
+              </div>
+            )}
+          </fieldset>
+        </div>
+
+        <footer className="schedule-editor-footer">
+          <span role="status" aria-live="polite">
+            {conflicted
+              ? "최신 상태를 다시 확인해야 합니다."
+              : dirty ? "저장하지 않은 변경이 있습니다." : "변경사항 없음"}
+          </span>
+          <div>
+            <button type="button" onClick={requestClose} disabled={saving}>취소</button>
+            <button
+              type="submit"
+              className="primary"
+              disabled={saving || conflicted || !dirty}
+            >
+              {saving && <LoaderCircle aria-hidden="true" className="spin" size={14} />}
+              {saving
+                ? "저장 중…"
+                : mode === "create" ? "일시정지 상태로 저장" : "변경사항 저장"}
+            </button>
+          </div>
+        </footer>
+      </form>
+    </AccessibleDialog>
+  );
+}
+
+function messageFromError(error: unknown) {
+  return error instanceof Error ? error.message : "예약 업무를 저장하지 못했습니다.";
+}

@@ -16,6 +16,7 @@ import {
   runtimeTerminalDeferResultSchema,
 } from "./protocol";
 import { AgentHostService } from "./service";
+import { assistantSchedulePolicySnapshotHash } from "./schedules/assistant-schedule-policy";
 import type {
   RuntimeOutputSink,
   RuntimeProcessExit,
@@ -338,12 +339,39 @@ describe("AgentHostService scheduler lease-loss containment", () => {
       sha256: "a".repeat(64),
       byteCount: 128,
     };
+    const compositionCore = {
+      schemaVersion: 1 as const,
+      snapshotId: "snapshot:service-heartbeat",
+      routingPolicy: "balanced" as const,
+      assignments: ["main", "verifier", "researcher"].map((role) => ({
+        role,
+        agentDefinitionId: `agent:${role}`,
+        agentDefinitionRevision: 1,
+        packageId: `package:${role}`,
+        packageCatalogVersion: 1,
+        packageDigestSha256: "c".repeat(64),
+        providerConnectionId: "provider:codex",
+        providerConnectionRevision: 1,
+        modelProfileId: "model:gpt",
+        modelProfileRevision: 1,
+        reasoningEffort: "medium" as const,
+        permissionPolicyId: `policy:${role}`,
+        permissionPolicyHash: "d".repeat(64),
+      })),
+      capturedAt: new Date(nowMs).toISOString(),
+    };
     const created = service.assistantSchedules.create({
       idempotencyKey: "schedule:service:create",
       scheduleId: "schedule:service-heartbeat",
       displayName: "Service heartbeat schedule",
       projectId: "11111111-1111-4111-8111-111111111111",
+      threadId: "33333333-3333-4333-8333-333333333333",
       request,
+      composition: {
+        ...compositionCore,
+        policySnapshotHash:
+          assistantSchedulePolicySnapshotHash(compositionCore),
+      },
       trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
       misfirePolicy: "run-once",
       timestamp: new Date(nowMs).toISOString(),

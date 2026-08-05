@@ -7,13 +7,40 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentHostClient } from "../server/agent-host/client";
 import { AgentHostDatabase } from "./database";
 import { AgentHostServer } from "./server";
+import { assistantSchedulePolicySnapshotHash } from "./schedules/assistant-schedule-policy";
 
 const roots: string[] = [];
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const THREAD_ID = "33333333-3333-4333-8333-333333333333";
 const REQUEST = {
   blobRef: `blobs/sha256/ee/${"e".repeat(64)}`,
   sha256: "e".repeat(64),
   byteCount: 64,
+};
+const COMPOSITION_CORE = {
+  schemaVersion: 1 as const,
+  snapshotId: "snapshot:rpc-read",
+  routingPolicy: "balanced" as const,
+  assignments: ["main", "verifier", "researcher"].map((role) => ({
+    role,
+    agentDefinitionId: `agent:${role}`,
+    agentDefinitionRevision: 1,
+    packageId: `package:${role}`,
+    packageCatalogVersion: 1,
+    packageDigestSha256: "c".repeat(64),
+    providerConnectionId: "provider:codex",
+    providerConnectionRevision: 1,
+    modelProfileId: "model:gpt",
+    modelProfileRevision: 1,
+    reasoningEffort: "medium" as const,
+    permissionPolicyId: `policy:${role}`,
+    permissionPolicyHash: "d".repeat(64),
+  })),
+  capturedAt: "2026-08-05T00:00:00.000Z",
+};
+const COMPOSITION = {
+  ...COMPOSITION_CORE,
+  policySnapshotHash: assistantSchedulePolicySnapshotHash(COMPOSITION_CORE),
 };
 
 afterEach(async () => {
@@ -30,7 +57,9 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         scheduleId: "schedule:rpc-read",
         displayName: "RPC scheduled report",
         projectId: PROJECT_ID,
+        threadId: THREAD_ID,
         request: REQUEST,
+        composition: COMPOSITION,
         trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
         misfirePolicy: "skip",
         timestamp: "2026-08-05T00:00:00.000Z",
@@ -59,7 +88,7 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         scheduleId: "schedule:rpc-read",
         state: "active",
         version: 2,
-        compositionStatus: "missing",
+        compositionStatus: "captured",
       });
       const exactJson = JSON.stringify(exact);
       expect(exactJson).not.toContain(REQUEST.blobRef);

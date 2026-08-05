@@ -3270,10 +3270,15 @@ export function AriApp() {
                   projects={state.projects.map((project) => ({
                     id: project.id,
                     name: project.name,
+                    status: project.status,
+                    sensitivity: project.sensitivity,
                   }))}
                   threads={state.threads.map((thread) => ({
                     id: thread.id,
+                    projectId: thread.projectId,
                     title: thread.title,
+                    mode: thread.mode,
+                    status: thread.status,
                   }))}
                   activeProjectId={activeProjectId}
                   locale={state.settings?.language}

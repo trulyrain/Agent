@@ -242,12 +242,19 @@ import {
 } from "@/agent-host/orchestration/orchestration-host-protocol";
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@/agent-host/orchestration/orchestration-protocol-v1";
 import {
+  assistantScheduleCreateRpcParamsSchema,
   assistantScheduleGetParamsSchema,
   assistantScheduleGetResultSchema,
   assistantScheduleHistoryParamsSchema,
   assistantScheduleHistoryResultSchema,
   assistantScheduleListParamsSchema,
   assistantScheduleListResultSchema,
+  assistantScheduleMutationResultSchema,
+  assistantScheduleRequestStageResultSchema,
+  assistantScheduleReplayParamsSchema,
+  assistantScheduleReplayResultSchema,
+  assistantScheduleTransitionRpcParamsSchema,
+  assistantScheduleUpdateRpcParamsSchema,
   assistantScheduleExecutionAckParamsSchema,
   assistantScheduleExecutionAckResultSchema,
   assistantScheduleExecutionClaimParamsSchema,
@@ -258,7 +265,10 @@ import {
   assistantScheduleExecutionRenewResultSchema,
   ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE,
   ASSISTANT_SCHEDULE_REQUEST_ENDPOINT,
+  ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES,
+  ASSISTANT_SCHEDULE_REQUEST_STAGE_ENDPOINT,
   assistantScheduleExecutionRequestParamsSchema,
+  type AssistantScheduleCreateRpcParams,
   type AssistantScheduleExecutionAckParams,
   type AssistantScheduleExecutionClaimParams,
   type AssistantScheduleExecutionDeferParams,
@@ -266,6 +276,9 @@ import {
   type AssistantScheduleExecutionRequestParams,
   type AssistantScheduleHistoryParams,
   type AssistantScheduleListParams,
+  type AssistantScheduleReplayParams,
+  type AssistantScheduleTransitionRpcParams,
+  type AssistantScheduleUpdateRpcParams,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
 import {
   assistantNotificationDeliveryAckParamsSchema,
@@ -469,6 +482,15 @@ const internalPrivateFailureSchema = z.object({
     message: z.string().trim().min(1).max(1_000),
   }).strict(),
 }).strict();
+const internalAssistantScheduleRequestStageResponseSchema =
+  z.discriminatedUnion("ok", [
+    z.object({
+      schemaVersion: z.literal(1),
+      ok: z.literal(true),
+      result: assistantScheduleRequestStageResultSchema,
+    }).strict(),
+    internalPrivateFailureSchema,
+  ]);
 
 export class AgentHostClientError extends Error {
   constructor(
@@ -795,6 +817,64 @@ export class AgentHostClient {
     return parseHostResult(templateRegistryMutationResultSchema, result);
   }
 
+  async stageAssistantScheduleRequest(bytes: Uint8Array) {
+    if (
+      bytes.byteLength < 1 ||
+      bytes.byteLength > ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES
+    ) {
+      throw new AgentHostClientError(
+        "invalid_request",
+        "The assistant schedule request must contain 1 to 1048576 bytes.",
+        400,
+      );
+    }
+    const owned = Buffer.from(bytes);
+    try {
+      const response = await this.request(
+        ASSISTANT_SCHEDULE_REQUEST_STAGE_ENDPOINT,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE,
+            "Content-Length": String(owned.byteLength),
+          },
+          body: runtimeStageRequestBody(owned),
+        },
+      );
+      const candidate = await readInternalJsonResponse(
+        response,
+        "assistant schedule request stage",
+      );
+      const parsed = internalAssistantScheduleRequestStageResponseSchema
+        .safeParse(candidate);
+      if (!parsed.success) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned an invalid assistant schedule request stage response.",
+          response.status,
+        );
+      }
+      if (!parsed.data.ok) {
+        throw new AgentHostClientError(
+          parsed.data.error.code,
+          parsed.data.error.message,
+          response.status,
+        );
+      }
+      if (!response.ok) {
+        throw new AgentHostClientError(
+          "protocol_error",
+          "Agent Host returned an assistant schedule stage success payload with an error status.",
+          response.status,
+        );
+      }
+      return parsed.data.result;
+    } finally {
+      owned.fill(0);
+    }
+  }
+
   async getAssistantSchedule(scheduleId: string) {
     const input = parseClientInput(assistantScheduleGetParamsSchema, {
       scheduleId,
@@ -802,6 +882,92 @@ export class AgentHostClient {
     return parseHostResult(
       assistantScheduleGetResultSchema,
       await this.rpc<unknown>("assistant.schedule.get", input),
+    );
+  }
+
+  async createAssistantSchedule(params: AssistantScheduleCreateRpcParams) {
+    const input = parseClientInput(
+      assistantScheduleCreateRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.create",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async replayAssistantScheduleMutation(
+    params: AssistantScheduleReplayParams,
+  ) {
+    const input = parseClientInput(assistantScheduleReplayParamsSchema, params);
+    return parseHostResult(
+      assistantScheduleReplayResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.replay",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async updateAssistantSchedule(params: AssistantScheduleUpdateRpcParams) {
+    const input = parseClientInput(
+      assistantScheduleUpdateRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.update",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async activateAssistantSchedule(
+    params: AssistantScheduleTransitionRpcParams,
+  ) {
+    return this.transitionAssistantSchedule(
+      "assistant.schedule.activate",
+      params,
+    );
+  }
+
+  async pauseAssistantSchedule(params: AssistantScheduleTransitionRpcParams) {
+    return this.transitionAssistantSchedule(
+      "assistant.schedule.pause",
+      params,
+    );
+  }
+
+  async archiveAssistantSchedule(
+    params: AssistantScheduleTransitionRpcParams,
+  ) {
+    return this.transitionAssistantSchedule(
+      "assistant.schedule.archive",
+      params,
+    );
+  }
+
+  private async transitionAssistantSchedule(
+    method:
+      | "assistant.schedule.activate"
+      | "assistant.schedule.pause"
+      | "assistant.schedule.archive",
+    params: AssistantScheduleTransitionRpcParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleTransitionRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleMutationResultSchema,
+      await this.rpc<unknown>(method, input, input.idempotencyKey),
     );
   }
 

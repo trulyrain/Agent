@@ -80,6 +80,12 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "assistant.schedule.get",
         "assistant.schedule.list",
         "assistant.schedule.history",
+        "assistant.schedule.create",
+        "assistant.schedule.update",
+        "assistant.schedule.activate",
+        "assistant.schedule.pause",
+        "assistant.schedule.archive",
+        "assistant.schedule.replay",
       ]),
     );
   });
@@ -111,6 +117,52 @@ describe("Agent Host protocol v3 runtime contract", () => {
         accessToken: "raw-token-must-not-cross-rpc",
       }).success,
     ).toBe(false);
+  });
+
+  it("requires matching idempotency and Host-owned time for Schedule mutations", () => {
+    const idempotencyKey = "schedule:pause:protocol";
+    const params = {
+      idempotencyKey,
+      scheduleId: "schedule:protocol",
+      expectedVersion: 2,
+    };
+    const request = {
+      protocolVersion: 3 as const,
+      requestId: "request-schedule-pause",
+      method: "assistant.schedule.pause" as const,
+      idempotencyKey,
+      params,
+    };
+    expect(rpcRequestSchema.safeParse(request).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      idempotencyKey: undefined,
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      idempotencyKey: "schedule:pause:different",
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      params: { ...params, timestamp: TIMESTAMP },
+    }).success).toBe(false);
+    const replay = {
+      ...request,
+      requestId: "request-schedule-replay",
+      method: "assistant.schedule.replay" as const,
+      params: {
+        action: "updated" as const,
+        idempotencyKey,
+        scheduleId: "schedule:protocol",
+        expectedVersion: 1,
+        operationIntentHash: HASH_A,
+      },
+    };
+    expect(rpcRequestSchema.safeParse(replay).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...replay,
+      idempotencyKey: "schedule:replay:different",
+    }).success).toBe(false);
   });
 
   it("requires matching RPC and terminal idempotency keys", () => {

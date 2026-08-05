@@ -9,7 +9,10 @@ import {
   Clock3,
   History,
   LoaderCircle,
+  Pencil,
   Pause,
+  Play,
+  Plus,
   RotateCw,
   ShieldCheck,
   X,
@@ -27,6 +30,12 @@ import type {
   PublicAssistantSchedule,
   PublicAssistantScheduleHistoryEntry,
 } from "@/server/assistant-schedules/public";
+import { AssistantScheduleEditorDialog } from "./AssistantScheduleEditorDialog";
+import type { AssistantScheduleEditorSubmission } from "./assistant-schedule-editor";
+import {
+  AssistantScheduleTransitionDialog,
+  type AssistantScheduleTransitionKind,
+} from "./AssistantScheduleTransitionDialog";
 import {
   assistantScheduleHistoryLabel,
   assistantScheduleOutcomeLabel,
@@ -38,9 +47,28 @@ import {
   type AssistantScheduleScope,
 } from "./assistant-schedule-state";
 
-type ProjectOption = { id: string; name: string };
-type ThreadOption = { id: string; title: string };
+type ProjectOption = {
+  id: string;
+  name: string;
+  status: "active" | "archived";
+  sensitivity?: "public" | "internal" | "confidential";
+};
+type ThreadOption = {
+  id: string;
+  projectId: string;
+  title: string;
+  mode: "chat" | "work";
+  status: "active" | "archived";
+};
 type DetailTab = "overview" | "history";
+type EditorState =
+  | { mode: "create" }
+  | { mode: "edit"; schedule: PublicAssistantSchedule };
+type TransitionState = {
+  kind: AssistantScheduleTransitionKind;
+  schedule: PublicAssistantSchedule;
+  operationId: string;
+};
 
 export function AssistantSchedulesPanel({
   projects,
@@ -79,6 +107,11 @@ export function AssistantSchedulesPanel({
   const [historyError, setHistoryError] = useState<string>();
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [compact, setCompact] = useState(false);
+  const [editor, setEditor] = useState<EditorState>();
+  const [transition, setTransition] = useState<TransitionState>();
+  const [mutationBusy, setMutationBusy] = useState(false);
+  const [mutationError, setMutationError] = useState<string>();
+  const [mutationNotice, setMutationNotice] = useState<string>();
   const initialProjectFilter = useRef(projectFilter);
   const schedulesRef = useRef<PublicAssistantSchedule[]>([]);
   const selectedScheduleIdRef = useRef<string | undefined>(undefined);
@@ -88,6 +121,12 @@ export function AssistantSchedulesPanel({
   const historyGeneration = useRef(0);
   const panelRef = useRef<HTMLDivElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
+  const newScheduleButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const deferredEditorFocus = useRef<
+    { scheduleId?: string } | undefined
+  >(undefined);
   const overviewTabButton = useRef<HTMLButtonElement>(null);
   const historyTabButton = useRef<HTMLButtonElement>(null);
   const domId = useId().replaceAll(":", "");
@@ -292,6 +331,195 @@ export function AssistantSchedulesPanel({
     loadSchedules(projectFilter, scope);
   }
 
+  function scheduleMatchesCurrentList(schedule: PublicAssistantSchedule) {
+    const projectMatches = projectFilter === "all" ||
+      projectFilter === schedule.projectId;
+    const stateMatches = (assistantScheduleScopeStates[scope] as readonly string[])
+      .includes(schedule.state);
+    return projectMatches && stateMatches;
+  }
+
+  function authoritativeScheduleList(schedule: PublicAssistantSchedule) {
+    const withoutCurrent = schedulesRef.current.filter(
+      (item) => item.scheduleId !== schedule.scheduleId,
+    );
+    return scheduleMatchesCurrentList(schedule)
+      ? [schedule, ...withoutCurrent]
+      : withoutCurrent;
+  }
+
+  function focusAfterScheduleRemoval(scheduleId?: string) {
+    window.requestAnimationFrame(() => {
+      if (backButton.current && backButton.current.offsetParent !== null) {
+        backButton.current.focus();
+        return;
+      }
+      if (scheduleId) {
+        const listItem = panelRef.current?.querySelector<HTMLElement>(
+          `[data-schedule-id="${CSS.escape(scheduleId)}"]`,
+        );
+        if (listItem && listItem.offsetParent !== null) {
+          listItem.focus();
+          return;
+        }
+      }
+      if (
+        newScheduleButton.current &&
+        !newScheduleButton.current.disabled &&
+        newScheduleButton.current.offsetParent !== null
+      ) {
+        newScheduleButton.current.focus();
+        return;
+      }
+      closeButton.current?.focus();
+    });
+  }
+
+  function acceptAuthoritativeSchedule(
+    schedule: PublicAssistantSchedule,
+    notice: string,
+  ) {
+    const nextSchedules = authoritativeScheduleList(schedule);
+    schedulesRef.current = nextSchedules;
+    setSchedules(nextSchedules);
+    setMutationNotice(notice);
+    setMutationError(undefined);
+    setHistoryEntries([]);
+    setHistoryCursor(undefined);
+    setHistoryLoaded(false);
+    historyGeneration.current += 1;
+
+    if (scheduleMatchesCurrentList(schedule)) {
+      selectedScheduleIdRef.current = schedule.scheduleId;
+      setSelectedScheduleId(schedule.scheduleId);
+      setDetail(schedule);
+      setDetailError(undefined);
+      setDetailTab("overview");
+      mobileDetailOpenRef.current = true;
+      setMobileDetailOpen(true);
+      queueMicrotask(() => detailHeading.current?.focus());
+      return;
+    }
+
+    const nextSelection = reconcileAssistantScheduleSelection(
+      selectedScheduleIdRef.current,
+      nextSchedules,
+    );
+    beginDetailLoad(nextSelection, compact && Boolean(nextSelection));
+    focusAfterScheduleRemoval(nextSelection);
+  }
+
+  async function refreshExactSchedule(
+    scheduleId: string,
+    options: { deferRemovalFocus?: boolean } = {},
+  ) {
+    try {
+      const result = await requestJson<{ schedule: PublicAssistantSchedule }>(
+        `/api/assistant/schedules/${encodeURIComponent(scheduleId)}`,
+      );
+      const matchesCurrentList = scheduleMatchesCurrentList(result.schedule);
+      const next = authoritativeScheduleList(result.schedule);
+      schedulesRef.current = next;
+      setSchedules(next);
+      if (selectedScheduleIdRef.current === scheduleId) {
+        if (matchesCurrentList) {
+          setDetail(result.schedule);
+          setDetailError(undefined);
+          setHistoryEntries([]);
+          setHistoryCursor(undefined);
+          setHistoryLoaded(false);
+          historyGeneration.current += 1;
+        } else {
+          const nextSelection = reconcileAssistantScheduleSelection(
+            selectedScheduleIdRef.current,
+            next,
+          );
+          beginDetailLoad(nextSelection, compact && Boolean(nextSelection));
+          if (options.deferRemovalFocus) {
+            deferredEditorFocus.current = { scheduleId: nextSelection };
+          } else {
+            focusAfterScheduleRemoval(nextSelection);
+          }
+        }
+      }
+    } catch (error) {
+      setMutationError(
+        `최신 예약 업무를 다시 불러오지 못했습니다. ${messageFromError(error)}`,
+      );
+    }
+  }
+
+  async function submitEditor(input: AssistantScheduleEditorSubmission) {
+    const currentEditor = editor;
+    if (!currentEditor) return;
+    const editing = currentEditor.mode === "edit";
+    const url = editing
+      ? `/api/assistant/schedules/${encodeURIComponent(currentEditor.schedule.scheduleId)}`
+      : "/api/assistant/schedules";
+    const result = await requestJson<{ schedule: PublicAssistantSchedule }>(
+      url,
+      {
+        method: editing ? "PATCH" : "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    acceptAuthoritativeSchedule(
+      result.schedule,
+      editing
+        ? "예약 업무 변경사항을 저장했습니다. 일정은 일시정지 상태를 유지합니다."
+        : "예약 업무를 일시정지 상태로 저장했습니다. 활성화 전까지 실행되지 않습니다.",
+    );
+    setEditor(undefined);
+  }
+
+  function openTransition(
+    kind: AssistantScheduleTransitionKind,
+    schedule: PublicAssistantSchedule,
+  ) {
+    setMutationError(undefined);
+    setTransition({ kind, schedule, operationId: crypto.randomUUID() });
+  }
+
+  async function confirmTransition() {
+    const pending = transition;
+    if (!pending || mutationBusy) return;
+    setMutationBusy(true);
+    setMutationError(undefined);
+    try {
+      const result = await requestJson<{ schedule: PublicAssistantSchedule }>(
+        `/api/assistant/schedules/${encodeURIComponent(pending.schedule.scheduleId)}/${pending.kind}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            operationId: pending.operationId,
+            expectedVersion: pending.schedule.version,
+          }),
+        },
+      );
+      setTransition(undefined);
+      acceptAuthoritativeSchedule(
+        result.schedule,
+        pending.kind === "activate"
+          ? "예약 업무를 활성화했습니다. 서버가 계산한 다음 실행 시각을 확인하세요."
+          : pending.kind === "pause"
+            ? "예약 업무를 일시정지했습니다. 이미 시작된 Work는 취소되지 않습니다."
+            : "예약 업무를 보관했습니다. 이력은 유지됩니다.",
+      );
+    } catch (error) {
+      if (error instanceof ScheduleRequestError && error.status === 409) {
+        setTransition(undefined);
+        setMutationError(
+          "예약 업무가 다른 실행에서 변경되어 요청을 적용하지 않았습니다. 최신 상태를 다시 불러왔습니다.",
+        );
+        await refreshExactSchedule(pending.schedule.scheduleId);
+      } else {
+        setMutationError(messageFromError(error));
+      }
+    } finally {
+      setMutationBusy(false);
+    }
+  }
+
   function showDetailTab(tab: DetailTab) {
     setDetailTab(tab);
     if (tab === "history" && !historyLoaded && !historyLoading) {
@@ -303,6 +531,10 @@ export function AssistantSchedulesPanel({
     (schedule) => schedule.scheduleId === selectedScheduleId,
   );
   const displayedDetail = detail ?? selectedSummary;
+  const creatableProjects = projects.filter((project) =>
+    project.status === "active" &&
+    (project.sensitivity ?? "internal") === "internal"
+  );
 
   return (
     <div
@@ -315,11 +547,29 @@ export function AssistantSchedulesPanel({
           <CalendarClock size={17} />
           <span>
             <strong>Schedules</strong>
-            <small>예약 업무 · 읽기 전용</small>
+            <small>예약 업무 · Host에서 실행</small>
           </span>
         </div>
         <div>
           <button
+            ref={newScheduleButton}
+            className="schedule-new-button"
+            type="button"
+            onClick={() => {
+              deferredEditorFocus.current = undefined;
+              setMutationNotice(undefined);
+              setMutationError(undefined);
+              setEditor({ mode: "create" });
+            }}
+            disabled={creatableProjects.length === 0}
+            title={creatableProjects.length === 0
+              ? "활성 internal 프로젝트가 필요합니다."
+              : undefined}
+          >
+            <Plus size={15} /> 새 예약
+          </button>
+          <button
+            ref={closeButton}
             className="icon-button"
             type="button"
             onClick={refreshList}
@@ -341,10 +591,25 @@ export function AssistantSchedulesPanel({
       <div className="schedule-readonly-note" role="note">
         <ShieldCheck size={14} />
         <span>
-          Host에 이미 저장된 일정과 상태 이력만 표시합니다. 생성·수정·실행 제어는
-          다음 단계에서 안전한 승인 경계와 함께 제공됩니다.
+          새 예약은 항상 일시정지 상태로 저장됩니다. 실행 구성과 다음 시각을
+          확인한 뒤 별도로 활성화하세요.
         </span>
       </div>
+
+      {mutationNotice && (
+        <div className="schedule-mutation-feedback success" role="status">
+          <CheckCircle2 size={15} />
+          <span>{mutationNotice}</span>
+          <button type="button" onClick={() => setMutationNotice(undefined)} aria-label="예약 업무 알림 닫기"><X size={14} /></button>
+        </div>
+      )}
+      {mutationError && !transition && (
+        <div className="schedule-mutation-feedback error" role="alert">
+          <XCircle size={15} />
+          <span>{mutationError}</span>
+          <button type="button" onClick={() => setMutationError(undefined)} aria-label="예약 업무 오류 닫기"><X size={14} /></button>
+        </div>
+      )}
 
       <div className="schedule-toolbar" aria-label="예약 업무 필터">
         <label>
@@ -402,7 +667,7 @@ export function AssistantSchedulesPanel({
             <div className="schedule-empty" role="status">
               <CalendarClock size={25} />
               <strong>표시할 예약 업무가 없습니다</strong>
-              <p>현재 화면은 Host에 이미 존재하는 일정만 읽습니다.</p>
+              <p>새 예약을 만들면 일시정지 상태로 저장되어 검토 후 활성화할 수 있습니다.</p>
             </div>
           )}
           <ul className="schedule-list">
@@ -461,6 +726,7 @@ export function AssistantSchedulesPanel({
             <>
               <header className="schedule-detail-heading">
                 <button
+                  ref={backButton}
                   className="schedule-back"
                   type="button"
                   onClick={returnToList}
@@ -484,6 +750,73 @@ export function AssistantSchedulesPanel({
                 )}</p>
               </header>
 
+              <div className="schedule-action-bar" aria-label="예약 업무 작업">
+                {displayedDetail.state === "paused" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        deferredEditorFocus.current = undefined;
+                        setEditor({
+                          mode: "edit",
+                          schedule: displayedDetail,
+                        });
+                      }}
+                    >
+                      <Pencil size={14} /> 수정
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={displayedDetail.compositionStatus !== "captured"}
+                      aria-describedby={displayedDetail.compositionStatus !== "captured"
+                        ? `${domId}-schedule-activation-reason`
+                        : undefined}
+                      onClick={() => openTransition("activate", displayedDetail)}
+                    >
+                      <Play size={14} /> 활성화
+                    </button>
+                    <button
+                      type="button"
+                      className="schedule-archive-action"
+                      onClick={() => openTransition("archive", displayedDetail)}
+                    >
+                      <Archive size={14} /> 보관
+                    </button>
+                    {displayedDetail.compositionStatus !== "captured" && (
+                      <small id={`${domId}-schedule-activation-reason`}>
+                        실행 구성이 없어 활성화할 수 없습니다. 수정에서 Agent 역할을
+                        선택해도 기존 구성은 조용히 대체되지 않습니다.
+                      </small>
+                    )}
+                  </>
+                )}
+                {displayedDetail.state === "active" && (
+                  <>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => openTransition("pause", displayedDetail)}
+                    >
+                      <Pause size={14} /> 일시정지
+                    </button>
+                    <small>수정과 보관은 일시정지한 뒤 가능합니다.</small>
+                  </>
+                )}
+                {displayedDetail.state === "completed" && (
+                  <button
+                    type="button"
+                    className="schedule-archive-action"
+                    onClick={() => openTransition("archive", displayedDetail)}
+                  >
+                    <Archive size={14} /> 보관
+                  </button>
+                )}
+                {displayedDetail.state === "archived" && (
+                  <small>보관된 일정은 읽기 전용입니다. 복원 기능은 아직 제공하지 않습니다.</small>
+                )}
+              </div>
+
               <div className="schedule-detail-tabs" role="tablist" aria-label="예약 업무 상세 보기">
                 <button
                   ref={overviewTabButton}
@@ -495,7 +828,7 @@ export function AssistantSchedulesPanel({
                   tabIndex={detailTab === "overview" ? 0 : -1}
                   onClick={() => showDetailTab("overview")}
                   onKeyDown={(event) => {
-                    if (event.key === "ArrowRight") {
+                    if (event.key === "ArrowRight" || event.key === "End") {
                       event.preventDefault();
                       showDetailTab("history");
                       historyTabButton.current?.focus();
@@ -514,7 +847,7 @@ export function AssistantSchedulesPanel({
                   tabIndex={detailTab === "history" ? 0 : -1}
                   onClick={() => showDetailTab("history")}
                   onKeyDown={(event) => {
-                    if (event.key === "ArrowLeft") {
+                    if (event.key === "ArrowLeft" || event.key === "Home") {
                       event.preventDefault();
                       showDetailTab("overview");
                       overviewTabButton.current?.focus();
@@ -680,6 +1013,55 @@ export function AssistantSchedulesPanel({
           )}
         </section>
       </div>
+
+      {editor && (
+        <AssistantScheduleEditorDialog
+          mode={editor.mode}
+          schedule={editor.mode === "edit" ? editor.schedule : undefined}
+          projects={editor.mode === "create" ? creatableProjects : projects}
+          threads={threads}
+          activeProjectId={creatableProjects.some((project) =>
+            project.id === activeProjectId
+          ) ? activeProjectId : undefined}
+          appTimeZone={timeZone}
+          onSubmit={submitEditor}
+          onConflict={async () => {
+            if (editor.mode === "edit") {
+              await refreshExactSchedule(editor.schedule.scheduleId, {
+                deferRemovalFocus: true,
+              });
+            } else {
+              refreshList();
+            }
+          }}
+          onClose={() => {
+            setEditor(undefined);
+            const pendingFocus = deferredEditorFocus.current;
+            deferredEditorFocus.current = undefined;
+            if (pendingFocus) {
+              focusAfterScheduleRemoval(pendingFocus.scheduleId);
+            }
+          }}
+        />
+      )}
+
+      {transition && (
+        <AssistantScheduleTransitionDialog
+          kind={transition.kind}
+          schedule={transition.schedule}
+          locale={locale}
+          timeZone={timeZone}
+          busy={mutationBusy}
+          error={mutationError}
+          onConfirm={() => void confirmTransition()}
+          onClose={() => {
+            if (!mutationBusy) {
+              setTransition(undefined);
+              setMutationError(undefined);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -749,19 +1131,32 @@ function formatDateTime(value: string, locale: string, timeZone?: string) {
   }
 }
 
-async function requestJson<T>(url: string): Promise<T> {
+class ScheduleRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ScheduleRequestError";
+  }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    ...init,
     cache: "no-store",
-    headers: { accept: "application/json" },
+    headers: {
+      accept: "application/json",
+      ...(init?.body ? { "content-type": "application/json" } : {}),
+      ...init?.headers,
+    },
   });
   const body = await response.json().catch(() => ({})) as {
     error?: unknown;
   } & Partial<T>;
   if (!response.ok) {
-    throw new Error(
+    throw new ScheduleRequestError(
       typeof body.error === "string"
         ? body.error
         : "예약 업무 요청을 완료하지 못했습니다.",
+      response.status,
     );
   }
   return body as T;

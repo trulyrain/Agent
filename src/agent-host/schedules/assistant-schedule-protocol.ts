@@ -249,6 +249,7 @@ export const assistantScheduleHistoryResultSchema = z.object({
 
 export const assistantScheduleCreateParamsSchema = z.object({
   idempotencyKey: idSchema,
+  operationIntentHash: digestSchema.optional(),
   scheduleId: idSchema,
   displayName: z.string().trim().min(1).max(160),
   projectId: z.string().uuid(),
@@ -264,15 +265,29 @@ export type AssistantScheduleCreateParams = z.input<typeof assistantScheduleCrea
 
 export const assistantScheduleUpdateParamsSchema = z.object({
   idempotencyKey: idSchema,
+  operationIntentHash: digestSchema.optional(),
   scheduleId: idSchema,
   expectedVersion: z.number().int().positive().safe(),
-  displayName: z.string().trim().min(1).max(160),
-  request: assistantScheduleRequestSchema,
+  displayName: z.string().trim().min(1).max(160).optional(),
+  request: assistantScheduleRequestSchema.optional(),
   composition: assistantScheduleCompositionSchema.optional(),
-  trigger: assistantScheduleTriggerSchema,
-  misfirePolicy: z.enum(["skip", "run-once"]),
+  trigger: assistantScheduleTriggerSchema.optional(),
+  misfirePolicy: z.enum(["skip", "run-once"]).optional(),
   timestamp: timestampSchema,
-}).strict();
+}).strict().superRefine((value, context) => {
+  if (
+    value.displayName === undefined &&
+    value.request === undefined &&
+    value.composition === undefined &&
+    value.trigger === undefined &&
+    value.misfirePolicy === undefined
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "A schedule update must change at least one mutable field.",
+    });
+  }
+});
 
 export type AssistantScheduleUpdateParams = z.infer<typeof assistantScheduleUpdateParamsSchema>;
 
@@ -284,6 +299,98 @@ export const assistantScheduleTransitionParamsSchema = z.object({
 }).strict();
 
 export type AssistantScheduleTransitionParams = z.infer<typeof assistantScheduleTransitionParamsSchema>;
+
+/**
+ * Private Web -> Host mutation contracts. The Host owns mutation timestamps;
+ * callers supply only a stable intent digest so a lost response may replay the
+ * original frozen composition even if Registry capture is repeated later.
+ */
+export const assistantScheduleCreateRpcParamsSchema =
+  assistantScheduleCreateParamsSchema.omit({ timestamp: true }).extend({
+    operationIntentHash: digestSchema,
+    threadId: z.string().uuid(),
+  }).strict();
+
+export type AssistantScheduleCreateRpcParams = z.infer<
+  typeof assistantScheduleCreateRpcParamsSchema
+>;
+
+export const assistantScheduleUpdateRpcParamsSchema =
+  z.object({
+    idempotencyKey: idSchema,
+    operationIntentHash: digestSchema,
+    scheduleId: idSchema,
+    expectedVersion: z.number().int().positive().safe(),
+    displayName: z.string().trim().min(1).max(160).optional(),
+    request: assistantScheduleRequestSchema.optional(),
+    composition: assistantScheduleCompositionSchema.optional(),
+    trigger: assistantScheduleTriggerSchema.optional(),
+    misfirePolicy: z.enum(["skip", "run-once"]).optional(),
+  }).strict().superRefine((value, context) => {
+    if (
+      value.displayName === undefined &&
+      value.request === undefined &&
+      value.composition === undefined &&
+      value.trigger === undefined &&
+      value.misfirePolicy === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "A schedule update must change at least one mutable field.",
+      });
+    }
+  });
+
+export type AssistantScheduleUpdateRpcParams = z.infer<
+  typeof assistantScheduleUpdateRpcParamsSchema
+>;
+
+export const assistantScheduleTransitionRpcParamsSchema =
+  assistantScheduleTransitionParamsSchema.omit({ timestamp: true }).strict();
+
+export type AssistantScheduleTransitionRpcParams = z.infer<
+  typeof assistantScheduleTransitionRpcParamsSchema
+>;
+
+export const assistantScheduleMutationResultSchema = z.object({
+  schedule: assistantScheduleReadModelSchema,
+  replayed: z.boolean(),
+}).strict();
+
+export const assistantScheduleReplayParamsSchema = z.discriminatedUnion(
+  "action",
+  [
+    z.object({
+      action: z.literal("created"),
+      idempotencyKey: idSchema,
+      scheduleId: idSchema,
+      operationIntentHash: digestSchema,
+    }).strict(),
+    z.object({
+      action: z.literal("updated"),
+      idempotencyKey: idSchema,
+      scheduleId: idSchema,
+      expectedVersion: z.number().int().positive().safe(),
+      operationIntentHash: digestSchema,
+    }).strict(),
+  ],
+);
+
+export type AssistantScheduleReplayParams = z.infer<
+  typeof assistantScheduleReplayParamsSchema
+>;
+
+export const assistantScheduleReplayResultSchema = z.discriminatedUnion(
+  "found",
+  [
+    z.object({ found: z.literal(false) }).strict(),
+    z.object({
+      found: z.literal(true),
+      schedule: assistantScheduleReadModelSchema,
+      replayed: z.literal(true),
+    }).strict(),
+  ],
+);
 
 export const assistantScheduleDispatchParamsSchema = assistantScheduleTransitionParamsSchema.extend({
   scheduledFor: timestampSchema,
@@ -327,8 +434,19 @@ export const ASSISTANT_SCHEDULE_EXECUTION_CONSUMER_ID =
   "ari-web-scheduled-work-v1" as const;
 export const ASSISTANT_SCHEDULE_REQUEST_ENDPOINT =
   "/internal/assistant-schedule/request" as const;
+export const ASSISTANT_SCHEDULE_REQUEST_STAGE_ENDPOINT =
+  "/internal/assistant-schedule/request-stage" as const;
 export const ASSISTANT_SCHEDULE_REQUEST_CONTENT_TYPE =
   "application/vnd.ari.assistant-schedule-request+utf8" as const;
+export const ASSISTANT_SCHEDULE_REQUEST_MAX_BYTES = 1_048_576 as const;
+
+export const assistantScheduleRequestStageResultSchema = z.object({
+  request: assistantScheduleRequestSchema,
+}).strict();
+
+export type AssistantScheduleRequestStageResult = z.infer<
+  typeof assistantScheduleRequestStageResultSchema
+>;
 
 export const assistantScheduleExecutionJobSchema = z.object({
   schemaVersion: z.literal(1),
