@@ -281,6 +281,21 @@ import {
   type AssistantScheduleUpdateRpcParams,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
 import {
+  assistantScheduleScopeAbortRpcParamsSchema,
+  assistantScheduleScopeCommitRpcParamsSchema,
+  assistantScheduleScopeMutationResultSchema,
+  assistantScheduleScopePendingParamsSchema,
+  assistantScheduleScopePendingResultSchema,
+  assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeStatusParamsSchema,
+  assistantScheduleScopeStatusResultSchema,
+  type AssistantScheduleScopeAbortRpcParams,
+  type AssistantScheduleScopeCommitRpcParams,
+  type AssistantScheduleScopePendingParams,
+  type AssistantScheduleScopePrepareRpcParams,
+  type AssistantScheduleScopeStatusParams,
+} from "@/agent-host/schedules/assistant-schedule-scope-protocol";
+import {
   assistantNotificationDeliveryAckParamsSchema,
   assistantNotificationDeliveryAckResultSchema,
   assistantNotificationDeliveryClaimParamsSchema,
@@ -911,6 +926,83 @@ export class AgentHostClient {
         input,
         input.idempotencyKey,
       ),
+    );
+  }
+
+  async prepareAssistantScheduleScope(
+    params: AssistantScheduleScopePrepareRpcParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopePrepareRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.prepare",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async commitAssistantScheduleScope(
+    params: AssistantScheduleScopeCommitRpcParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeCommitRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.commit",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async abortAssistantScheduleScope(
+    params: AssistantScheduleScopeAbortRpcParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeAbortRpcParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeMutationResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.abort",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async getAssistantScheduleScopeStatus(
+    params: AssistantScheduleScopeStatusParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeStatusParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeStatusResultSchema,
+      await this.rpc<unknown>("assistant.schedule.scope.status", input),
+    );
+  }
+
+  async listPendingAssistantScheduleScopes(
+    params: AssistantScheduleScopePendingParams = {},
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopePendingParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopePendingResultSchema,
+      await this.rpc<unknown>("assistant.schedule.scope.pending", input),
     );
   }
 

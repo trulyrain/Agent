@@ -6,6 +6,7 @@ import {
   AgentHostConflictError,
   AgentHostError,
   AgentHostIntegrityError,
+  AgentHostScheduleScopeConflictError,
 } from "../errors";
 import {
   assistantScheduleCreateParamsSchema,
@@ -222,6 +223,9 @@ export class AssistantScheduleJournal {
       mode: "work",
       request: input.request,
       ...(input.composition ? { composition: input.composition } : {}),
+      ...(input.scopeCommitment
+        ? { scopeCommitment: input.scopeCommitment }
+        : {}),
       trigger: input.trigger,
       state: "paused",
       misfirePolicy: input.misfirePolicy,
@@ -236,6 +240,7 @@ export class AssistantScheduleJournal {
       action: "created",
       eventPayload: {},
       commandPayload: scheduleCreateCommandPayload(input),
+      requireOpenScope: true,
     });
   }
 
@@ -260,6 +265,11 @@ export class AssistantScheduleJournal {
             : current.composition
               ? { composition: current.composition }
               : {}),
+          ...(input.scopeCommitment
+            ? { scopeCommitment: input.scopeCommitment }
+            : current.scopeCommitment
+              ? { scopeCommitment: current.scopeCommitment }
+              : {}),
           trigger: input.trigger ?? current.trigger,
           misfirePolicy: input.misfirePolicy ?? current.misfirePolicy,
           updatedAt: input.timestamp,
@@ -272,6 +282,7 @@ export class AssistantScheduleJournal {
       action: "updated",
       eventPayload: {},
       commandPayload: scheduleUpdateCommandPayload(input),
+      requireOpenScope: true,
     });
   }
 
@@ -299,6 +310,11 @@ export class AssistantScheduleJournal {
           ...current,
           version: current.version + 1,
           state: "active",
+          ...(input.scopeCommitment
+            ? { scopeCommitment: input.scopeCommitment }
+            : current.scopeCommitment
+              ? { scopeCommitment: current.scopeCommitment }
+              : {}),
           nextRunAt,
           updatedAt: input.timestamp,
         })
@@ -310,6 +326,7 @@ export class AssistantScheduleJournal {
       action: "activated",
       eventPayload: nextRunAt ? { nextRunAt } : {},
       commandPayload: transitionCommandPayload("activated", input),
+      requireOpenScope: true,
     });
   }
 
@@ -398,21 +415,33 @@ export class AssistantScheduleJournal {
         expectedVersion: input.expectedVersion,
         scheduledFor: input.scheduledFor,
       },
+      requireOpenScope: true,
     });
   }
 
   dispatchDue(raw: AssistantScheduleDueDispatchParams) {
     const input = assistantScheduleDueDispatchParamsSchema.parse(raw);
     const nowMs = Date.parse(input.now);
-    const due = this.list()
-      .filter((schedule) =>
-        schedule.state === "active" &&
-        schedule.nextRunAt !== undefined &&
-        Date.parse(schedule.nextRunAt) <= nowMs)
-      .sort((left, right) =>
-        left.nextRunAt!.localeCompare(right.nextRunAt!) ||
-        left.scheduleId.localeCompare(right.scheduleId))
-      .slice(0, input.limit);
+    const due = this.database.listDueAssistantScheduleAggregateStates({
+      now: input.now,
+      limit: input.limit,
+    }).map((aggregate) => {
+      const parsed = assistantScheduleSchema.safeParse(aggregate.payload);
+      if (
+        !parsed.success ||
+        parsed.data.scheduleId !== aggregate.aggregateId ||
+        parsed.data.version !== aggregate.version ||
+        parsed.data.state !== aggregate.state ||
+        parsed.data.state !== "active" ||
+        !parsed.data.nextRunAt ||
+        Date.parse(parsed.data.nextRunAt) > nowMs
+      ) {
+        throw new AgentHostIntegrityError(
+          "A due assistant Schedule aggregate is invalid.",
+        );
+      }
+      return parsed.data;
+    });
 
     return due.map((schedule) => this.dispatchDueSchedule(schedule, {
       ...input,
@@ -477,42 +506,106 @@ export class AssistantScheduleJournal {
       schedule,
       ...(job ? { jobId, job } : {}),
     };
-    const result = this.database.transitionStateWithQueueJob({
-      schedulerLeaseName: input.schedulerLeaseName,
-      ownerId: input.ownerId,
-      schedulerEpoch: input.schedulerEpoch,
-      nowMs: input.nowMs,
-      transition: {
-        aggregateType: TYPE,
-        aggregateId: current.scheduleId,
-        expectedVersion: current.version,
-        nextState: schedule.state,
-        statePayload: schedule,
-        eventType: `assistant.schedule.${action}`,
-        eventPayload: {
-          scheduledFor,
-          nextRunAt: nextRunAt ?? "none",
-          ...(job ? { jobId } : {}),
+    let result;
+    try {
+      result = this.database.transitionAssistantScheduleStateWithQueueJob({
+        schedulerLeaseName: input.schedulerLeaseName,
+        ownerId: input.ownerId,
+        schedulerEpoch: input.schedulerEpoch,
+        nowMs: input.nowMs,
+        transition: {
+          aggregateType: TYPE,
+          aggregateId: current.scheduleId,
+          expectedVersion: current.version,
+          nextState: schedule.state,
+          statePayload: schedule,
+          eventType: `assistant.schedule.${action}`,
+          eventPayload: {
+            scheduledFor,
+            nextRunAt: nextRunAt ?? "none",
+            ...(job ? { jobId } : {}),
+          },
+          idempotencyKey: `schedule:due:${sha256(`${current.scheduleId}\0${scheduledFor}`).slice(0, 32)}`,
+          commandPayload,
         },
-        idempotencyKey: `schedule:due:${sha256(`${current.scheduleId}\0${scheduledFor}`).slice(0, 32)}`,
-        commandPayload,
-      },
-      ...(job
-        ? {
-            queueJob: {
-              jobId,
-              jobType: "assistant.schedule.dispatch",
-              payload: job,
-              recoveryPolicy: "retry" as const,
-              availableAtMs: input.nowMs,
-            },
-          }
-        : {}),
-    });
+        ...(job
+          ? {
+              queueJob: {
+                jobId,
+                jobType: "assistant.schedule.dispatch",
+                payload: job,
+                recoveryPolicy: "retry" as const,
+                availableAtMs: input.nowMs,
+              },
+            }
+          : {}),
+      }, scheduleScopeAssertion(current));
+    } catch (error) {
+      if (error instanceof AgentHostScheduleScopeConflictError) {
+        return this.recordScopeBlocked(current, input, scheduledFor);
+      }
+      throw error;
+    }
     return {
       schedule: this.get(current.scheduleId)!,
       outcome: skipOutcome ?? "dispatched" as const,
       ...(result.job ? { job: result.job } : {}),
+      replayed: result.transition.replayed,
+    };
+  }
+
+  private recordScopeBlocked(
+    current: AssistantSchedule,
+    input: ReturnType<typeof assistantScheduleDueDispatchParamsSchema.parse> & {
+      nowMs: number;
+    },
+    scheduledFor: string,
+  ) {
+    const blocked = assistantScheduleSchema.parse({
+      ...current,
+      version: current.version + 1,
+      state: "paused",
+      nextRunAt: undefined,
+      lastEvaluatedFor: scheduledFor,
+      lastOutcome: "scope-blocked",
+      updatedAt: input.now,
+    });
+    const schedule = assistantScheduleSchema.parse(
+      JSON.parse(JSON.stringify(blocked)),
+    );
+    const result = this.database
+      .transitionAssistantScheduleScopeBlockedState({
+        schedulerLeaseName: input.schedulerLeaseName,
+        ownerId: input.ownerId,
+        schedulerEpoch: input.schedulerEpoch,
+        nowMs: input.nowMs,
+        transition: {
+          aggregateType: TYPE,
+          aggregateId: current.scheduleId,
+          expectedVersion: current.version,
+          nextState: "paused",
+          statePayload: schedule,
+          eventType: "assistant.schedule.scope-blocked",
+          eventPayload: {
+            scheduledFor,
+            nextRunAt: "none",
+          },
+          idempotencyKey: `schedule:due-scope-blocked:${sha256(
+            `${current.scheduleId}\0${scheduledFor}`,
+          ).slice(0, 32)}`,
+          commandPayload: {
+            action: "scope-blocked",
+            scheduleId: current.scheduleId,
+            expectedVersion: current.version,
+            scheduledFor,
+          },
+          resultPayload: schedule,
+        },
+      });
+    return {
+      schedule: assistantScheduleSchema.parse(result.transition.resultPayload),
+      outcome: "scope-blocked" as const,
+      job: undefined,
       replayed: result.transition.replayed,
     };
   }
@@ -538,11 +631,12 @@ export class AssistantScheduleJournal {
     action: string;
     eventPayload: Record<string, string>;
     commandPayload: Record<string, unknown>;
+    requireOpenScope?: boolean;
   }) {
     const snapshot = assistantScheduleSchema.parse(
       JSON.parse(JSON.stringify(input.schedule)),
     );
-    const result = this.database.transitionState({
+    const transition = {
       aggregateType: TYPE,
       aggregateId: input.schedule.scheduleId,
       expectedVersion: input.expectedVersion,
@@ -553,7 +647,13 @@ export class AssistantScheduleJournal {
       idempotencyKey: input.idempotencyKey,
       commandPayload: input.commandPayload,
       resultPayload: snapshot,
-    });
+    };
+    const result = input.requireOpenScope
+      ? this.database.transitionAssistantScheduleState(
+          transition,
+          scheduleScopeAssertion(snapshot),
+        )
+      : this.database.transitionAssistantScheduleReleaseState(transition);
     return {
       schedule: assistantScheduleSchema.parse(result.resultPayload),
       replayed: result.replayed,
@@ -577,6 +677,7 @@ function scheduleCreateCommandPayload(input: AssistantScheduleCreateParams) {
     displayName: input.displayName,
     request: input.request,
     composition: input.composition ?? "none",
+    scopeCommitment: input.scopeCommitment ?? "legacy",
     trigger: input.trigger,
     misfirePolicy: input.misfirePolicy,
   };
@@ -598,6 +699,7 @@ function scheduleUpdateCommandPayload(input: AssistantScheduleUpdateParams) {
     displayName: input.displayName ?? "preserve",
     request: input.request ?? "preserve",
     composition: input.composition ?? "preserve",
+    scopeCommitment: input.scopeCommitment ?? "preserve",
     trigger: input.trigger ?? "preserve",
     misfirePolicy: input.misfirePolicy ?? "preserve",
   };
@@ -625,6 +727,16 @@ function transitionCommandPayload(
   };
 }
 
+function scheduleScopeAssertion(schedule: AssistantSchedule) {
+  return {
+    projectId: schedule.projectId,
+    ...(schedule.threadId ? { threadId: schedule.threadId } : {}),
+    ...(schedule.scopeCommitment
+      ? { commitment: schedule.scopeCommitment }
+      : {}),
+  };
+}
+
 function scheduleReplayCommandPayload(input: AssistantScheduleReplayParams) {
   return input.action === "created"
     ? {
@@ -632,12 +744,18 @@ function scheduleReplayCommandPayload(input: AssistantScheduleReplayParams) {
         scheduleId: input.scheduleId,
         operationIntentHash: input.operationIntentHash,
       }
-    : {
+    : input.action === "updated"
+      ? {
         action: "updated",
         scheduleId: input.scheduleId,
         expectedVersion: input.expectedVersion,
         operationIntentHash: input.operationIntentHash,
-      };
+      }
+      : {
+          action: "activated",
+          scheduleId: input.scheduleId,
+          expectedVersion: input.expectedVersion,
+        };
 }
 
 function scheduleStateConflict() {
@@ -734,6 +852,7 @@ function safeScheduleHistoryPayload(
         return dispatchedHistoryPayloadSchema.safeParse(payload);
       case "misfire-skipped":
       case "overlap-skipped":
+      case "scope-blocked":
         return skippedHistoryPayloadSchema.safeParse(payload);
     }
   })();

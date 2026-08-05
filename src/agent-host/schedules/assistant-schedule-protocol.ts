@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { assistantScheduleScopeCommitmentSchema } from "./assistant-schedule-scope-protocol";
+
 const idSchema = z.string().trim().min(2).max(160).regex(/^[a-z0-9][a-z0-9._:-]*$/u);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const timestampSchema = z.string().datetime();
@@ -97,6 +99,7 @@ export const assistantScheduleSchema = z.object({
   mode: z.literal("work"),
   request: assistantScheduleRequestSchema,
   composition: assistantScheduleCompositionSchema.optional(),
+  scopeCommitment: assistantScheduleScopeCommitmentSchema.optional(),
   trigger: assistantScheduleTriggerSchema,
   state: z.enum(["paused", "active", "completed", "archived"]),
   misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
@@ -105,7 +108,12 @@ export const assistantScheduleSchema = z.object({
   lastScheduledFor: timestampSchema.optional(),
   lastDispatchedAt: timestampSchema.optional(),
   lastEvaluatedFor: timestampSchema.optional(),
-  lastOutcome: z.enum(["dispatched", "misfire-skipped", "overlap-skipped"]).optional(),
+  lastOutcome: z.enum([
+    "dispatched",
+    "misfire-skipped",
+    "overlap-skipped",
+    "scope-blocked",
+  ]).optional(),
   lastJobId: idSchema.optional(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
@@ -148,6 +156,7 @@ export const assistantScheduleReadModelSchema = z.object({
     "dispatched",
     "misfire-skipped",
     "overlap-skipped",
+    "scope-blocked",
   ]).optional(),
   compositionStatus: z.enum(["captured", "missing"]),
   createdAt: timestampSchema,
@@ -220,6 +229,7 @@ export const assistantScheduleHistoryActionSchema = z.enum([
   "dispatched",
   "misfire-skipped",
   "overlap-skipped",
+  "scope-blocked",
 ]);
 
 export const assistantScheduleHistoryEntrySchema = z.object({
@@ -256,6 +266,7 @@ export const assistantScheduleCreateParamsSchema = z.object({
   threadId: z.string().uuid().optional(),
   request: assistantScheduleRequestSchema,
   composition: assistantScheduleCompositionSchema.optional(),
+  scopeCommitment: assistantScheduleScopeCommitmentSchema.optional(),
   trigger: assistantScheduleTriggerSchema,
   misfirePolicy: z.enum(["skip", "run-once"]).default("skip"),
   timestamp: timestampSchema,
@@ -271,6 +282,7 @@ export const assistantScheduleUpdateParamsSchema = z.object({
   displayName: z.string().trim().min(1).max(160).optional(),
   request: assistantScheduleRequestSchema.optional(),
   composition: assistantScheduleCompositionSchema.optional(),
+  scopeCommitment: assistantScheduleScopeCommitmentSchema.optional(),
   trigger: assistantScheduleTriggerSchema.optional(),
   misfirePolicy: z.enum(["skip", "run-once"]).optional(),
   timestamp: timestampSchema,
@@ -279,6 +291,7 @@ export const assistantScheduleUpdateParamsSchema = z.object({
     value.displayName === undefined &&
     value.request === undefined &&
     value.composition === undefined &&
+    value.scopeCommitment === undefined &&
     value.trigger === undefined &&
     value.misfirePolicy === undefined
   ) {
@@ -295,6 +308,7 @@ export const assistantScheduleTransitionParamsSchema = z.object({
   idempotencyKey: idSchema,
   scheduleId: idSchema,
   expectedVersion: z.number().int().positive().safe(),
+  scopeCommitment: assistantScheduleScopeCommitmentSchema.optional(),
   timestamp: timestampSchema,
 }).strict();
 
@@ -325,6 +339,7 @@ export const assistantScheduleUpdateRpcParamsSchema =
     displayName: z.string().trim().min(1).max(160).optional(),
     request: assistantScheduleRequestSchema.optional(),
     composition: assistantScheduleCompositionSchema.optional(),
+    scopeCommitment: assistantScheduleScopeCommitmentSchema.optional(),
     trigger: assistantScheduleTriggerSchema.optional(),
     misfirePolicy: z.enum(["skip", "run-once"]).optional(),
     requestStageId: idSchema.optional(),
@@ -333,6 +348,7 @@ export const assistantScheduleUpdateRpcParamsSchema =
       value.displayName === undefined &&
       value.request === undefined &&
       value.composition === undefined &&
+      value.scopeCommitment === undefined &&
       value.trigger === undefined &&
       value.misfirePolicy === undefined
     ) {
@@ -380,6 +396,12 @@ export const assistantScheduleReplayParamsSchema = z.discriminatedUnion(
       scheduleId: idSchema,
       expectedVersion: z.number().int().positive().safe(),
       operationIntentHash: digestSchema,
+    }).strict(),
+    z.object({
+      action: z.literal("activated"),
+      idempotencyKey: idSchema,
+      scheduleId: idSchema,
+      expectedVersion: z.number().int().positive().safe(),
     }).strict(),
   ],
 );

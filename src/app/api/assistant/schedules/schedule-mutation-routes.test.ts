@@ -11,7 +11,10 @@ const host = vi.hoisted(() => ({
   getAssistantSchedule: vi.fn(),
 }));
 const runtime = vi.hoisted(() => ({ initialize: vi.fn() }));
-const composition = vi.hoisted(() => ({ capture: vi.fn() }));
+const binding = vi.hoisted(() => ({
+  captureCombined: vi.fn(),
+  captureScope: vi.fn(),
+}));
 
 vi.mock("@/server/agent-host/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/server/agent-host/client")>(),
@@ -24,7 +27,8 @@ vi.mock("@/server/assistant-schedules/mutations", async (importOriginal) => ({
   ...await importOriginal<
     typeof import("@/server/assistant-schedules/mutations")
   >(),
-  captureAssistantScheduleComposition: composition.capture,
+  captureAssistantScheduleCompositionAndScope: binding.captureCombined,
+  captureAssistantScheduleScopeCommitment: binding.captureScope,
 }));
 
 import { StoreConflictError } from "@/server/store";
@@ -44,7 +48,11 @@ const instruction = "공식 자료를 조사하고 검증된 보고서를 작성
 describe("AC-10F-S2 assistant Schedule mutation routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    composition.capture.mockResolvedValue(frozenComposition());
+    binding.captureCombined.mockResolvedValue({
+      composition: frozenComposition(),
+      scopeCommitment: frozenScopeCommitment(),
+    });
+    binding.captureScope.mockResolvedValue(frozenScopeCommitment());
     host.stageAssistantScheduleRequest.mockImplementation(
       async (bytes: Uint8Array) => ({
         request: {
@@ -93,7 +101,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     ));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(composition.capture).toHaveBeenCalledWith({
+    expect(binding.captureCombined).toHaveBeenCalledWith({
       operationId,
       projectId,
       threadId,
@@ -114,6 +122,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
         request: expect.objectContaining({ byteCount: expect.any(Number) }),
         requestStageId: "11111111-1111-4111-8111-111111111111",
         composition: frozenComposition(),
+        scopeCommitment: frozenScopeCommitment(),
       }),
     );
     const rpc = JSON.stringify(host.createAssistantSchedule.mock.calls[0]![0]);
@@ -154,7 +163,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
       operationIntentHash: firstCreate.operationIntentHash,
     });
     expect(host.createAssistantSchedule).toHaveBeenCalledOnce();
-    expect(composition.capture).toHaveBeenCalledOnce();
+    expect(binding.captureCombined).toHaveBeenCalledOnce();
     expect(host.stageAssistantScheduleRequest).toHaveBeenCalledOnce();
     expect(await replayed.json()).toMatchObject({
       replayed: true,
@@ -188,7 +197,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
       schedule: { version: 2, state: "active" },
     });
     expect(host.replayAssistantScheduleMutation).toHaveBeenCalledTimes(2);
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
     expect(host.createAssistantSchedule).not.toHaveBeenCalled();
   });
@@ -205,7 +214,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     ), context());
     expect(response.status).toBe(200);
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.updateAssistantSchedule).toHaveBeenCalledWith(expect.objectContaining({
       idempotencyKey: `assistant-schedule-update:web:${operationId}`,
       operationIntentHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
@@ -232,7 +241,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
       },
     ), context());
     expect(response.status).toBe(200);
-    expect(composition.capture).toHaveBeenCalledWith({
+    expect(binding.captureCombined).toHaveBeenCalledWith({
       operationId,
       projectId,
       threadId,
@@ -243,6 +252,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
         request: expect.objectContaining({ blobRef: expect.any(String) }),
         requestStageId: "11111111-1111-4111-8111-111111111111",
         composition: frozenComposition(),
+        scopeCommitment: frozenScopeCommitment(),
       }),
     );
     expect(JSON.stringify(host.updateAssistantSchedule.mock.calls[0]![0]))
@@ -275,7 +285,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
       replayed: true,
       schedule: { version: 4, state: "archived" },
     });
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
     expect(host.updateAssistantSchedule).not.toHaveBeenCalled();
 
@@ -331,7 +341,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
       schedule: { version: 3, state: "active" },
     });
     expect(host.replayAssistantScheduleMutation).toHaveBeenCalledTimes(2);
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
     expect(host.updateAssistantSchedule).not.toHaveBeenCalled();
   });
@@ -354,8 +364,43 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
         idempotencyKey: `assistant-schedule-${action}:web:${operationId}`,
         scheduleId,
         expectedVersion: 1,
+        ...(action === "activate"
+          ? { scopeCommitment: frozenScopeCommitment() }
+          : {}),
       });
     }
+  });
+
+  it("replays activate before reading the current Schedule or recapturing scope", async () => {
+    host.replayAssistantScheduleMutation.mockResolvedValueOnce({
+      found: true,
+      schedule: schedule({ version: 2, state: "active" }),
+      replayed: true,
+    });
+    host.getAssistantSchedule.mockResolvedValueOnce({
+      schedule: schedule({ version: 4, state: "archived" }),
+    });
+
+    const response = await activateSchedule(jsonRequest(
+      `/api/assistant/schedules/${scheduleId}/activate`,
+      "POST",
+      { operationId, expectedVersion: 1 },
+    ), context());
+
+    expect(response.status).toBe(200);
+    expect(host.replayAssistantScheduleMutation).toHaveBeenCalledWith({
+      action: "activated",
+      idempotencyKey: `assistant-schedule-activate:web:${operationId}`,
+      scheduleId,
+      expectedVersion: 1,
+    });
+    expect(binding.captureScope).not.toHaveBeenCalled();
+    expect(host.activateAssistantSchedule).not.toHaveBeenCalled();
+    expect(host.getAssistantSchedule).toHaveBeenCalledOnce();
+    expect(await response.json()).toMatchObject({
+      replayed: true,
+      schedule: { version: 4, state: "archived" },
+    });
   });
 
   it("returns the authoritative current aggregate after a lost-response replay", async () => {
@@ -394,7 +439,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     expect(response.status).toBe(409);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(runtime.initialize).not.toHaveBeenCalled();
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
     expect(host.createAssistantSchedule).not.toHaveBeenCalled();
   });
@@ -426,7 +471,7 @@ describe("AC-10F-S2 assistant Schedule mutation routes", () => {
     ));
     expect(response.status).toBe(400);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(composition.capture).not.toHaveBeenCalled();
+    expect(binding.captureCombined).not.toHaveBeenCalled();
     expect(host.stageAssistantScheduleRequest).not.toHaveBeenCalled();
   });
 
@@ -567,5 +612,19 @@ function frozenComposition() {
     routingPolicy: "balanced" as const,
     assignments: [],
     capturedAt: "2026-08-05T00:00:00.000Z",
+  };
+}
+
+function frozenScopeCommitment() {
+  return {
+    project: {
+      version: 0,
+      eligibilityHash: "c".repeat(64),
+    },
+    thread: {
+      version: 0,
+      eligibilityHash: "d".repeat(64),
+      projectId,
+    },
   };
 }

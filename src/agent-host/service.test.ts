@@ -367,6 +367,14 @@ describe("AgentHostService scheduler lease-loss containment", () => {
       projectId: "11111111-1111-4111-8111-111111111111",
       threadId: "33333333-3333-4333-8333-333333333333",
       request,
+      scopeCommitment: {
+        project: { version: 0, eligibilityHash: "e".repeat(64) },
+        thread: {
+          version: 0,
+          eligibilityHash: "f".repeat(64),
+          projectId: "11111111-1111-4111-8111-111111111111",
+        },
+      },
       composition: {
         ...compositionCore,
         policySnapshotHash:

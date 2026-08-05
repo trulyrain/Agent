@@ -18,6 +18,10 @@ import { AssistantScheduleJournal } from "./assistant-schedule-journal";
 import { AssistantScheduleRequestStore } from "./assistant-schedule-request-store";
 
 const directories: string[] = [];
+const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const PROJECT_SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "e".repeat(64) },
+};
 
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })));
@@ -52,8 +56,9 @@ describe("AC-10B/AC-10G assistant schedule request store", () => {
       idempotencyKey: "schedule:create:blob-bound",
       scheduleId: "schedule:blob-bound",
       displayName: "Blob-bound schedule",
-      projectId: "11111111-1111-4111-8111-111111111111",
+      projectId: PROJECT_ID,
       request: receipt,
+      scopeCommitment: PROJECT_SCOPE_COMMITMENT,
       trigger: { kind: "once", at: "2026-08-05T00:00:00.000Z" },
       timestamp: "2026-08-04T00:00:00.000Z",
     });
@@ -388,8 +393,9 @@ describe("AC-10B/AC-10G assistant schedule request store", () => {
       idempotencyKey: "schedule:create:gc-reference",
       scheduleId: "schedule:gc-reference",
       displayName: "GC reference",
-      projectId: "11111111-1111-4111-8111-111111111111",
+      projectId: PROJECT_ID,
       request: aggregateRequest,
+      scopeCommitment: PROJECT_SCOPE_COMMITMENT,
       trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
       timestamp: "2026-08-05T00:00:00.000Z",
     });

@@ -92,6 +92,13 @@ import {
   assistantScheduleExecutionRenewParamsSchema,
 } from "./schedules/assistant-schedule-protocol";
 import {
+  assistantScheduleScopeAbortRpcParamsSchema,
+  assistantScheduleScopeCommitRpcParamsSchema,
+  assistantScheduleScopePendingParamsSchema,
+  assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeStatusParamsSchema,
+} from "./schedules/assistant-schedule-scope-protocol";
+import {
   assistantNotificationDeliveryAckParamsSchema,
   assistantNotificationDeliveryClaimParamsSchema,
   assistantNotificationDeliveryDeferParamsSchema,
@@ -1254,6 +1261,11 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.pause",
   "assistant.schedule.archive",
   "assistant.schedule.replay",
+  "assistant.schedule.scope.prepare",
+  "assistant.schedule.scope.commit",
+  "assistant.schedule.scope.abort",
+  "assistant.schedule.scope.status",
+  "assistant.schedule.scope.pending",
   "assistant.schedule.execution.claim",
   "assistant.schedule.execution.renew",
   "assistant.schedule.execution.ack",
@@ -1546,6 +1558,16 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantScheduleTransitionRpcParamsSchema;
     case "assistant.schedule.replay":
       return assistantScheduleReplayParamsSchema;
+    case "assistant.schedule.scope.prepare":
+      return assistantScheduleScopePrepareRpcParamsSchema;
+    case "assistant.schedule.scope.commit":
+      return assistantScheduleScopeCommitRpcParamsSchema;
+    case "assistant.schedule.scope.abort":
+      return assistantScheduleScopeAbortRpcParamsSchema;
+    case "assistant.schedule.scope.status":
+      return assistantScheduleScopeStatusParamsSchema;
+    case "assistant.schedule.scope.pending":
+      return assistantScheduleScopePendingParamsSchema;
     case "assistant.schedule.execution.claim":
       return assistantScheduleExecutionClaimParamsSchema;
     case "assistant.schedule.execution.renew":
@@ -1694,7 +1716,10 @@ function scheduleMutationMethod(method: RpcMethod): boolean {
     method === "assistant.schedule.activate" ||
     method === "assistant.schedule.pause" ||
     method === "assistant.schedule.archive" ||
-    method === "assistant.schedule.replay";
+    method === "assistant.schedule.replay" ||
+    method === "assistant.schedule.scope.prepare" ||
+    method === "assistant.schedule.scope.commit" ||
+    method === "assistant.schedule.scope.abort";
 }
 
 function terminalMutationMethod(method: RpcMethod): boolean {

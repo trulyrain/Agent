@@ -25,9 +25,18 @@ import {
 } from "../offline-maintenance-lock";
 import { canonicalJson, payloadHash, sha256 } from "./canonical";
 import {
+  assistantScheduleSchema,
+} from "./schedules/assistant-schedule-protocol";
+import {
+  assistantScheduleScopeAggregateId,
+  assistantScheduleScopeSchema,
+  type AssistantScheduleScopeCommitment,
+} from "./schedules/assistant-schedule-scope-protocol";
+import {
   AgentHostConflictError,
   AgentHostError,
   AgentHostIntegrityError,
+  AgentHostScheduleScopeConflictError,
 } from "./errors";
 import {
   AGENT_HOST_SCHEMA_VERSION,
@@ -986,6 +995,21 @@ export interface FencedStateTransitionResult {
   job?: QueueJobRecord;
 }
 
+export interface AssistantScheduleScopeAssertion {
+  projectId: string;
+  threadId?: string;
+  commitment?: AssistantScheduleScopeCommitment;
+}
+
+export interface AssistantScheduleScopePrepareGuard {
+  scopeKind: "project" | "thread";
+  scopeId: string;
+  operationId: string;
+  sourceProjectId?: string;
+  targetProjectId?: string;
+  allowDependencies?: boolean;
+}
+
 export interface FencedStateTransitionAndClaimCompletionInput {
   schedulerLeaseName: string;
   ownerId: string;
@@ -1721,12 +1745,12 @@ export class AgentHostDatabase {
     return this.database.transaction(() => {
       const existing = this.database
         .prepare(
-          `SELECT payload_hash, state, result_json
+          `SELECT method, payload_hash, state, result_json
            FROM durable_commands WHERE idempotency_key = ?`,
         )
-        .get(commandKey) as CommandRow | undefined;
+        .get(commandKey) as (CommandRow & { method: string }) | undefined;
       if (existing) {
-        if (existing.payload_hash !== hash) {
+        if (existing.method !== method || existing.payload_hash !== hash) {
           throw new AgentHostConflictError(
             "The idempotency key was already used with a different payload.",
           );
@@ -4602,6 +4626,67 @@ export class AgentHostDatabase {
     return this.transitionStateInternal(input, false);
   }
 
+  transitionAssistantScheduleState(
+    input: StateTransitionInput,
+    scope: AssistantScheduleScopeAssertion,
+  ): StateTransitionResult {
+    return this.transitionStateInternal(
+      input,
+      false,
+      false,
+      true,
+      () => this.assertAssistantScheduleScopeOpen(scope),
+    );
+  }
+
+  transitionAssistantScheduleReleaseState(
+    input: StateTransitionInput,
+  ): StateTransitionResult {
+    const replay = this.replayCompletedStateTransition(
+      input.idempotencyKey,
+      input.commandPayload,
+    );
+    if (replay) return replay;
+    const release = input.eventType === "assistant.schedule.paused" &&
+        input.nextState === "paused"
+      ? "pause" as const
+      : input.eventType === "assistant.schedule.archived" &&
+          input.nextState === "archived"
+        ? "archive" as const
+        : undefined;
+    if (release) {
+      return this.transitionStateInternal(
+        input,
+        false,
+        false,
+        true,
+        () => this.assertAssistantScheduleReleaseTransition(input, release),
+      );
+    }
+    throw new AgentHostConflictError(
+      "The assistant schedule changed or is not in the required state.",
+    );
+  }
+
+  transitionAssistantScheduleScopeState(
+    input: StateTransitionInput,
+  ): StateTransitionResult {
+    return this.transitionStateInternal(input, false, true, false);
+  }
+
+  prepareAssistantScheduleScopeState(
+    input: StateTransitionInput,
+    guard: AssistantScheduleScopePrepareGuard,
+  ): StateTransitionResult {
+    return this.transitionStateInternal(
+      input,
+      false,
+      true,
+      false,
+      () => this.assertAssistantScheduleScopePrepareAllowed(guard),
+    );
+  }
+
   /**
    * Read-only exact replay probe for an already completed state transition.
    * A miss never allocates a durable command or changes aggregate/outbox state.
@@ -4648,6 +4733,9 @@ export class AgentHostDatabase {
   private transitionStateInternal(
     input: StateTransitionInput,
     assistantNotificationScope: boolean,
+    assistantScheduleScope = false,
+    assistantScheduleAggregate = false,
+    beforeTransition?: () => void,
   ): StateTransitionResult {
     assertRuntimeIdempotencyKey(input.idempotencyKey);
     if (
@@ -4673,17 +4761,44 @@ export class AgentHostDatabase {
         "The assistant notification aggregate and event namespace is reserved.",
       );
     }
+    const scheduleScopeAggregate =
+      input.aggregateType === "assistant-schedule-scope";
+    const scheduleScopeEvent = input.eventType.startsWith(
+      "assistant.schedule.scope.",
+    );
+    if (
+      assistantScheduleScope
+        ? !scheduleScopeAggregate || !scheduleScopeEvent
+        : scheduleScopeAggregate || scheduleScopeEvent
+    ) {
+      throw new AgentHostConflictError(
+        "The assistant Schedule scope aggregate and event namespace is reserved.",
+      );
+    }
+    const scheduleAggregate = input.aggregateType === "assistant-schedule";
+    const scheduleEvent =
+      input.eventType.startsWith("assistant.schedule.") &&
+      !scheduleScopeEvent;
+    if (
+      assistantScheduleAggregate
+        ? !scheduleAggregate || !scheduleEvent
+        : scheduleAggregate || scheduleEvent
+    ) {
+      throw new AgentHostConflictError(
+        "The assistant Schedule aggregate and event namespace is reserved.",
+      );
+    }
     const method = "state.transition";
     const hash = payloadHash(input.commandPayload);
     const commandKey = durableCommandKey(input.idempotencyKey);
     return this.database.transaction(() => {
       const existing = this.database
         .prepare(
-          "SELECT payload_hash, state, result_json FROM durable_commands WHERE idempotency_key = ?",
+          "SELECT method, payload_hash, state, result_json FROM durable_commands WHERE idempotency_key = ?",
         )
-        .get(commandKey) as CommandRow | undefined;
+        .get(commandKey) as (CommandRow & { method: string }) | undefined;
       if (existing) {
-        if (existing.payload_hash !== hash) {
+        if (existing.method !== method || existing.payload_hash !== hash) {
           throw new AgentHostConflictError(
             "The idempotency key was already used with a different payload.",
           );
@@ -4719,6 +4834,7 @@ export class AgentHostDatabase {
       ) {
         throw new AgentHostConflictError("The aggregate version changed before transition.");
       }
+      beforeTransition?.();
       const version = currentVersion + 1;
       this.database
         .prepare(
@@ -4821,6 +4937,90 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  transitionAssistantScheduleStateWithQueueJob(
+    input: FencedStateTransitionInput,
+    scope: AssistantScheduleScopeAssertion,
+  ): FencedStateTransitionResult {
+    assertRuntimeIdentifier(
+      input.schedulerLeaseName,
+      "Scheduler lease name",
+    );
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    assertNonnegativeInteger(input.nowMs, "Scheduler timestamp");
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        input.nowMs,
+      );
+      const transition = this.transitionAssistantScheduleState(
+        input.transition,
+        scope,
+      );
+      if (input.failPoint === "after-transition") {
+        throw new Error("Injected failure after fenced state transition.");
+      }
+      const job = input.queueJob
+        ? this.enqueueJob(input.queueJob)
+        : undefined;
+      if (input.failPoint === "after-queue") {
+        throw new Error("Injected failure after fenced queue insertion.");
+      }
+      return {
+        transition,
+        ...(job ? { job } : {}),
+      };
+    }).immediate();
+  }
+
+  transitionAssistantScheduleScopeBlockedState(
+    input: FencedStateTransitionInput,
+  ): FencedStateTransitionResult {
+    assertRuntimeIdentifier(
+      input.schedulerLeaseName,
+      "Scheduler lease name",
+    );
+    assertRuntimeIdentifier(input.ownerId, "Runtime owner ID");
+    assertPositiveInteger(input.schedulerEpoch, "Scheduler epoch");
+    assertNonnegativeInteger(input.nowMs, "Scheduler timestamp");
+    if (
+      input.queueJob ||
+      input.transition.eventType !== "assistant.schedule.scope-blocked" ||
+      input.transition.nextState !== "paused"
+    ) {
+      throw new AgentHostConflictError(
+        "A scope-blocked Schedule transition may only pause without enqueueing work.",
+      );
+    }
+    return this.database.transaction(() => {
+      this.assertLeaseFence(
+        input.schedulerLeaseName,
+        input.ownerId,
+        input.schedulerEpoch,
+        input.nowMs,
+      );
+      const transition = this.transitionStateInternal(
+        input.transition,
+        false,
+        false,
+        true,
+        () => this.assertAssistantScheduleReleaseTransition(
+          input.transition,
+          "scope-blocked",
+        ),
+      );
+      if (input.failPoint === "after-transition") {
+        throw new Error("Injected failure after fenced state transition.");
+      }
+      if (input.failPoint === "after-queue") {
+        throw new Error("Injected failure after fenced queue insertion.");
+      }
+      return { transition };
+    }).immediate();
+  }
+
   transitionStateWithQueueJobsAndCompleteClaim(
     input: FencedStateTransitionAndClaimCompletionInput,
   ): FencedStateTransitionAndClaimCompletionResult {
@@ -4907,6 +5107,332 @@ export class AgentHostDatabase {
       : undefined;
   }
 
+  private assertAssistantScheduleScopeOpen(
+    assertion: AssistantScheduleScopeAssertion,
+  ): void {
+    const project = this.readAssistantScheduleScope(
+      "project",
+      assertion.projectId,
+    );
+    const thread = assertion.threadId
+      ? this.readAssistantScheduleScope("thread", assertion.threadId)
+      : undefined;
+    const commitment = assertion.commitment;
+    if (!commitment) {
+      throw new AgentHostScheduleScopeConflictError(
+        "The assistant Schedule scope commitment is missing.",
+      );
+    }
+    this.assertAssistantScheduleScopeCommitment(
+      project,
+      commitment.project.version,
+      commitment.project.eligibilityHash,
+      undefined,
+    );
+    if (!assertion.threadId) {
+      if (commitment.thread) {
+        throw new AgentHostScheduleScopeConflictError(
+          "A project-only Schedule cannot use a Thread scope commitment.",
+        );
+      }
+      return;
+    }
+    if (!commitment.thread) {
+      throw new AgentHostScheduleScopeConflictError(
+        "The assistant Schedule Thread scope commitment is missing.",
+      );
+    }
+    this.assertAssistantScheduleScopeCommitment(
+      thread,
+      commitment.thread.version,
+      commitment.thread.eligibilityHash,
+      assertion.projectId,
+    );
+    if (commitment.thread.projectId !== assertion.projectId) {
+      throw new AgentHostScheduleScopeConflictError(
+        "The assistant Schedule Thread relationship changed.",
+      );
+    }
+  }
+
+  private assertAssistantScheduleReleaseTransition(
+    input: StateTransitionInput,
+    release: "pause" | "archive" | "scope-blocked",
+  ): void {
+    const currentAggregate = this.aggregateState(
+      "assistant-schedule",
+      input.aggregateId,
+    );
+    const current = currentAggregate
+      ? assistantScheduleSchema.safeParse(currentAggregate.payload)
+      : undefined;
+    const next = assistantScheduleSchema.safeParse(input.statePayload);
+    if (
+      !currentAggregate ||
+      !current?.success ||
+      !next.success ||
+      current.data.scheduleId !== input.aggregateId ||
+      next.data.scheduleId !== input.aggregateId ||
+      current.data.version !== currentAggregate.version ||
+      next.data.version !== current.data.version + 1
+    ) {
+      throw new AgentHostIntegrityError(
+        "An assistant Schedule dependency release is invalid.",
+      );
+    }
+    const validState = release === "pause"
+      ? current.data.state === "active" && next.data.state === "paused"
+      : release === "archive"
+        ? (current.data.state === "paused" ||
+            current.data.state === "completed") &&
+          next.data.state === "archived"
+        : current.data.state === "active" &&
+          next.data.state === "paused" &&
+          next.data.lastOutcome === "scope-blocked" &&
+          next.data.lastEvaluatedFor === current.data.nextRunAt;
+    const mutable = release === "scope-blocked"
+      ? [
+          "version",
+          "state",
+          "nextRunAt",
+          "lastEvaluatedFor",
+          "lastOutcome",
+          "updatedAt",
+        ]
+      : ["version", "state", "nextRunAt", "updatedAt"];
+    if (
+      !validState ||
+      canonicalJson(assistantScheduleWithoutKeys(current.data, mutable)) !==
+        canonicalJson(assistantScheduleWithoutKeys(next.data, mutable))
+    ) {
+      throw new AgentHostConflictError(
+        "The assistant Schedule dependency release changed execution bindings.",
+      );
+    }
+  }
+
+  private assertAssistantScheduleScopeCommitment(
+    scope: ReturnType<AgentHostDatabase["readAssistantScheduleScope"]>,
+    expectedVersion: number,
+    expectedEligibilityHash: string,
+    expectedProjectId: string | undefined,
+  ): void {
+    if (!scope) {
+      if (expectedVersion !== 0) {
+        throw new AgentHostScheduleScopeConflictError(
+          "The assistant Schedule scope generation changed.",
+        );
+      }
+      return;
+    }
+    if (
+      scope.state !== "active" ||
+      !scope.eligible ||
+      scope.version !== expectedVersion ||
+      scope.eligibilityHash !== expectedEligibilityHash ||
+      (expectedProjectId !== undefined &&
+        scope.projectId !== expectedProjectId)
+    ) {
+      throw new AgentHostScheduleScopeConflictError(
+        "The assistant Schedule scope is unavailable or changed.",
+      );
+    }
+  }
+
+  private readAssistantScheduleScope(
+    scopeKind: "project" | "thread",
+    scopeId: string,
+  ) {
+    const aggregateId = assistantScheduleScopeAggregateId(
+      scopeKind,
+      scopeId,
+    );
+    const aggregate = this.aggregateState(
+      "assistant-schedule-scope",
+      aggregateId,
+    );
+    if (!aggregate) return undefined;
+    const parsed = assistantScheduleScopeSchema.safeParse(aggregate.payload);
+    if (
+      !parsed.success ||
+      parsed.data.scopeKind !== scopeKind ||
+      parsed.data.scopeId !== scopeId ||
+      parsed.data.version !== aggregate.version ||
+      parsed.data.state !== aggregate.state
+    ) {
+      throw new AgentHostIntegrityError(
+        "An assistant Schedule scope aggregate is invalid.",
+      );
+    }
+    return parsed.data;
+  }
+
+  private assertAssistantScheduleScopePrepareAllowed(
+    guard: AssistantScheduleScopePrepareGuard,
+  ): void {
+    const priorOperation = this.database.prepare(
+      `SELECT 1
+       FROM outbox_events
+       WHERE aggregate_type = 'assistant-schedule-scope'
+         AND event_type = 'assistant.schedule.scope.prepared'
+         AND json_extract(payload_json, '$.operationId') = ?
+       LIMIT 1`,
+    ).get(guard.operationId);
+    if (priorOperation) {
+      throw new AgentHostConflictError(
+        "The lifecycle operation ID was already used.",
+      );
+    }
+
+    const pendingRows = this.database.prepare(
+      `SELECT aggregate_id, state, version, payload_json
+       FROM aggregate_states
+       WHERE aggregate_type = 'assistant-schedule-scope'
+         AND state = 'preparing'`,
+    ).all() as Array<AggregateRow & { aggregate_id: string }>;
+    for (const row of pendingRows) {
+      const parsed = assistantScheduleScopeSchema.safeParse(
+        JSON.parse(row.payload_json),
+      );
+      if (
+        !parsed.success ||
+        parsed.data.version !== row.version ||
+        parsed.data.state !== row.state
+      ) {
+        throw new AgentHostIntegrityError(
+          "A preparing assistant Schedule scope is invalid.",
+        );
+      }
+      const pending = parsed.data.pending!;
+      if (pending.operationId === guard.operationId) {
+        throw new AgentHostConflictError(
+          "The lifecycle operation is already bound to another pending scope command.",
+        );
+      }
+      const overlaps = guard.scopeKind === "project"
+        ? parsed.data.scopeKind === "thread" &&
+          (
+            pending.sourceProjectId === guard.scopeId ||
+            pending.targetProjectId === guard.scopeId
+          )
+        : parsed.data.scopeKind === "project" &&
+          (
+            parsed.data.scopeId === guard.sourceProjectId ||
+            parsed.data.scopeId === guard.targetProjectId
+          );
+      if (overlaps) {
+        throw new AgentHostConflictError(
+          "An overlapping Project or Thread lifecycle operation is pending.",
+        );
+      }
+    }
+
+    if (guard.scopeKind === "thread" && guard.targetProjectId) {
+      const target = this.readAssistantScheduleScope(
+        "project",
+        guard.targetProjectId,
+      );
+      if (
+        target &&
+        (
+          target.state !== "active" ||
+          !target.eligible
+        )
+      ) {
+        throw new AgentHostConflictError(
+          "The target Project Schedule scope is unavailable.",
+        );
+      }
+    }
+    if (guard.allowDependencies) return;
+
+    const scheduleRows = this.database.prepare(
+      `SELECT aggregate_id, state, version, payload_json
+       FROM aggregate_states
+       WHERE aggregate_type = 'assistant-schedule'
+         AND state IN ('active', 'paused')
+         AND (
+           (? = 'project' AND json_extract(payload_json, '$.projectId') = ?)
+           OR
+           (? = 'thread' AND json_extract(payload_json, '$.threadId') = ?)
+         )`,
+    ).all(
+      guard.scopeKind,
+      guard.scopeId,
+      guard.scopeKind,
+      guard.scopeId,
+    ) as Array<AggregateRow & { aggregate_id: string }>;
+    for (const row of scheduleRows) {
+      const parsed = assistantScheduleSchema.safeParse(
+        JSON.parse(row.payload_json),
+      );
+      if (
+        !parsed.success ||
+        parsed.data.scheduleId !== row.aggregate_id ||
+        parsed.data.version !== row.version ||
+        parsed.data.state !== row.state
+      ) {
+        throw new AgentHostIntegrityError(
+          "A blocking assistant Schedule aggregate is invalid.",
+        );
+      }
+    }
+    if (scheduleRows.length > 0) {
+      throw new AgentHostConflictError(
+        "The Project or Thread has active or paused assistant Schedules.",
+      );
+    }
+
+    const jobRows = this.database.prepare(
+      `SELECT job_type, payload_json
+       FROM queue_jobs
+       WHERE job_type IN (
+           'assistant.schedule.dispatch',
+           'assistant.schedule.execute'
+         )
+         AND state IN ('queued', 'running')
+         AND (
+           (? = 'project' AND json_extract(payload_json, '$.projectId') = ?)
+           OR
+           (? = 'thread' AND json_extract(payload_json, '$.threadId') = ?)
+         )`,
+    ).all(
+      guard.scopeKind,
+      guard.scopeId,
+      guard.scopeKind,
+      guard.scopeId,
+    ) as Array<{ job_type: string; payload_json: string }>;
+    for (const row of jobRows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch (error) {
+        throw new AgentHostIntegrityError(
+          "A blocking assistant Schedule job payload is invalid.",
+          { cause: error },
+        );
+      }
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        typeof (payload as { projectId?: unknown }).projectId !== "string" ||
+        (
+          guard.scopeKind === "thread" &&
+          typeof (payload as { threadId?: unknown }).threadId !== "string"
+        )
+      ) {
+        throw new AgentHostIntegrityError(
+          "A blocking assistant Schedule job is invalid.",
+        );
+      }
+    }
+    if (jobRows.length > 0) {
+      throw new AgentHostConflictError(
+        "The Project or Thread has queued or running assistant Schedule work.",
+      );
+    }
+  }
+
   listAggregateStates(
     aggregateType: string,
     limit = 500,
@@ -4928,6 +5454,104 @@ export class AgentHostDatabase {
       version: row.version,
       payload: JSON.parse(row.payload_json),
     }));
+  }
+
+  listAssistantScheduleScopeAggregateStates(
+    input: {
+      state: "preparing";
+      limit?: number;
+      afterScopeKey?: string;
+    },
+  ): Array<{
+    aggregateId: string;
+    state: string;
+    version: number;
+    payload: unknown;
+  }> {
+    const boundedLimit = Math.max(
+      1,
+      Math.min(501, Math.trunc(input.limit ?? 100)),
+    );
+    const rows = this.database.prepare(
+      `SELECT aggregate_id, state, version, payload_json
+       FROM aggregate_states
+       WHERE aggregate_type = 'assistant-schedule-scope'
+         AND state = ?
+         AND (? IS NULL OR aggregate_id > ?)
+       ORDER BY aggregate_id ASC
+       LIMIT ?`,
+    ).all(
+      input.state,
+      input.afterScopeKey ?? null,
+      input.afterScopeKey ?? null,
+      boundedLimit,
+    ) as Array<AggregateRow & {
+      aggregate_id: string;
+    }>;
+    return rows.map((row) => ({
+      aggregateId: row.aggregate_id,
+      state: row.state,
+      version: row.version,
+      payload: JSON.parse(row.payload_json),
+    }));
+  }
+
+  assistantScheduleScopeOperationRecords(operationId: string): Array<{
+    eventType: string;
+    aggregateId: string;
+    aggregateVersion: number;
+    eventPayload: unknown;
+    resultPayload: unknown;
+  }> {
+    const rows = this.database.prepare(
+      `SELECT e.event_type, e.aggregate_id, e.aggregate_version,
+              e.payload_json AS event_payload_json,
+              c.result_json
+       FROM outbox_events e
+       JOIN durable_commands c
+         ON c.method = 'state.transition'
+        AND c.state = 'completed'
+        AND json_extract(c.result_json, '$.eventId') = e.event_id
+       WHERE e.aggregate_type = 'assistant-schedule-scope'
+         AND e.event_type IN (
+           'assistant.schedule.scope.prepared',
+           'assistant.schedule.scope.committed',
+           'assistant.schedule.scope.aborted'
+         )
+         AND json_extract(e.payload_json, '$.operationId') = ?
+       ORDER BY e.sequence ASC`,
+    ).all(operationId) as Array<{
+      event_type: string;
+      aggregate_id: string;
+      aggregate_version: number;
+      event_payload_json: string;
+      result_json: string;
+    }>;
+    return rows.map((row) => {
+      let eventPayload: unknown;
+      let result: unknown;
+      try {
+        eventPayload = JSON.parse(row.event_payload_json);
+        result = JSON.parse(row.result_json);
+      } catch (error) {
+        throw new AgentHostIntegrityError(
+          "An assistant Schedule scope operation record is invalid.",
+          { cause: error },
+        );
+      }
+      if (!result || typeof result !== "object") {
+        throw new AgentHostIntegrityError(
+          "An assistant Schedule scope operation result is invalid.",
+        );
+      }
+      return {
+        eventType: row.event_type,
+        aggregateId: row.aggregate_id,
+        aggregateVersion: row.aggregate_version,
+        eventPayload,
+        resultPayload: (result as { resultPayload?: unknown }).resultPayload,
+      };
+    });
   }
 
   listAssistantNotificationAggregateStates(input: {
@@ -5056,6 +5680,37 @@ export class AgentHostDatabase {
         createdAt: row.schedule_created_at,
       };
     });
+  }
+
+  listDueAssistantScheduleAggregateStates(input: {
+    now: string;
+    limit: number;
+  }): Array<{
+    aggregateId: string;
+    state: string;
+    version: number;
+    payload: unknown;
+  }> {
+    const boundedLimit = Math.max(1, Math.min(100, Math.trunc(input.limit)));
+    const rows = this.database.prepare(
+      `SELECT aggregate_id, state, version, payload_json
+       FROM aggregate_states
+       WHERE aggregate_type = 'assistant-schedule'
+         AND state = 'active'
+         AND json_type(payload_json, '$.nextRunAt') = 'text'
+         AND json_extract(payload_json, '$.nextRunAt') <= ?
+       ORDER BY json_extract(payload_json, '$.nextRunAt') ASC,
+                aggregate_id ASC
+       LIMIT ?`,
+    ).all(input.now, boundedLimit) as Array<AggregateRow & {
+      aggregate_id: string;
+    }>;
+    return rows.map((row) => ({
+      aggregateId: row.aggregate_id,
+      state: row.state,
+      version: row.version,
+      payload: JSON.parse(row.payload_json),
+    }));
   }
 
   /**
@@ -7907,6 +8562,15 @@ function assertRuntimeIdempotencyKey(value: string): void {
       "The runtime idempotency key is invalid.",
     );
   }
+}
+
+function assistantScheduleWithoutKeys(
+  schedule: object,
+  keys: readonly string[],
+) {
+  const copy = { ...(schedule as Record<string, unknown>) };
+  for (const key of keys) delete copy[key];
+  return copy;
 }
 
 function durableCommandKey(idempotencyKey: string): string {

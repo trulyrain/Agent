@@ -7,7 +7,10 @@ import {
   assistantScheduleTriggerSchema,
   type AssistantScheduleComposition,
 } from "@/agent-host/schedules/assistant-schedule-protocol";
-import type { Role } from "@/core/types";
+import type {
+  AssistantScheduleScopeCommitment,
+} from "@/agent-host/schedules/assistant-schedule-scope-protocol";
+import type { AriStoreData, Project, Role, Thread } from "@/core/types";
 import {
   requireAgentHostClient,
   type AgentHostClient,
@@ -22,6 +25,10 @@ import {
   StoreConflictError,
   StoreNotFoundError,
 } from "@/server/store";
+import {
+  projectAssistantScheduleEligibility,
+  threadAssistantScheduleEligibility,
+} from "./scope-commitment";
 import { z } from "zod";
 
 const MAX_INSTRUCTION_BYTES = 1024 * 1024;
@@ -183,6 +190,11 @@ interface CompositionDependencies {
   now: () => string;
 }
 
+interface ScopeCommitmentDependencies {
+  runtime: Pick<AriRuntime, "store">;
+  client: Pick<AgentHostClient, "getAssistantScheduleScopeStatus">;
+}
+
 export async function captureAssistantScheduleComposition(
   input: {
     operationId: string;
@@ -295,4 +307,173 @@ export async function captureAssistantScheduleComposition(
   composition.policySnapshotHash =
     assistantSchedulePolicySnapshotHash(composition);
   return assistantScheduleCompositionSchema.parse(composition);
+}
+
+export async function captureAssistantScheduleScopeCommitment(
+  input: {
+    projectId: string;
+    threadId: string;
+  },
+  dependencies: ScopeCommitmentDependencies = {
+    runtime: ariRuntime,
+    client: requireAgentHostClient(),
+  },
+): Promise<AssistantScheduleScopeCommitment> {
+  const snapshot = await dependencies.runtime.store.snapshot();
+  const scope = scheduledScopeSnapshot(
+    snapshot,
+    input.projectId,
+    input.threadId,
+  );
+  return captureScopeCommitmentForSnapshot(input, scope, dependencies.client);
+}
+
+async function captureScopeCommitmentForSnapshot(
+  input: { projectId: string; threadId: string },
+  scope: ReturnType<typeof scheduledScopeSnapshot>,
+  client: ScopeCommitmentDependencies["client"],
+): Promise<AssistantScheduleScopeCommitment> {
+  const [projectStatus, threadStatus] = await Promise.all([
+    client.getAssistantScheduleScopeStatus({
+      scopeKind: "project",
+      projectId: input.projectId,
+    }),
+    client.getAssistantScheduleScopeStatus({
+      scopeKind: "thread",
+      threadId: input.threadId,
+    }),
+  ]);
+  const projectVersion = assertHostScopeMatches({
+    scope: projectStatus.scope,
+    scopeKind: "project",
+    scopeId: input.projectId,
+    eligibilityHash: scope.project.eligibilityHash,
+  });
+  const threadVersion = assertHostScopeMatches({
+    scope: threadStatus.scope,
+    scopeKind: "thread",
+    scopeId: input.threadId,
+    eligibilityHash: scope.thread.eligibilityHash,
+    projectId: input.projectId,
+  });
+  return {
+    project: {
+      version: projectVersion,
+      eligibilityHash: scope.project.eligibilityHash,
+    },
+    thread: {
+      version: threadVersion,
+      eligibilityHash: scope.thread.eligibilityHash,
+      projectId: input.projectId,
+    },
+  };
+}
+
+export async function captureAssistantScheduleCompositionAndScope(
+  input: {
+    operationId: string;
+    projectId: string;
+    threadId: string;
+    specialistRoles: AssistantScheduleSpecialistRole[];
+  },
+  dependencies: CompositionDependencies & ScopeCommitmentDependencies = {
+    runtime: ariRuntime,
+    client: requireAgentHostClient(),
+    now: () => new Date().toISOString(),
+  },
+) {
+  const before = scheduledScopeSnapshot(
+    await dependencies.runtime.store.snapshot(),
+    input.projectId,
+    input.threadId,
+  );
+  const composition = await captureAssistantScheduleComposition(
+    input,
+    dependencies,
+  );
+  const after = scheduledScopeSnapshot(
+    await dependencies.runtime.store.snapshot(),
+    input.projectId,
+    input.threadId,
+  );
+  if (
+    before.project.eligibilityHash !== after.project.eligibilityHash ||
+    before.project.storeUpdatedAt !== after.project.storeUpdatedAt ||
+    before.thread.eligibilityHash !== after.thread.eligibilityHash ||
+    before.thread.storeUpdatedAt !== after.thread.storeUpdatedAt
+  ) {
+    throw new StoreConflictError(
+      "예약 업무 구성을 고정하는 동안 Project 또는 대화가 변경되었습니다. 다시 시도하세요.",
+    );
+  }
+  const scopeCommitment = await captureScopeCommitmentForSnapshot(
+    input,
+    after,
+    dependencies.client,
+  );
+  return { composition, scopeCommitment };
+}
+
+function scheduledScopeSnapshot(
+  snapshot: AriStoreData,
+  projectId: string,
+  threadId: string,
+) {
+  const project = snapshot.projects.find((item) => item.id === projectId);
+  const thread = snapshot.threads.find((item) => item.id === threadId);
+  if (!project) throw new StoreNotFoundError("Project", projectId);
+  if (!thread) throw new StoreNotFoundError("Thread", threadId);
+  assertScheduledScopeEligible(project, thread);
+  return {
+    project: projectAssistantScheduleEligibility(
+      project,
+      snapshot.workspaceBindings,
+    ),
+    thread: threadAssistantScheduleEligibility(thread),
+  };
+}
+
+function assertScheduledScopeEligible(project: Project, thread: Thread) {
+  if (thread.temporary || thread.expiresAt !== undefined) {
+    throw new StoreConflictError(
+      "예약 업무는 임시 또는 만료 예정인 대화에 연결할 수 없습니다.",
+    );
+  }
+  if (
+    project.status !== "active" ||
+    project.sensitivity !== "internal" ||
+    thread.status !== "active" ||
+    thread.mode !== "work" ||
+    thread.projectId !== project.id
+  ) {
+    throw new StoreConflictError(
+      "예약 업무는 같은 활성 프로젝트의 internal 등급 Work 대화에만 연결할 수 있습니다.",
+    );
+  }
+}
+
+function assertHostScopeMatches(input: {
+  scope: Awaited<ReturnType<
+    AgentHostClient["getAssistantScheduleScopeStatus"]
+  >>["scope"];
+  scopeKind: "project" | "thread";
+  scopeId: string;
+  eligibilityHash: string;
+  projectId?: string;
+}) {
+  if (!input.scope) return 0;
+  if (
+    input.scope.scopeKind !== input.scopeKind ||
+    input.scope.scopeId !== input.scopeId ||
+    input.scope.state !== "active" ||
+    !input.scope.eligible ||
+    input.scope.eligibilityHash !== input.eligibilityHash ||
+    (input.scopeKind === "thread" &&
+      input.scope.projectId !== input.projectId)
+  ) {
+    throw new StoreConflictError(
+      "예약 업무의 Project 또는 대화 수명주기 상태가 변경되었습니다. 다시 확인하세요.",
+    );
+  }
+  return input.scope.version;
 }

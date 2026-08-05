@@ -12,6 +12,7 @@ import {
   assistantScheduleUpdateIntentHash,
   assistantScheduleUpdateWebSchema,
   captureAssistantScheduleComposition,
+  captureAssistantScheduleScopeCommitment,
   encodeAssistantScheduleInstruction,
   sha256Bytes,
 } from "./mutations";
@@ -244,7 +245,142 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
     expect(resolveAgentModelSelection).not.toHaveBeenCalled();
     expect(getAgentPackage).not.toHaveBeenCalled();
   });
+
+  it("captures version-zero scope commitments without exposing Store content", async () => {
+    const getAssistantScheduleScopeStatus = vi.fn(async () => ({}));
+    const commitment = await captureAssistantScheduleScopeCommitment({
+      projectId,
+      threadId,
+    }, {
+      runtime: {
+        store: {
+          snapshot: vi.fn(async () => scopeStoreSnapshot()),
+        },
+      } as never,
+      client: { getAssistantScheduleScopeStatus } as never,
+    });
+    expect(commitment).toMatchObject({
+      project: { version: 0 },
+      thread: { version: 0, projectId },
+    });
+    expect(commitment.project.eligibilityHash).toMatch(/^[a-f0-9]{64}$/u);
+    expect(commitment.thread?.eligibilityHash).toMatch(/^[a-f0-9]{64}$/u);
+    expect(JSON.stringify(commitment)).not.toContain("private instructions");
+    expect(JSON.stringify(commitment)).not.toContain("private-workspace");
+    expect(getAssistantScheduleScopeStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses matching Host generations and fails closed for a pending scope", async () => {
+    const snapshot = scopeStoreSnapshot();
+    const first = await captureAssistantScheduleScopeCommitment({
+      projectId,
+      threadId,
+    }, {
+      runtime: { store: { snapshot: vi.fn(async () => snapshot) } } as never,
+      client: {
+        getAssistantScheduleScopeStatus: vi.fn()
+          .mockResolvedValueOnce({})
+          .mockResolvedValueOnce({}),
+      } as never,
+    });
+    const matchingStatus = vi.fn()
+      .mockResolvedValueOnce({
+        scope: {
+          scopeKind: "project",
+          scopeId: projectId,
+          state: "active",
+          eligible: true,
+          eligibilityHash: first.project.eligibilityHash,
+          version: 4,
+        },
+      })
+      .mockResolvedValueOnce({
+        scope: {
+          scopeKind: "thread",
+          scopeId: threadId,
+          state: "active",
+          eligible: true,
+          eligibilityHash: first.thread!.eligibilityHash,
+          projectId,
+          version: 7,
+        },
+      });
+    await expect(captureAssistantScheduleScopeCommitment({
+      projectId,
+      threadId,
+    }, {
+      runtime: { store: { snapshot: vi.fn(async () => snapshot) } } as never,
+      client: {
+        getAssistantScheduleScopeStatus: matchingStatus,
+      } as never,
+    })).resolves.toMatchObject({
+      project: { version: 4 },
+      thread: { version: 7, projectId },
+    });
+
+    const pendingStatus = vi.fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({
+        scope: {
+          scopeKind: "thread",
+          scopeId: threadId,
+          state: "preparing",
+          eligible: true,
+          eligibilityHash: first.thread!.eligibilityHash,
+          projectId,
+          version: 8,
+        },
+      });
+    await expect(captureAssistantScheduleScopeCommitment({
+      projectId,
+      threadId,
+    }, {
+      runtime: { store: { snapshot: vi.fn(async () => snapshot) } } as never,
+      client: { getAssistantScheduleScopeStatus: pendingStatus } as never,
+    })).rejects.toThrow(/수명주기/iu);
+  });
 });
+
+function scopeStoreSnapshot() {
+  const now = "2026-08-05T00:00:00.000Z";
+  return {
+    projects: [{
+      id: projectId,
+      name: "Private project",
+      description: "private description",
+      instructions: "private instructions",
+      sensitivity: "internal",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    }],
+    threads: [{
+      id: threadId,
+      projectId,
+      title: "Private thread",
+      mode: "work",
+      status: "active",
+      temporary: false,
+      createdAt: now,
+      updatedAt: now,
+    }],
+    workspaceBindings: [{
+      schemaVersion: 1,
+      id: "workspace:test",
+      revision: 1,
+      displayName: "Private workspace",
+      enabled: true,
+      managedBy: "system",
+      projectId,
+      kind: "managed",
+      rootPath: "C:\\private-workspace",
+      access: "write",
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    }],
+  } as never;
+}
 
 function selection(role: Role): ResolvedAgentModelSelection {
   const suffix = ({

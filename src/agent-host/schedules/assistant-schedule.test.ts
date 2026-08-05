@@ -17,6 +17,17 @@ const REQUEST = {
   sha256: "a".repeat(64),
   byteCount: 128,
 };
+const SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "e".repeat(64) },
+  thread: {
+    version: 0,
+    eligibilityHash: "f".repeat(64),
+    projectId: PROJECT_ID,
+  },
+};
+const PROJECT_SCOPE_COMMITMENT = {
+  project: SCOPE_COMMITMENT.project,
+};
 const COMPOSITION_CORE = {
   schemaVersion: 1 as const,
   snapshotId: "snapshot:schedule-read",
@@ -84,6 +95,7 @@ describe("AC-10A assistant schedule journal", () => {
       projectId: PROJECT_ID,
       threadId: THREAD_ID,
       request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
       composition: COMPOSITION,
       trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
       misfirePolicy: "skip",
@@ -97,6 +109,7 @@ describe("AC-10A assistant schedule journal", () => {
       projectId: PROJECT_ID,
       threadId: THREAD_ID,
       request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
       composition: COMPOSITION,
       trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
       misfirePolicy: "skip",
@@ -122,7 +135,7 @@ describe("AC-10A assistant schedule journal", () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-schedule-once-")); directories.push(directory);
     const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
     const journal = new AssistantScheduleJournal(database);
-    const created = journal.create({ idempotencyKey: "schedule:create:once", scheduleId: "schedule:one-off", displayName: "One off", projectId: PROJECT_ID, threadId: THREAD_ID, request: REQUEST, composition: COMPOSITION, trigger: { kind: "once", at: "2026-08-04T02:00:00.000Z" }, misfirePolicy: "run-once", timestamp: "2026-08-04T01:00:00.000Z" });
+    const created = journal.create({ idempotencyKey: "schedule:create:once", scheduleId: "schedule:one-off", displayName: "One off", projectId: PROJECT_ID, threadId: THREAD_ID, request: REQUEST, scopeCommitment: SCOPE_COMMITMENT, composition: COMPOSITION, trigger: { kind: "once", at: "2026-08-04T02:00:00.000Z" }, misfirePolicy: "run-once", timestamp: "2026-08-04T01:00:00.000Z" });
     const active = journal.activate({ idempotencyKey: "schedule:activate:once", scheduleId: created.schedule.scheduleId, expectedVersion: 1, timestamp: "2026-08-04T01:00:00.000Z" });
     expect(() => journal.recordDispatch({ idempotencyKey: "schedule:dispatch:wrong", scheduleId: active.schedule.scheduleId, expectedVersion: 2, scheduledFor: "2026-08-04T02:01:00.000Z", timestamp: "2026-08-04T02:01:00.000Z" })).toThrow(/changed/iu);
     const completed = journal.recordDispatch({ idempotencyKey: "schedule:dispatch:once", scheduleId: active.schedule.scheduleId, expectedVersion: 2, scheduledFor: active.schedule.nextRunAt!, timestamp: "2026-08-04T02:00:01.000Z" });
@@ -147,6 +160,7 @@ describe("AC-10A assistant schedule journal", () => {
       projectId: PROJECT_ID,
       threadId: THREAD_ID,
       request: REQUEST,
+      scopeCommitment: SCOPE_COMMITMENT,
       composition: COMPOSITION,
       trigger: { kind: "once" as const, at: "2099-01-01T00:00:00.000Z" },
       misfirePolicy: "skip" as const,
@@ -176,6 +190,16 @@ describe("AC-10A assistant schedule journal", () => {
       scheduleId: created.schedule.scheduleId,
       expectedVersion: 2,
       timestamp: "2026-08-04T01:02:00.000Z",
+    });
+    expect(journal.replayMutation({
+      action: "activated",
+      idempotencyKey: "schedule:activate:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 2,
+    })).toMatchObject({
+      found: true,
+      replayed: true,
+      schedule: { version: 3, state: "active" },
     });
     const paused = journal.pause({
       idempotencyKey: "schedule:pause:lost-response",
@@ -207,6 +231,14 @@ describe("AC-10A assistant schedule journal", () => {
       idempotencyKey: "schedule:activate:lost-response",
       scheduleId: created.schedule.scheduleId,
       expectedVersion: 2,
+      scopeCommitment: {
+        project: { version: 99, eligibilityHash: "1".repeat(64) },
+        thread: {
+          version: 99,
+          eligibilityHash: "2".repeat(64),
+          projectId: PROJECT_ID,
+        },
+      },
       timestamp: "2026-08-04T02:02:00.000Z",
     })).toMatchObject({ replayed: true, schedule: { version: 3, state: "active" } });
     expect(journal.pause({
@@ -254,6 +286,16 @@ describe("AC-10A assistant schedule journal", () => {
       replayed: true,
       schedule: { version: 1, state: "paused" },
     });
+    expect(restarted.replayMutation({
+      action: "activated",
+      idempotencyKey: "schedule:activate:lost-response",
+      scheduleId: created.schedule.scheduleId,
+      expectedVersion: 2,
+    })).toMatchObject({
+      found: true,
+      replayed: true,
+      schedule: { version: 3, state: "active" },
+    });
     expect(restarted.archive({
       idempotencyKey: "schedule:archive:lost-response",
       scheduleId: created.schedule.scheduleId,
@@ -278,6 +320,7 @@ describe("AC-10A assistant schedule journal", () => {
         displayName: `Read ${suffix}`,
         projectId: PROJECT_ID,
         request: REQUEST,
+        scopeCommitment: PROJECT_SCOPE_COMMITMENT,
         ...(suffix === "c" ? { composition: COMPOSITION } : {}),
         trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
         misfirePolicy: "skip",
@@ -290,6 +333,12 @@ describe("AC-10A assistant schedule journal", () => {
       displayName: "Other project newer item",
       projectId: "22222222-2222-4222-8222-222222222222",
       request: REQUEST,
+      scopeCommitment: {
+        project: {
+          version: 0,
+          eligibilityHash: "e".repeat(64),
+        },
+      },
       trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
       misfirePolicy: "skip",
       timestamp: "2026-08-04T02:00:00.000Z",
@@ -300,6 +349,7 @@ describe("AC-10A assistant schedule journal", () => {
       displayName: "Archived newer item",
       projectId: PROJECT_ID,
       request: REQUEST,
+      scopeCommitment: PROJECT_SCOPE_COMMITMENT,
       trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
       misfirePolicy: "skip",
       timestamp: "2026-08-04T01:00:00.000Z",
@@ -585,7 +635,7 @@ describe("AC-10C durable due dispatch", () => {
     const lease = database.acquireLease("scheduler", "host-a", 60_000, 1_000);
     for (const failPoint of ["after-transition", "after-queue"] as const) {
       const suffix = failPoint.replace("after-", "");
-      expect(() => database.transitionStateWithQueueJob({
+      expect(() => database.transitionAssistantScheduleStateWithQueueJob({
         schedulerLeaseName: "scheduler",
         ownerId: "host-a",
         schedulerEpoch: lease.epoch!,
@@ -607,6 +657,10 @@ describe("AC-10C durable due dispatch", () => {
           payload: { suffix },
         },
         failPoint,
+      }, {
+        projectId: PROJECT_ID,
+        threadId: THREAD_ID,
+        commitment: SCOPE_COMMITMENT,
       })).toThrow(/Injected failure/iu);
       expect(database.aggregateState("assistant-schedule", `schedule:atomic-${suffix}`)).toBeUndefined();
       expect(database.getJob(`job:atomic-${suffix}`)).toBeUndefined();
@@ -632,6 +686,7 @@ async function activeDailySchedule(
     projectId: PROJECT_ID,
     threadId: THREAD_ID,
     request: REQUEST,
+    scopeCommitment: SCOPE_COMMITMENT,
     composition: COMPOSITION,
     trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
     misfirePolicy,

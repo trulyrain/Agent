@@ -28,6 +28,14 @@ const REQUEST = {
   sha256: "a".repeat(64),
   byteCount: 128,
 };
+const SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "6".repeat(64) },
+  thread: {
+    version: 0,
+    eligibilityHash: "7".repeat(64),
+    projectId: PROJECT_ID,
+  },
+};
 
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) =>
@@ -473,6 +481,7 @@ function queueOccurrence(
     projectId: PROJECT_ID,
     threadId: THREAD_ID,
     request: REQUEST,
+    scopeCommitment: SCOPE_COMMITMENT,
     composition,
     trigger: { kind: "daily", localTime: "09:00", timeZone: "Asia/Seoul" },
     misfirePolicy: "run-once",

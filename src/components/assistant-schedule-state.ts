@@ -60,6 +60,7 @@ export function assistantScheduleOutcomeLabel(
     dispatched: "실행 요청 전달",
     "misfire-skipped": "지연되어 건너뜀",
     "overlap-skipped": "이전 실행 중이라 건너뜀",
+    "scope-blocked": "프로젝트 변경으로 일시정지",
   }[outcome];
 }
 
@@ -75,6 +76,7 @@ export function assistantScheduleHistoryLabel(
     dispatched: "실행 요청 전달",
     "misfire-skipped": "지연되어 건너뜀",
     "overlap-skipped": "이전 실행 중이라 건너뜀",
+    "scope-blocked": "프로젝트 변경으로 일시정지",
   }[action];
 }
 

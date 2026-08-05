@@ -17,6 +17,17 @@ import { assistantSchedulePolicySnapshotHash } from "./schedules/assistant-sched
 const roots: string[] = [];
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const THREAD_ID = "33333333-3333-4333-8333-333333333333";
+const SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "e".repeat(64) },
+  thread: {
+    version: 0,
+    eligibilityHash: "f".repeat(64),
+    projectId: PROJECT_ID,
+  },
+};
+const PROJECT_SCOPE_COMMITMENT = {
+  project: SCOPE_COMMITMENT.project,
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) =>
@@ -50,6 +61,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         threadId: THREAD_ID,
         request: staged.request,
         requestStageId: staged.stageId,
+        scopeCommitment: SCOPE_COMMITMENT,
         composition: composition("2026-08-05T12:00:00.000Z"),
         trigger: {
           kind: "once" as const,
@@ -306,6 +318,7 @@ describe("AC-10F Schedule mutation Host boundary", () => {
         displayName: "Incomplete draft",
         projectId: PROJECT_ID,
         request: staged.request,
+        scopeCommitment: PROJECT_SCOPE_COMMITMENT,
         trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
         misfirePolicy: "skip",
         timestamp: "2026-08-05T12:00:00.000Z",

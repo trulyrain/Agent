@@ -42,6 +42,14 @@ const COMPOSITION = {
   ...COMPOSITION_CORE,
   policySnapshotHash: assistantSchedulePolicySnapshotHash(COMPOSITION_CORE),
 };
+const SCOPE_COMMITMENT = {
+  project: { version: 0, eligibilityHash: "a".repeat(64) },
+  thread: {
+    version: 0,
+    eligibilityHash: "b".repeat(64),
+    projectId: PROJECT_ID,
+  },
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) =>
@@ -59,6 +67,7 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         projectId: PROJECT_ID,
         threadId: THREAD_ID,
         request: REQUEST,
+        scopeCommitment: SCOPE_COMMITMENT,
         composition: COMPOSITION,
         trigger: { kind: "once", at: "2099-01-01T00:00:00.000Z" },
         misfirePolicy: "skip",
@@ -76,6 +85,7 @@ describe("AC-10F Schedule read-only Host RPC", () => {
         displayName: "Second scheduled report",
         projectId: PROJECT_ID,
         request: REQUEST,
+        scopeCommitment: { project: SCOPE_COMMITMENT.project },
         trigger: { kind: "once", at: "2099-01-02T00:00:00.000Z" },
         misfirePolicy: "skip",
         timestamp: "2026-08-06T00:00:00.000Z",

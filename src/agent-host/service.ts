@@ -184,6 +184,17 @@ import {
   AssistantScheduleJournal,
   scheduleReadModel,
 } from "./schedules/assistant-schedule-journal";
+import { AssistantScheduleScopeJournal } from "./schedules/assistant-schedule-scope-journal";
+import {
+  assistantScheduleScopeAbortRpcParamsSchema,
+  assistantScheduleScopeCommitRpcParamsSchema,
+  assistantScheduleScopeMutationResultSchema,
+  assistantScheduleScopePendingParamsSchema,
+  assistantScheduleScopePendingResultSchema,
+  assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeStatusParamsSchema,
+  assistantScheduleScopeStatusResultSchema,
+} from "./schedules/assistant-schedule-scope-protocol";
 import { AssistantScheduleWorkComposer } from "./schedules/assistant-schedule-work-composer";
 import { AssistantScheduleRequestStore } from "./schedules/assistant-schedule-request-store";
 import { AssistantNotificationJournal, notificationDeliveryJobType } from "./schedules/assistant-notification-journal";
@@ -336,6 +347,7 @@ export class AgentHostService {
   readonly managedBrowser: ManagedBrowserEngine;
   readonly agentTemplates: CustomAgentTemplateRegistryJournal;
   readonly assistantSchedules: AssistantScheduleJournal;
+  readonly assistantScheduleScopes: AssistantScheduleScopeJournal;
   readonly assistantScheduleWorkComposer: AssistantScheduleWorkComposer;
   readonly assistantNotifications: AssistantNotificationJournal;
   private readonly assistantScheduleRequests?: AssistantScheduleRequestStore;
@@ -452,6 +464,7 @@ export class AgentHostService {
     });
     this.agentTemplates = new CustomAgentTemplateRegistryJournal(database);
     this.assistantSchedules = new AssistantScheduleJournal(database);
+    this.assistantScheduleScopes = new AssistantScheduleScopeJournal(database);
     this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
     this.assistantNotifications = new AssistantNotificationJournal(database);
     if (options.assistantScheduleRequestDirectory) {
@@ -858,9 +871,13 @@ export class AgentHostService {
         const input = assistantScheduleReplayParamsSchema.parse(
           request.params,
         );
+        const idempotencyKey = requiredMatchingIdempotencyKey(
+          request,
+          input.idempotencyKey,
+        );
         const result = this.assistantSchedules.replayMutation({
           ...input,
-          idempotencyKey: requiredIdempotencyKey(request),
+          idempotencyKey,
         });
         return assistantScheduleReplayResultSchema.parse(
           result.found
@@ -870,6 +887,70 @@ export class AgentHostService {
                 replayed: true,
               }
             : { found: false },
+        );
+      }
+      case "assistant.schedule.scope.status": {
+        const input = assistantScheduleScopeStatusParamsSchema.parse(
+          request.params,
+        );
+        return assistantScheduleScopeStatusResultSchema.parse(
+          this.assistantScheduleScopes.status(input),
+        );
+      }
+      case "assistant.schedule.scope.pending": {
+        const input = assistantScheduleScopePendingParamsSchema.parse(
+          request.params,
+        );
+        return assistantScheduleScopePendingResultSchema.parse(
+          this.assistantScheduleScopes.pending(input),
+        );
+      }
+      case "assistant.schedule.scope.prepare": {
+        const input = assistantScheduleScopePrepareRpcParamsSchema.parse(
+          request.params,
+        );
+        const idempotencyKey = requiredMatchingIdempotencyKey(
+          request,
+          input.idempotencyKey,
+        );
+        return assistantScheduleScopeMutationResultSchema.parse(
+          this.assistantScheduleScopes.prepare({
+            ...input,
+            idempotencyKey,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
+        );
+      }
+      case "assistant.schedule.scope.commit": {
+        const input = assistantScheduleScopeCommitRpcParamsSchema.parse(
+          request.params,
+        );
+        const idempotencyKey = requiredMatchingIdempotencyKey(
+          request,
+          input.idempotencyKey,
+        );
+        return assistantScheduleScopeMutationResultSchema.parse(
+          this.assistantScheduleScopes.commit({
+            ...input,
+            idempotencyKey,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
+        );
+      }
+      case "assistant.schedule.scope.abort": {
+        const input = assistantScheduleScopeAbortRpcParamsSchema.parse(
+          request.params,
+        );
+        const idempotencyKey = requiredMatchingIdempotencyKey(
+          request,
+          input.idempotencyKey,
+        );
+        return assistantScheduleScopeMutationResultSchema.parse(
+          this.assistantScheduleScopes.abort({
+            ...input,
+            idempotencyKey,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
         );
       }
       case "assistant.schedule.create": {
@@ -2162,6 +2243,21 @@ function requiredIdempotencyKey(request: RpcRequest): string {
     );
   }
   return request.idempotencyKey;
+}
+
+function requiredMatchingIdempotencyKey(
+  request: RpcRequest,
+  paramsIdempotencyKey: string,
+): string {
+  const idempotencyKey = requiredIdempotencyKey(request);
+  if (paramsIdempotencyKey !== idempotencyKey) {
+    throw new AgentHostError(
+      "idempotency_key_mismatch",
+      "The mutation request and RPC idempotency keys must match.",
+      400,
+    );
+  }
+  return idempotencyKey;
 }
 
 function publicLease(

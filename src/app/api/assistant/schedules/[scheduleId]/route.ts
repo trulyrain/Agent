@@ -11,7 +11,8 @@ import {
   assistantScheduleIdempotencyKey,
   assistantScheduleUpdateIntentHash,
   assistantScheduleUpdateWebSchema,
-  captureAssistantScheduleComposition,
+  captureAssistantScheduleCompositionAndScope,
+  captureAssistantScheduleScopeCommitment,
   encodeAssistantScheduleInstruction,
   sha256Bytes,
 } from "@/server/assistant-schedules/mutations";
@@ -117,13 +118,15 @@ export async function PATCH(request: Request, context: RouteContext) {
       );
     }
 
-    const composition = input.bindingUpdate.mode === "refresh"
-      ? await captureRefreshedComposition({
+    const refreshed = input.bindingUpdate.mode === "refresh"
+      ? await captureRefreshedBinding({
           operationId: input.operationId,
           schedule: existing.schedule,
           specialistRoles: input.bindingUpdate.specialistRoles,
         })
       : undefined;
+    const scopeCommitment = refreshed?.scopeCommitment ??
+      await captureExistingScope(existing.schedule);
     const staged = instructionBytes
       ? await client.stageAssistantScheduleRequest(instructionBytes)
       : undefined;
@@ -135,7 +138,8 @@ export async function PATCH(request: Request, context: RouteContext) {
       displayName: input.displayName ?? existing.schedule.displayName,
       ...(staged ? { request: staged.request } : {}),
       ...(staged ? { requestStageId: staged.stageId } : {}),
-      ...(composition ? { composition } : {}),
+      ...(refreshed ? { composition: refreshed.composition } : {}),
+      scopeCommitment,
       trigger: input.trigger ?? existing.schedule.trigger,
       misfirePolicy:
         input.misfirePolicy ?? existing.schedule.misfirePolicy,
@@ -164,7 +168,7 @@ function scheduleMutationResponse(
   });
 }
 
-async function captureRefreshedComposition(input: {
+async function captureRefreshedBinding(input: {
   operationId: string;
   schedule: {
     projectId: string;
@@ -177,11 +181,26 @@ async function captureRefreshedComposition(input: {
       "Work 대화가 고정되지 않은 기존 예약 업무는 Agent 구성을 새로 고칠 수 없습니다.",
     );
   }
-  return captureAssistantScheduleComposition({
+  return captureAssistantScheduleCompositionAndScope({
     operationId: input.operationId,
     projectId: input.schedule.projectId,
     threadId: input.schedule.threadId,
     specialistRoles: input.specialistRoles,
+  });
+}
+
+async function captureExistingScope(schedule: {
+  projectId: string;
+  threadId?: string;
+}) {
+  if (!schedule.threadId) {
+    throw new StoreConflictError(
+      "Work 대화가 고정되지 않은 기존 예약 업무는 수정할 수 없습니다.",
+    );
+  }
+  return captureAssistantScheduleScopeCommitment({
+    projectId: schedule.projectId,
+    threadId: schedule.threadId,
   });
 }
 

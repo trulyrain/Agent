@@ -18,7 +18,7 @@ import {
   assistantScheduleCreateWebSchema,
   assistantScheduleId,
   assistantScheduleIdempotencyKey,
-  captureAssistantScheduleComposition,
+  captureAssistantScheduleCompositionAndScope,
   encodeAssistantScheduleInstruction,
   sha256Bytes,
 } from "@/server/assistant-schedules/mutations";
@@ -154,7 +154,7 @@ export async function POST(request: Request) {
         "같은 예약 업무 ID가 이미 존재하지만 완료된 생성 요청과 일치하지 않습니다.",
       );
     }
-    const composition = await captureAssistantScheduleComposition({
+    const binding = await captureAssistantScheduleCompositionAndScope({
       operationId: input.operationId,
       projectId: input.projectId,
       threadId: input.threadId,
@@ -170,7 +170,8 @@ export async function POST(request: Request) {
       threadId: input.threadId,
       request: staged.request,
       requestStageId: staged.stageId,
-      composition,
+      composition: binding.composition,
+      scopeCommitment: binding.scopeCommitment,
       trigger: input.trigger,
       misfirePolicy: input.misfirePolicy,
     });

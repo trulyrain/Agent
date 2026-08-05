@@ -86,6 +86,11 @@ describe("Agent Host protocol v3 runtime contract", () => {
         "assistant.schedule.pause",
         "assistant.schedule.archive",
         "assistant.schedule.replay",
+        "assistant.schedule.scope.prepare",
+        "assistant.schedule.scope.commit",
+        "assistant.schedule.scope.abort",
+        "assistant.schedule.scope.status",
+        "assistant.schedule.scope.pending",
       ]),
     );
   });
@@ -162,6 +167,60 @@ describe("Agent Host protocol v3 runtime contract", () => {
     expect(rpcRequestSchema.safeParse({
       ...replay,
       idempotencyKey: "schedule:replay:different",
+    }).success).toBe(false);
+  });
+
+  it("keeps Schedule lifecycle scope RPCs typed, private and Host-timestamped", () => {
+    const idempotencyKey = "schedule:scope:prepare:protocol";
+    const params = {
+      idempotencyKey,
+      operationId: "11111111-1111-4111-8111-111111111111",
+      operationIntentHash: HASH_A,
+      expectedStoreUpdatedAt: TIMESTAMP,
+      sourceEligibilityHash: HASH_A,
+      sourceEligible: true,
+      sourceState: "active",
+      targetEligibilityHash: HASH_B,
+      targetEligible: false,
+      scopeKind: "project" as const,
+      projectId: "22222222-2222-4222-8222-222222222222",
+      action: "archive" as const,
+    };
+    const request = {
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      requestId: "request-schedule-scope-prepare",
+      method: "assistant.schedule.scope.prepare" as const,
+      idempotencyKey,
+      params,
+    };
+
+    expect(rpcRequestSchema.safeParse(request).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      idempotencyKey: "schedule:scope:prepare:different",
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      params: { ...params, timestamp: TIMESTAMP },
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      ...request,
+      params: { ...params, workspacePath: "private-path" },
+    }).success).toBe(false);
+    expect(rpcRequestSchema.safeParse({
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      requestId: "request-schedule-scope-status",
+      method: "assistant.schedule.scope.status",
+      params: {
+        scopeKind: "project",
+        projectId: params.projectId,
+      },
+    }).success).toBe(true);
+    expect(rpcRequestSchema.safeParse({
+      protocolVersion: AGENT_HOST_PROTOCOL_VERSION,
+      requestId: "request-schedule-scope-pending",
+      method: "assistant.schedule.scope.pending",
+      params: { limit: 501 },
     }).success).toBe(false);
   });
 

@@ -17,6 +17,13 @@ export class AgentHostConflictError extends AgentHostError {
   }
 }
 
+export class AgentHostScheduleScopeConflictError extends AgentHostConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentHostScheduleScopeConflictError";
+  }
+}
+
 export class AgentHostUnavailableError extends AgentHostError {
   constructor(message: string, options?: ErrorOptions) {
     super("unavailable", message, 503, options);
