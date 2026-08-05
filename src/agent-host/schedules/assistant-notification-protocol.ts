@@ -213,16 +213,23 @@ export const assistantNotificationGetResultSchema = z.object({
   notification: assistantNotificationSchema.optional(),
 }).strict();
 
+export const assistantNotificationListCursorSchema = z.string()
+  .min(1)
+  .max(1024)
+  .regex(/^[A-Za-z0-9_-]+$/u);
+
 export const assistantNotificationListParamsSchema = z.object({
   projectId: z.string().uuid().optional(),
   state: z.enum(["unread", "read", "archived"]).optional(),
   limit: z.number().int().min(1).max(500).default(100),
+  cursor: assistantNotificationListCursorSchema.optional(),
 }).strict();
 export type AssistantNotificationListParams = z.input<
   typeof assistantNotificationListParamsSchema
 >;
 export const assistantNotificationListResultSchema = z.object({
   notifications: z.array(assistantNotificationSchema).max(500),
+  nextCursor: assistantNotificationListCursorSchema.optional(),
 }).strict();
 
 export const assistantNotificationTransitionParamsSchema = z.object({

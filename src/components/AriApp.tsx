@@ -58,7 +58,15 @@ import type {
   WorkPlanOrigin,
 } from "@/core/types";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
+import type { PublicAssistantNotification } from "@/server/assistant-notifications/public";
 import { AccessibleDialog } from "./AccessibleDialog";
+import {
+  assistantInboxAttentionCount,
+  findExactInboxRun,
+  mergeAssistantInboxItems,
+  mergeNotificationLedgerPage,
+  type NotificationLedgerState,
+} from "./assistant-inbox-state";
 import {
   AgentWorkbench,
   type WorkbenchSurfaceKind,
@@ -75,6 +83,7 @@ import {
   type UsagePanelData,
 } from "./AgentIdePanels";
 import { ManagedBrowserPanel } from "./ManagedBrowserPanel";
+import { PageOpenBrowserNotificationConsumer } from "./PageOpenBrowserNotificationConsumer";
 import {
   RunReviewPanel,
   type ReviewArtifact,
@@ -555,6 +564,7 @@ function buildInboxItems(
           ...base,
           kind: "approval",
           detail: "실행 계획 승인 대기",
+          canApprove: true,
         }];
       }
       if (run.completion?.outcome === "needs_review") {
@@ -593,6 +603,58 @@ function buildInboxItems(
         right.createdAt.localeCompare(left.createdAt),
     )
     .slice(0, 30);
+}
+
+function buildNotificationInboxItems(
+  notifications: PublicAssistantNotification[],
+  runs: RunView[],
+  threads: ThreadView[],
+  projects: ProjectView[],
+  busyNotificationId?: string,
+): AgentInboxItem[] {
+  const runById = new Map(runs.map((run) => [run.id, run]));
+  const threadById = new Map(threads.map((thread) => [thread.id, thread]));
+  const projectById = new Map(
+    projects.map((project) => [project.id, project]),
+  );
+  return notifications.map((notification) => {
+    const run = runById.get(notification.source.runId);
+    const thread = threadById.get(notification.source.threadId);
+    const project = projectById.get(notification.source.projectId);
+    const kind: AgentInboxItem["kind"] =
+      notification.kind === "approval-required"
+        ? "approval"
+        : notification.kind === "completed"
+          ? "completed"
+          : "error";
+    return {
+      id: notification.notificationId,
+      notificationId: notification.notificationId,
+      notificationVersion: notification.version,
+      notificationState: notification.state,
+      runId: notification.source.runId,
+      threadId: notification.source.threadId,
+      projectId: notification.source.projectId,
+      projectName: project?.name ?? "예약 업무",
+      title: run?.objective ?? thread?.title ?? "예약된 업무 결과",
+      detail: notificationDetail(notification),
+      kind,
+      createdAt: notification.createdAt,
+      ...(busyNotificationId === notification.notificationId
+        ? { busy: true }
+        : {}),
+    };
+  });
+}
+
+function notificationDetail(notification: PublicAssistantNotification) {
+  if (notification.outcomeCode === "completed") return "예약 업무 완료";
+  if (notification.outcomeCode === "approval-required") {
+    return "예약 업무 확인 필요";
+  }
+  if (notification.outcomeCode === "cancelled") return "예약 업무 취소됨";
+  if (notification.outcomeCode === "interrupted") return "예약 업무 중단됨";
+  return "예약 업무 실패 · Run에서 상태 확인";
 }
 
 function inboxPriority(kind: AgentInboxItem["kind"]) {
@@ -989,12 +1051,27 @@ export function AriApp() {
   const [orchestration, setOrchestration] = useState<OrchestrationView>();
   const [inspectorView, setInspectorView] =
     useState<WorkbenchSurfaceKind>("run");
+  const [inspectedRunId, setInspectedRunId] = useState<string>();
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [projectDialog, setProjectDialog] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const [notificationLedger, setNotificationLedger] = useState<
+    PublicAssistantNotification[]
+  >([]);
+  const [notificationCursors, setNotificationCursors] = useState<
+    Partial<Record<NotificationLedgerState, string>>
+  >({});
+  const [inboxFilter, setInboxFilter] =
+    useState<NotificationLedgerState>("unread");
+  const [notificationLedgerError, setNotificationLedgerError] =
+    useState<string>();
+  const [notificationLedgerLoading, setNotificationLedgerLoading] =
+    useState<Partial<Record<NotificationLedgerState, boolean>>>({});
+  const [notificationMutationId, setNotificationMutationId] =
+    useState<string>();
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProjectId, setSearchProjectId] = useState("all");
   const [searchStatus, setSearchStatus] = useState<"active" | "archived" | "all">("active");
@@ -1041,11 +1118,15 @@ export function AriApp() {
   const permissionPopoverRef = useRef<HTMLDivElement>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   const modelPopoverRef = useRef<HTMLDivElement>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const activeTemporaryThreadRef = useRef<string | undefined>(undefined);
   const activeProjectIdRef = useRef<string | undefined>(undefined);
   const activeThreadIdRef = useRef<string | undefined>(undefined);
   const modelSelectionGenerationRef = useRef(0);
   const pendingModelSelectionRef = useRef<ModelSelectionDraft | undefined>(undefined);
+  const notificationRequestGenerationRef = useRef<
+    Record<NotificationLedgerState, number>
+  >({ unread: 0, read: 0, archived: 0 });
   const chatRequestRef = useRef<{
     controller: AbortController;
     responseId: string;
@@ -1092,8 +1173,60 @@ export function AriApp() {
     }
   }, []);
 
+  const loadNotificationLedger = useCallback(async (
+    state: NotificationLedgerState = "unread",
+    append = false,
+    cursor?: string,
+  ) => {
+    const generation = ++notificationRequestGenerationRef.current[state];
+    setNotificationLedgerLoading((current) => ({ ...current, [state]: true }));
+    try {
+      const query = new URLSearchParams({ limit: "30", state });
+      if (append && cursor) query.set("cursor", cursor);
+      const result = await requestJson<{
+        notifications: PublicAssistantNotification[];
+        nextCursor?: string;
+      }>(`/api/assistant/notifications?${query.toString()}`, {
+        cache: "no-store",
+      });
+      if (generation !== notificationRequestGenerationRef.current[state]) return;
+      setNotificationLedger((current) => mergeNotificationLedgerPage(
+        current,
+        result.notifications,
+        state,
+        append,
+      ));
+      setNotificationCursors((current) => ({
+        ...current,
+        [state]: result.nextCursor,
+      }));
+      setNotificationLedgerError(undefined);
+    } catch (ledgerError) {
+      if (generation === notificationRequestGenerationRef.current[state]) {
+        setNotificationLedgerError(cleanError(ledgerError));
+      }
+    } finally {
+      if (generation === notificationRequestGenerationRef.current[state]) {
+        setNotificationLedgerLoading((current) => ({
+          ...current,
+          [state]: false,
+        }));
+      }
+    }
+  }, []);
+
   useEffect(() => { activeProjectIdRef.current = activeProjectId; }, [activeProjectId]);
   useEffect(() => { activeThreadIdRef.current = activeThreadId; }, [activeThreadId]);
+  useEffect(() => {
+    if (
+      inspectedRunId &&
+      !state.runs.some(
+        (run) => run.id === inspectedRunId && run.threadId === activeThreadId,
+      )
+    ) {
+      setInspectedRunId(undefined);
+    }
+  }, [activeThreadId, inspectedRunId, state.runs]);
   useEffect(() => {
     pendingModelSelectionRef.current = pendingModelSelection;
     modelSelectionGenerationRef.current = modelSelectionMutationSequence;
@@ -1102,6 +1235,10 @@ export function AriApp() {
   useEffect(() => {
     queueMicrotask(() => void loadState());
   }, [loadState]);
+
+  useEffect(() => {
+    queueMicrotask(() => void loadNotificationLedger("unread"));
+  }, [loadNotificationLedger]);
 
   useEffect(() => {
     const settings = state.settings;
@@ -1123,28 +1260,48 @@ export function AriApp() {
   const activeRun = state.runs
     .filter((run) => run.threadId === activeThreadId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const inspectedRun = inspectedRunId
+    ? state.runs.find(
+        (run) => run.id === inspectedRunId && run.threadId === activeThreadId,
+      )
+    : undefined;
+  const workbenchRun = inspectedRun ?? activeRun;
   const activeRunId = activeRun?.id;
   const activeRunStatus = activeRun?.status;
+  const workbenchRunId = workbenchRun?.id;
+  const workbenchRunStatus = workbenchRun?.status;
   const activeChatToolRunId = [...messages]
     .reverse()
     .map((message) => metadataText(message, "managedToolRunId"))
     .find(Boolean);
-  const inboxItems = buildInboxItems(
+  const liveInboxItems = buildInboxItems(
     state.runs,
     state.threads,
     state.projects,
     sending,
   );
+  const scheduledInboxItems = buildNotificationInboxItems(
+    notificationLedger,
+    state.runs,
+    state.threads,
+    state.projects,
+    notificationMutationId,
+  );
+  const inboxItems = mergeAssistantInboxItems(
+    liveInboxItems,
+    scheduledInboxItems,
+  );
+  const inboxAttentionCount = assistantInboxAttentionCount(inboxItems);
   const reviewSummary = buildRunReviewSummary(
-    activeRun,
-    orchestration?.run.runId === activeRun?.id
+    workbenchRun,
+    orchestration?.run.runId === workbenchRun?.id
       ? orchestration
       : undefined,
     state.registry,
   );
   const fleetEntries = buildFleetEntries(
     state.registry,
-    orchestration?.run.runId === activeRun?.id
+    orchestration?.run.runId === workbenchRun?.id
       ? orchestration
       : undefined,
   );
@@ -1319,8 +1476,8 @@ export function AriApp() {
 
   useEffect(() => {
     if (
-      !activeRunId ||
-      !activeRunStatus ||
+      !workbenchRunId ||
+      !workbenchRunStatus ||
       !inspectorOpen ||
       (inspectorView !== "run" && inspectorView !== "review")
     ) return;
@@ -1329,10 +1486,10 @@ export function AriApp() {
       try {
         const response = await requestJson<{
           orchestration: OrchestrationView;
-        }>(`/api/runs/${encodeURIComponent(activeRunId)}/orchestration`, {
+        }>(`/api/runs/${encodeURIComponent(workbenchRunId)}/orchestration`, {
           cache: "no-store",
         });
-        if (!disposed && response.orchestration.run.runId === activeRunId) {
+        if (!disposed && response.orchestration.run.runId === workbenchRunId) {
           setOrchestration(response.orchestration);
         }
       } catch {
@@ -1340,7 +1497,7 @@ export function AriApp() {
       }
     };
     void loadOrchestration();
-    const active = !terminalRunStatuses.has(activeRunStatus);
+    const active = !terminalRunStatuses.has(workbenchRunStatus);
     const timer = active
       ? window.setInterval(() => void loadOrchestration(), 1_000)
       : undefined;
@@ -1348,7 +1505,7 @@ export function AriApp() {
       disposed = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [activeRunId, activeRunStatus, inspectorOpen, inspectorView]);
+  }, [inspectorOpen, inspectorView, workbenchRunId, workbenchRunStatus]);
 
   useEffect(() => {
     const compact = window.matchMedia("(max-width: 850px)");
@@ -1469,6 +1626,7 @@ export function AriApp() {
       return;
     }
     const optimisticCreatedAt = new Date();
+    setInspectedRunId(undefined);
     setSending(true);
     setSendingStartedAt(optimisticCreatedAt.toISOString());
     setClock(optimisticCreatedAt.getTime());
@@ -1729,6 +1887,7 @@ export function AriApp() {
     setThreadMenuId(undefined);
     setProjectPickerOpen(false);
     activeTemporaryThreadRef.current = undefined;
+    setInspectedRunId(undefined);
     setActiveProjectId(projectId);
     const latestThread = state.threads
       .filter((thread) => thread.projectId === projectId && thread.status === "active" && !thread.temporary)
@@ -1898,13 +2057,14 @@ export function AriApp() {
     }
   }
 
-  function selectThread(thread: ThreadView) {
+  function selectThread(thread: ThreadView, runId?: string) {
     setPermissionsOpen(false);
     setModelsOpen(false);
     setThreadMenuId(undefined);
     activeTemporaryThreadRef.current = thread.temporary ? thread.id : undefined;
     void selectProject(thread.projectId);
     setActiveThreadId(thread.id);
+    setInspectedRunId(runId);
     setMode(thread.mode);
   }
 
@@ -2292,6 +2452,7 @@ export function AriApp() {
   }
 
   function openRunInspector() {
+    if (!inspectedRunId && activeRun) setInspectedRunId(activeRun.id);
     setInspectorView("run");
     setInspectorOpen(true);
     if (window.matchMedia("(max-width: 850px)").matches) setSidebarOpen(false);
@@ -2306,6 +2467,7 @@ export function AriApp() {
   }
 
   function openReview() {
+    if (!inspectedRunId && activeRun) setInspectedRunId(activeRun.id);
     setInspectorView("review");
     setInspectorOpen(true);
     if (window.matchMedia("(max-width: 850px)").matches) {
@@ -2329,13 +2491,74 @@ export function AriApp() {
       setError("선택한 Inbox 항목의 대화를 찾을 수 없습니다.");
       return;
     }
-    selectThread(thread);
+    const run = findExactInboxRun(state.runs, item);
+    if (!run) {
+      setError("선택한 Inbox 항목의 정확한 Run을 찾을 수 없습니다. 새로고침 후 다시 시도하세요.");
+      void loadState(true);
+      return;
+    }
+    selectThread(thread, run.id);
     setInspectorView(
       item.kind === "review" || item.kind === "completed"
         ? "review"
         : "run",
     );
     setInspectorOpen(true);
+    window.requestAnimationFrame(() => inspectorRef.current?.focus());
+    if (item.notificationId && item.notificationState === "unread") {
+      void transitionInboxNotification(item, "read");
+    }
+  }
+
+  async function transitionInboxNotification(
+    item: AgentInboxItem,
+    action: "read" | "archive",
+  ) {
+    if (!item.notificationId || !item.notificationVersion) return;
+    setNotificationMutationId(item.notificationId);
+    try {
+      const result = await requestJson<{
+        notification: PublicAssistantNotification;
+      }>(
+        `/api/assistant/notifications/${encodeURIComponent(item.notificationId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            action,
+            operationId: crypto.randomUUID(),
+            requestedAt: new Date().toISOString(),
+            expectedVersion: item.notificationVersion,
+          }),
+        },
+      );
+      setNotificationLedger((current) => current.map((notification) =>
+        notification.notificationId === result.notification.notificationId
+          ? result.notification
+          : notification
+      ));
+      setNotificationLedgerError(undefined);
+    } catch (transitionError) {
+      setNotificationLedgerError(cleanError(transitionError));
+      void loadNotificationLedger(item.notificationState ?? inboxFilter);
+    } finally {
+      setNotificationMutationId(undefined);
+    }
+  }
+
+  function openBrowserNotification(notification: PublicAssistantNotification) {
+    setNotificationLedger((current) => {
+      const next = current.filter(
+        (item) => item.notificationId !== notification.notificationId,
+      );
+      return [notification, ...next];
+    });
+    const item = buildNotificationInboxItems(
+      [notification],
+      state.runs,
+      state.threads,
+      state.projects,
+    )[0];
+    if (item) openInboxItem(item);
   }
 
   async function approveInboxItem(item: AgentInboxItem) {
@@ -2348,7 +2571,7 @@ export function AriApp() {
       const thread = state.threads.find(
         (candidate) => candidate.id === item.threadId,
       );
-      if (thread) selectThread(thread);
+      if (thread) selectThread(thread, item.runId);
       setInspectorView("run");
       setInspectorOpen(true);
       await loadState(true);
@@ -2390,6 +2613,10 @@ export function AriApp() {
 
   return (
     <main className={`app-shell workbench-inspector ${sidebarOpen ? "" : "sidebar-collapsed"} ${inspectorOpen ? "" : "inspector-collapsed"} ${inspectorView === "files" ? "files-inspector" : ""} ${inspectorView === "terminal" ? "terminal-inspector" : ""}`}>
+      <PageOpenBrowserNotificationConsumer
+        onDelivered={() => void loadNotificationLedger("unread")}
+        onOpen={openBrowserNotification}
+      />
       <aside className="sidebar" aria-hidden={!sidebarOpen} inert={sidebarOpen ? undefined : true}>
         <div className="brand-row">
           <AriMark />
@@ -2418,9 +2645,9 @@ export function AriApp() {
           >
             <Activity size={17} />
             <span>Inbox</span>
-            {inboxItems.some((item) => item.kind !== "completed") && (
+            {inboxAttentionCount > 0 && (
               <b className="nav-count">
-                {inboxItems.filter((item) => item.kind !== "completed").length}
+                {inboxAttentionCount}
               </b>
             )}
           </button>
@@ -2949,7 +3176,14 @@ export function AriApp() {
         </div>
       </section>
 
-      <aside className="inspector" aria-hidden={!inspectorOpen} inert={inspectorOpen ? undefined : true}>
+      <aside
+        ref={inspectorRef}
+        className="inspector"
+        aria-label="작업 상세 패널"
+        aria-hidden={!inspectorOpen}
+        inert={inspectorOpen ? undefined : true}
+        tabIndex={-1}
+      >
         <AgentWorkbench
           scopeKey={`${activeProjectId ?? "none"}:${activeThreadId ?? "project"}`}
           activeSurface={inspectorView}
@@ -2991,7 +3225,30 @@ export function AriApp() {
                   items={inboxItems}
                   onOpen={openInboxItem}
                   onApprove={(item) => void approveInboxItem(item)}
-                  onRefresh={() => void loadState(true)}
+                  onArchive={(item) =>
+                    void transitionInboxNotification(item, "archive")
+                  }
+                  filter={inboxFilter}
+                  onFilterChange={(filter) => {
+                    setInboxFilter(filter);
+                    void loadNotificationLedger(filter);
+                  }}
+                  onRefresh={() => {
+                    void loadState(true);
+                    void loadNotificationLedger(inboxFilter);
+                  }}
+                  onLoadMore={() =>
+                    void loadNotificationLedger(
+                      inboxFilter,
+                      true,
+                      notificationCursors[inboxFilter],
+                    )
+                  }
+                  hasMore={Boolean(notificationCursors[inboxFilter])}
+                  loadingMore={Boolean(notificationLedgerLoading[inboxFilter])}
+                  ledgerError={notificationLedgerError}
+                  locale={state.settings?.language}
+                  timeZone={state.settings?.timezone}
                   onClose={() => setInspectorOpen(false)}
                 />
               );
@@ -3009,7 +3266,7 @@ export function AriApp() {
                     )
                   }
                   onPrepareForge={() => {
-                    if (activeRun) openForgeDraft(activeRun);
+                    if (workbenchRun) openForgeDraft(workbenchRun);
                   }}
                   onClose={() => setInspectorOpen(false)}
                 />
@@ -3058,7 +3315,7 @@ export function AriApp() {
             if (surface === "browser") {
               return (
                 <ManagedBrowserPanel
-                  runId={activeRun?.id ?? activeChatToolRunId}
+                  runId={workbenchRun?.id ?? activeChatToolRunId}
                   executionLabels={toolExecutionLabels}
                   onClose={() => setInspectorOpen(false)}
                 />
@@ -3066,10 +3323,10 @@ export function AriApp() {
             }
             return (
               <RunWorkbenchSurface
-                run={activeRun}
+                run={workbenchRun}
                 now={clock}
                 orchestration={
-                  orchestration?.run.runId === activeRun?.id
+                  orchestration?.run.runId === workbenchRun?.id
                     ? orchestration
                     : undefined
                 }

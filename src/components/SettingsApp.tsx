@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  BellRing,
   Bot,
   Database,
   MonitorCog,
@@ -23,6 +24,10 @@ import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import { RegistrySettings } from "./RegistrySettings";
 import { RemoteAccessSettings } from "./RemoteAccessSettings";
 import { AgentStudioSettings } from "./AgentStudioSettings";
+import {
+  AssistantNotificationSettings,
+  type AssistantNotificationSettingsHandle,
+} from "./AssistantNotificationSettings";
 
 export type Settings = {
   theme: "system" | "light" | "dark";
@@ -58,6 +63,7 @@ type SettingsSection =
   | "agent-studio"
   | "general"
   | "routing"
+  | "notifications"
   | "remote-access"
   | "data"
   | "system";
@@ -83,6 +89,7 @@ const sections: ReadonlyArray<{
   { id: "agent-studio", label: "Agent Studio", description: "맞춤 Agent version과 평가", icon: PackageCheck },
   { id: "general", label: "일반", description: "화면과 접근성", icon: Palette },
   { id: "routing", label: "라우팅 및 개인정보", description: "기본 모델과 정책", icon: SlidersHorizontal },
+  { id: "notifications", label: "알림", description: "업무 알림 채널과 방해 금지 시간", icon: BellRing },
   { id: "remote-access", label: "원격 접속", description: "장치, 세션과 보안 게이트", icon: RadioTower },
   { id: "data", label: "데이터", description: "보존과 가져오기", icon: Database },
   { id: "system", label: "시스템", description: "저장소, 보안, 진단", icon: MonitorCog },
@@ -90,7 +97,6 @@ const sections: ReadonlyArray<{
 
 const futureCapabilities = [
   ["Apps & Plugins", "서명된 Plugin 설치와 승인 흐름은 Phase 3에서 제공합니다.", "Phase 3"],
-  ["Notifications", "알림 정책은 Phase 4에서 제공합니다.", "Phase 4"],
   ["Personalization & Memory", "기억 보존·삭제 정책은 Phase 5에서 제공합니다.", "Phase 5"],
   ["Backup & Restore", "검증 가능한 백업과 복원은 Phase 7에서 제공합니다.", "Phase 7"],
 ] as const;
@@ -133,6 +139,7 @@ export function SettingsApp({
     initialData ? JSON.stringify(initialData.settings) : undefined,
   );
   const [registryDirty, setRegistryDirty] = useState(false);
+  const [notificationDirty, setNotificationDirty] = useState(false);
   const [modelCatalog, setModelCatalog] = useState<SelectableModelCatalogEntry[]>(
     initialData?.modelCatalog ?? [],
   );
@@ -153,6 +160,7 @@ export function SettingsApp({
   const persistedAppearance = useRef<Settings | undefined>(
     initialData?.settings,
   );
+  const notificationSettingsRef = useRef<AssistantNotificationSettingsHandle>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -218,21 +226,38 @@ export function SettingsApp({
   );
 
   useEffect(() => {
-    onDirtyChange?.(settingsDirty || registryDirty);
-  }, [onDirtyChange, registryDirty, settingsDirty]);
+    onDirtyChange?.(settingsDirty || registryDirty || notificationDirty);
+  }, [notificationDirty, onDirtyChange, registryDirty, settingsDirty]);
 
   async function save() {
-    if (!settings || !settingsDirty) return;
+    if (!settings || (!settingsDirty && !notificationDirty)) return;
     setSaving(true);
     try {
-      const result = await requestJson<{ settings: Settings }>("/api/settings", {
-        method: "PATCH",
-        body: JSON.stringify(settings),
-      });
-      setSettings(result.settings);
-      setSettingsBaseline(JSON.stringify(result.settings));
-      persistedAppearance.current = result.settings;
-      setMessage("설정을 저장했습니다. 다음 실행에도 동일하게 적용됩니다.");
+      const savedGeneral = settingsDirty;
+      let savedNotifications = false;
+      if (savedGeneral) {
+        const result = await requestJson<{ settings: Settings }>("/api/settings", {
+          method: "PATCH",
+          body: JSON.stringify(settings),
+        });
+        setSettings(result.settings);
+        setSettingsBaseline(JSON.stringify(result.settings));
+        persistedAppearance.current = result.settings;
+      }
+      if (notificationDirty) {
+        if (!notificationSettingsRef.current) {
+          throw new Error("알림 설정을 준비하지 못했습니다. 알림 섹션을 다시 열어 주세요.");
+        }
+        savedNotifications = await notificationSettingsRef.current.save();
+        if (savedNotifications) setNotificationDirty(false);
+      }
+      setMessage(
+        savedGeneral && savedNotifications
+          ? "일반 설정과 Agent Host 알림 정책을 저장했습니다."
+          : savedNotifications
+            ? "Agent Host 알림 정책을 저장했습니다."
+            : "설정을 저장했습니다. 다음 실행에도 동일하게 적용됩니다.",
+      );
       onSaved?.();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "설정을 저장하지 못했습니다.");
@@ -422,6 +447,14 @@ export function SettingsApp({
                 )}
               </section>
             )}
+
+            <AssistantNotificationSettings
+              ref={notificationSettingsRef}
+              active={activeSection === "notifications"}
+              appTimeZone={settings.timezone}
+              onDirtyChange={setNotificationDirty}
+              onMessage={setMessage}
+            />
 
             {activeSection === "general" && (
               <form className="settings-section" onSubmit={(event) => { event.preventDefault(); void save(); }}>
@@ -649,13 +682,13 @@ export function SettingsApp({
             )}
           </div>
 
-          {(message || settingsDirty) && (
+          {(message || settingsDirty || notificationDirty) && (
             <footer className="settings-form-actions">
               <div className="settings-feedback" role="status" aria-live="polite">
                 {message && <span>{message}</span>}
-                {settingsDirty && <small>저장하지 않은 설정 변경이 있습니다.</small>}
+                {(settingsDirty || notificationDirty) && <small>저장하지 않은 설정 변경이 있습니다.</small>}
               </div>
-              {settingsDirty && (
+              {(settingsDirty || notificationDirty) && (
                 <button type="button" className="primary" onClick={() => void save()} disabled={saving}>
                   <Save aria-hidden="true" /> {saving ? "저장 중…" : "변경사항 저장"}
                 </button>

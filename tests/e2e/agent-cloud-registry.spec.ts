@@ -308,7 +308,8 @@ test("Provider and Agent settings stay viewport-safe and have no serious accessi
   await expect(readiness.locator(".ac05-readiness-check")).toHaveCount(3);
   const settingsNavigation = page.getByRole("navigation", { name: "설정 섹션" });
   await expect(settingsNavigation).toBeVisible();
-  await expect(settingsNavigation.getByRole("button")).toHaveCount(7);
+  await expect(settingsNavigation.getByRole("button")).toHaveCount(8);
+  await expect(settingsNavigation).toContainText("알림");
 
   // The category header is the sole large title for this surface. Registry controls must not
   // repeat it with another h1/h2 and consume the first portion of the working viewport.
@@ -1047,7 +1048,9 @@ test("Settings navigation, content, and save actions scroll independently", asyn
 
   const isolatedSettingsScroll = await page.evaluate(async () => {
     const scroll = document.querySelector<HTMLElement>(".settings-content-scroll");
-    const section = scroll?.querySelector<HTMLElement>(".settings-section");
+    const section = scroll?.querySelector<HTMLElement>(
+      ".settings-section:not([hidden])",
+    );
     const header = document.querySelector<HTMLElement>(".settings-content-header");
     const sidebar = document.querySelector<HTMLElement>(".settings-sidebar");
     const actions = document.querySelector<HTMLElement>(".settings-form-actions");
@@ -1135,7 +1138,7 @@ test("embedded Settings keeps its information architecture inside a closeable mo
   const dialog = page.getByRole("dialog", { name: "Ari 설정" });
   await expect(dialog).toBeVisible();
   const navigation = dialog.getByRole("navigation", { name: "설정 섹션" });
-  await expect(navigation.getByRole("button")).toHaveCount(5);
+  await expect(navigation.getByRole("button")).toHaveCount(8);
   await navigation.getByRole("button", { name: /일반/ }).click();
   await expect(dialog.getByRole("heading", { name: "화면 및 접근성" })).toBeVisible();
   await page.getByRole("button", { name: "설정 닫기" }).click();

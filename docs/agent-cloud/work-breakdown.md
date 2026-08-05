@@ -487,10 +487,17 @@ bounded limit보다 먼저 적용된다. quiet hours는 자정 교차와 DST gap
 처리하고 delivery claim 직전에 현재 정책을 다시 검사한다. 채널 비활성화는 pending delivery를
 원자적으로 suppress하며 한 채널의 ACK는 다른 채널 상태를 바꾸지 않는다.
 
-실제 page-open Web Notification consumer, native desktop toast, approval gate 알림,
-ledger 기반 Inbox/Settings/API와 cursor pagination은 아직 구현하지 않았다. 따라서 AC10-07은
-부분 충족이며, 이 후속과 AC-10F~G 및 AC-10D 운영 결합 canary 전에는 Scheduled 기능 전체를
-완료로 표시하지 않는다.
+AC-10F 첫 Web slice로 Host keyset cursor와 filter-consistent same-origin API, content-safe Inbox,
+분리된 Host 알림 Settings와 explicit permission 기반 page-open Web Notification consumer를
+구현했다. 기존 live Run Inbox는 Host ledger 장애와 분리해 유지하며 browser consumer의
+claim limit/lease/defer는 서버가 고정한다. 표시 성공 뒤에만 ACK하고 표시 후 ACK 유실은
+defer하지 않으며 stable tag와 durable lease로 중복 가능성을 줄인다. ACK/defer 응답 유실의
+durable exact replay는 아직 보장하지 않는다.
+
+approval gate 알림 producer, native desktop toast와 closed-page push, Schedule
+create/edit/pause/resume/archive/history UI는 아직 구현하지 않았다. 따라서 AC10-07/08은
+각각 부분 충족/미충족이며, 이 후속과 AC-10G 및 AC-10D 운영 결합 canary 전에는 Scheduled
+기능 전체를 완료로 표시하지 않는다.
 
 ## 첫 구현 묶음
 

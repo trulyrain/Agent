@@ -4880,20 +4880,34 @@ export class AgentHostDatabase {
     projectId?: string;
     state?: "unread" | "read" | "archived";
     limit?: number;
+    cursor?: { createdAt: string; notificationId: string };
   }): Array<{
     aggregateId: string;
     state: string;
     version: number;
     payload: unknown;
+    createdAt: string;
   }> {
-    const limit = Math.max(1, Math.min(500, Math.trunc(input.limit ?? 100)));
+    const limit = Math.max(
+      2,
+      Math.min(501, Math.trunc(input.limit ?? 100) + 1),
+    );
     const rows = this.database
       .prepare(
-        `SELECT aggregate_id, state, version, payload_json
+        `SELECT aggregate_id, state, version, payload_json,
+                json_extract(payload_json, '$.createdAt') AS created_at
          FROM aggregate_states
          WHERE aggregate_type = 'assistant-notification'
            AND (? IS NULL OR json_extract(payload_json, '$.source.projectId') = ?)
            AND (? IS NULL OR state = ?)
+           AND (
+             ? IS NULL
+             OR json_extract(payload_json, '$.createdAt') < ?
+             OR (
+               json_extract(payload_json, '$.createdAt') = ?
+               AND aggregate_id < ?
+             )
+           )
          ORDER BY json_extract(payload_json, '$.createdAt') DESC,
                   aggregate_id DESC
          LIMIT ?`,
@@ -4903,14 +4917,26 @@ export class AgentHostDatabase {
         input.projectId ?? null,
         input.state ?? null,
         input.state ?? null,
+        input.cursor?.createdAt ?? null,
+        input.cursor?.createdAt ?? null,
+        input.cursor?.createdAt ?? null,
+        input.cursor?.notificationId ?? null,
         limit,
-      ) as Array<AggregateRow & { aggregate_id: string }>;
-    return rows.map((row) => ({
-      aggregateId: row.aggregate_id,
-      state: row.state,
-      version: row.version,
-      payload: JSON.parse(row.payload_json),
-    }));
+      ) as Array<AggregateRow & { aggregate_id: string; created_at: unknown }>;
+    return rows.map((row) => {
+      if (typeof row.created_at !== "string") {
+        throw new AgentHostIntegrityError(
+          "An assistant notification list aggregate is missing its creation timestamp.",
+        );
+      }
+      return {
+        aggregateId: row.aggregate_id,
+        state: row.state,
+        version: row.version,
+        payload: JSON.parse(row.payload_json),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   listOutbox(afterSequence = 0, limit = 100): OutboxEventRecord[] {

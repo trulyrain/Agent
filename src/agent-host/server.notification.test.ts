@@ -12,6 +12,7 @@ import {
   ASSISTANT_NOTIFICATION_BROWSER_CONSUMER_ID,
   ASSISTANT_NOTIFICATION_DESKTOP_CONSUMER_ID,
   assistantNotificationDeliveryJobSchema,
+  assistantNotificationSchema,
 } from "./schedules/assistant-notification-protocol";
 import { notificationDeliveryJobId } from "./schedules/assistant-notification-journal";
 import {
@@ -89,10 +90,19 @@ describe("AC-10E notification Host RPC", () => {
         },
         timestamp: new Date().toISOString(),
       } as const;
-      expect(await fixture.client.updateAssistantNotificationPolicy(policy))
+      const firstPolicy = await fixture.client
+        .updateAssistantNotificationPolicy(policy);
+      expect(firstPolicy)
         .toMatchObject({ replayed: false, policy: { version: 1 } });
-      expect(await fixture.client.updateAssistantNotificationPolicy(policy))
+      fixture.setNow("2026-08-05T10:00:00.100Z");
+      const replayedPolicy = await fixture.client
+        .updateAssistantNotificationPolicy({
+          ...policy,
+          timestamp: "2026-08-05T10:00:00.100Z",
+        });
+      expect(replayedPolicy)
         .toMatchObject({ replayed: true, policy: { version: 1 } });
+      expect(replayedPolicy.policy.updatedAt).toBe(firstPolicy.policy.updatedAt);
 
       const scheduled = execution();
       seedCompletedDispatch(fixture.database, scheduled, fixture.now());
@@ -174,10 +184,40 @@ describe("AC-10E notification Host RPC", () => {
         expectedVersion: browserAck.notification.version,
         timestamp: new Date().toISOString(),
       } as const;
-      expect(await fixture.client.markAssistantNotificationRead(readInput))
+      const firstRead = await fixture.client
+        .markAssistantNotificationRead(readInput);
+      expect(firstRead)
         .toMatchObject({ replayed: false, notification: { state: "read" } });
-      expect(await fixture.client.markAssistantNotificationRead(readInput))
+      fixture.setNow("2026-08-05T10:00:00.200Z");
+      const replayedRead = await fixture.client.markAssistantNotificationRead({
+        ...readInput,
+        timestamp: "2026-08-05T10:00:00.200Z",
+      });
+      expect(replayedRead)
         .toMatchObject({ replayed: true, notification: { state: "read" } });
+      expect(replayedRead.notification.updatedAt)
+        .toBe(firstRead.notification.updatedAt);
+
+      const archiveInput = {
+        idempotencyKey: "notification-archive:rpc:one",
+        notificationId: notification.notificationId,
+        expectedVersion: firstRead.notification.version,
+        timestamp: "2026-08-05T10:00:00.200Z",
+      } as const;
+      const firstArchive = await fixture.client
+        .archiveAssistantNotification(archiveInput);
+      fixture.setNow("2026-08-05T10:00:00.300Z");
+      const replayedArchive = await fixture.client
+        .archiveAssistantNotification({
+          ...archiveInput,
+          timestamp: "2026-08-05T10:00:00.300Z",
+        });
+      expect(replayedArchive).toMatchObject({
+        replayed: true,
+        notification: { state: "archived" },
+      });
+      expect(replayedArchive.notification.updatedAt)
+        .toBe(firstArchive.notification.updatedAt);
       expect(JSON.stringify(await fixture.client.getAssistantNotification(
         notification.notificationId,
       ))).not.toContain("private scheduled request canary");
@@ -278,6 +318,47 @@ describe("AC-10E notification Host RPC", () => {
           deliveries: { desktop: { state: "disabled" } },
         },
       });
+    } finally {
+      await fixture.server.close();
+      fixture.database.close();
+    }
+  });
+
+  it("returns and validates opaque notification list cursors over Host RPC", async () => {
+    const fixture = await hostFixture();
+    try {
+      seedRpcListNotification(
+        fixture.database,
+        "assistant-notification:rpc-cursor-a",
+      );
+      seedRpcListNotification(
+        fixture.database,
+        "assistant-notification:rpc-cursor-b",
+      );
+
+      const first = await fixture.client.listAssistantNotifications({ limit: 1 });
+      expect(first.notifications).toMatchObject([
+        { notificationId: "assistant-notification:rpc-cursor-b" },
+      ]);
+      expect(first.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/u);
+      if (!first.nextCursor) throw new Error("Expected a notification cursor.");
+      await expect(fixture.client.listAssistantNotifications({
+        limit: 1,
+        cursor: first.nextCursor,
+      })).resolves.toMatchObject({
+        notifications: [
+          { notificationId: "assistant-notification:rpc-cursor-a" },
+        ],
+      });
+
+      const forged = Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        createdAt: "2026-08-05T10:00:00.000Z",
+        notificationId: "assistant-notification:rpc-cursor-b",
+        integrity: "0".repeat(64),
+      }), "utf8").toString("base64url");
+      await expect(fixture.client.listAssistantNotifications({ cursor: forged }))
+        .rejects.toMatchObject({ code: "invalid_request", status: 400 });
     } finally {
       await fixture.server.close();
       fixture.database.close();
@@ -498,5 +579,46 @@ function seedFailedRun(
     failureCode: "notification-rpc-test",
     failureEvidenceHash: "e".repeat(64),
     timestamp: new Date().toISOString(),
+  });
+}
+
+function seedRpcListNotification(
+  database: AgentHostDatabase,
+  notificationId: string,
+) {
+  const notification = assistantNotificationSchema.parse({
+    schemaVersion: 1,
+    notificationId,
+    version: 1,
+    source: {
+      sourceKind: "scheduled-work",
+      executionRef: `sha256:${sha256(`execution:${notificationId}`)}`,
+      dispatchRef: `sha256:${sha256(`dispatch:${notificationId}`)}`,
+      scheduleRef: `sha256:${sha256(`schedule:${notificationId}`)}`,
+      scheduleVersion: 1,
+      projectId: "11111111-1111-4111-8111-111111111111",
+      threadId: "22222222-2222-4222-8222-222222222222",
+      runId: `scheduled-run:${sha256(notificationId).slice(0, 48)}`,
+    },
+    kind: "completed",
+    outcomeCode: "completed",
+    state: "unread",
+    deliveries: {
+      browser: { state: "disabled" },
+      desktop: { state: "disabled" },
+    },
+    createdAt: "2026-08-05T10:00:00.000Z",
+    updatedAt: "2026-08-05T10:00:00.000Z",
+  });
+  database.transitionAssistantNotificationState({
+    aggregateType: "assistant-notification",
+    aggregateId: notification.notificationId,
+    expectedVersion: 0,
+    nextState: "unread",
+    statePayload: notification,
+    eventType: "assistant.notification.rpc-cursor-test",
+    eventPayload: { runId: notification.source.runId },
+    idempotencyKey: `assistant-notification:rpc-cursor-test:${sha256(notificationId)}`,
+    commandPayload: { notification },
   });
 }

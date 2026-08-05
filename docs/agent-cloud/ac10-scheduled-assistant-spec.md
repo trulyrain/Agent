@@ -1,6 +1,6 @@
 # AC-10 Scheduled Assistant 실행 규격
 
-상태: **AC-10A~D loopback/mock Provider executor 및 AC-10E Host notification core 구현, 실제 consumer·승인 알림·운영 결합 canary·AC-10F~G 보류**
+상태: **AC-10A~D loopback/mock Provider executor, AC-10E Host notification core와 AC-10F notification API·Inbox·Settings·page-open Web consumer 첫 slice 구현. Scheduled CRUD/history·승인 알림·native/closed-page delivery·운영 결합 canary·AC-10G 보류**
 작성 기준일: 2026-08-05
 
 ## 목표
@@ -141,15 +141,43 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
   ledger와 job을 원자적으로 suppress한다.
 - policy, read와 archive mutation은 expected version + idempotency key로 exact replay된다.
   notification 목록은 생성시각/project/state를 SQL에서 먼저 필터·정렬한 뒤 bounded limit을
-  적용한다. cursor pagination은 AC-10F API에서 추가한다.
-- 현재 구현은 Host ledger/RPC 경계다. page-open Web Notification consumer, native desktop
-  toast, ledger 기반 Inbox/Settings와 approval gate 알림은 구현되지 않았다. 브라우저가 닫힌
-  상태의 push는 subscription/VAPID 및 AC-07 원격 보안 gate 없이는 지원하지 않는다.
+  적용한다. `(createdAt, notificationId)` keyset과 opaque cursor는 같은 timestamp에서도
+  page 중복·누락을 막고 filter-before-limit 및 DB restart continuation을 유지한다.
+
+### AC-10F notification Web slice
+
+- same-origin loopback API는 Host cursor를 Project/state 필터와 일치 검증하는 opaque Web cursor로
+  투영하고 최대 50개만 허용한다. Inbox list/detail 공개 projection은 Host의
+  execution/dispatch/schedule reference와 delivery 내부 identity를 반환하지 않는다. delivery
+  claim endpoint는 ACK/defer에 필요한 opaque `jobId`, attempt와 lease 만료 시각만 별도
+  반환한다. cursor는 pagination token이며 권한 경계가 아니다. 성공과 오류 응답은 모두
+  `no-store`다.
+- policy/read/archive mutation은 browser operation UUID에서 서버가 Host idempotency key를
+  파생하며, lost-response replay 뒤에도 authoritative current aggregate를 다시 읽어 과거
+  version이 UI를 되돌리지 않게 한다. browser consumer/channel, 한 번에 1건, 60초 lease와
+  defer code/delay는 서버가 고정한다. desktop 활성화 입력은 받지 않는다.
+- Settings의 알림 정책은 기존 Ari JSON과 분리된 Host 정책으로 저장한다. browser permission
+  prompt는 명시적인 사용자 버튼에서만 호출하며, permission 승인 전 channel enable을
+  차단한다. native desktop과 closed-page push는 사용 불가로 표시한다.
+- Inbox는 기존 live Run 항목을 유지하면서 Host ledger의 unread/read/archived 항목과 cursor
+  더 보기를 결합한다. ledger 장애가 Chat/Work bootstrap 또는 기존 승인 Inbox를 차단하지
+  않으며, item을 열 때 exact Project/Thread/Run으로 이동하고 version-fenced read를 기록한다.
+- page-open consumer는 exact loopback·visible document·이미 granted permission에서만 claim한다.
+  content-free 고정 문구와 stable notification tag를 사용하고 표시 성공 뒤에만 ACK한다.
+  표시 실패만 고정 defer하며 표시 뒤 ACK 응답 유실은 defer하지 않는다. ACK/defer의 응답
+  유실 재시도는 아직 durable receipt가 아니므로 exact delivery replay를 보장한다고 주장하지
+  않는다.
+- approval gate notification producer, native desktop toast, 브라우저 종료 뒤 push와
+  Schedule create/edit/pause/resume/archive/history UI는 아직 구현되지 않았다. 브라우저가
+  닫힌 상태의 push는 subscription/VAPID 및 AC-07 원격 보안 gate 없이는 지원하지 않는다.
+- 현 notification list는 generic aggregate JSON을 filter/order하므로 장기 원장에서는 전체
+  scan/sort 비용이 증가한다. AC-10G 운영 전 dedicated indexed projection 또는 명시적 보존
+  상한과 성능 canary를 추가해야 한다.
 
 ## 아직 활성화하지 않는 기능
 
-- Web API와 Scheduled UI
-- 실제 Web Notification/native OS toast consumer와 approval-required 생성 경로
+- Schedule create/edit/pause/resume/archive/history UI
+- native OS toast, closed-page push와 approval-required 생성 경로
 - 예산 예약과 background approval
 - Host due dispatch → Web claim/renew → immutable package instruction load → 실제 운영 Provider
   → ack를 한 번에 검증하는 결합 canary
@@ -229,9 +257,23 @@ Ari가 PC 재시작을 넘어 one-off·반복 Work를 정해진 지역 시간에
 - policy/read/archive lost-response exact replay와 생성시각/project/state 선필터 목록
 - notification/outbox/job payload의 objective/result/error/provider/model/path/request hash·ref 원문 0
 
+## AC-10F notification Web evidence
+
+- Host keyset cursor의 equal timestamp, project/state 선필터, malformed cursor, DB restart와
+  authenticated RPC round-trip 검증
+- same-origin API의 filter-consistent cursor, public projection, server-fixed browser claim/ACK/defer,
+  desktop enable 차단, bounded JSON/content-type 거절, current aggregate replay와 모든 오류
+  `no-store`
+- Settings의 explicit permission gate, quiet-hours/IANA validation과 독립 Host save boundary
+- page-open consumer의 display-before-ACK, display failure-only defer와 ACK-loss no-defer
+- notification unit/API contract 집중 검증 6 files / 51 tests와 전체 gate 211 files / 1,448
+  tests, typecheck, Agent Host build, production build, restart recovery와 secret scan을 통과했다.
+  mocked policy API와 fake Notification 기반 Settings E2E는 desktop/768px/360px 3개 viewport에서
+  통과했지만 실제 Host→Inbox→OS notification→ACK 결합 canary로 해석하지 않는다.
+
 ## Rollback
 
-AC-10A~E는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
+AC-10A~E와 AC-10F notification Web slice는 DB schema migration을 추가하지 않고 기존 `aggregate_states`,
 `durable_commands`, `outbox_events`, `queue_jobs`만 사용한다. 코드를 rollback해도
 기존 AC-09 경로와 schema v9에는 영향이 없다. 미지원
 `assistant.schedule.dispatch` 및 notification delivery job은 generic worker가 claim하지

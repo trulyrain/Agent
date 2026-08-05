@@ -401,9 +401,12 @@ describe("AC-10E durable notification ledger", () => {
       timestamp: "2026-08-05T11:00:00.000Z",
     } as const;
     expect(journal.updatePolicy(policyInput)).toMatchObject({ replayed: false });
-    expect(journal.updatePolicy(policyInput)).toMatchObject({
+    expect(journal.updatePolicy({
+      ...policyInput,
+      timestamp: "2026-08-05T11:00:09.000Z",
+    })).toMatchObject({
       replayed: true,
-      policy: { version: 1 },
+      policy: { version: 1, updatedAt: policyInput.timestamp },
     });
     expect(() => journal.updatePolicy({
       ...policyInput,
@@ -421,9 +424,16 @@ describe("AC-10E durable notification ledger", () => {
       replayed: false,
       policy: { version: 2, channels: { browser: true, desktop: false } },
     });
-    expect(journal.updatePolicy(policyInput)).toMatchObject({
+    expect(journal.updatePolicy({
+      ...policyInput,
+      timestamp: "2026-08-05T11:00:10.000Z",
+    })).toMatchObject({
       replayed: true,
-      policy: { version: 1, channels: { browser: false, desktop: false } },
+      policy: {
+        version: 1,
+        channels: { browser: false, desktop: false },
+        updatedAt: policyInput.timestamp,
+      },
     });
     const lease = database.acquireLease(
       "scheduler",
@@ -454,9 +464,12 @@ describe("AC-10E durable notification ledger", () => {
       timestamp: "2026-08-05T11:01:00.000Z",
     } as const;
     expect(journal.markRead(readInput)).toMatchObject({ replayed: false });
-    expect(journal.markRead(readInput)).toMatchObject({
+    expect(journal.markRead({
+      ...readInput,
+      timestamp: "2026-08-05T11:01:09.000Z",
+    })).toMatchObject({
       replayed: true,
-      notification: { state: "read", version: 2 },
+      notification: { state: "read", version: 2, updatedAt: readInput.timestamp },
     });
     expect(() => journal.markRead({
       ...readInput,
@@ -472,13 +485,23 @@ describe("AC-10E durable notification ledger", () => {
       timestamp: "2026-08-05T11:02:00.000Z",
     } as const;
     expect(journal.archive(archiveInput)).toMatchObject({ replayed: false });
-    expect(journal.archive(archiveInput)).toMatchObject({
+    expect(journal.archive({
+      ...archiveInput,
+      timestamp: "2026-08-05T11:02:09.000Z",
+    })).toMatchObject({
       replayed: true,
-      notification: { state: "archived", version: 3 },
+      notification: {
+        state: "archived",
+        version: 3,
+        updatedAt: archiveInput.timestamp,
+      },
     });
-    expect(journal.markRead(readInput)).toMatchObject({
+    expect(journal.markRead({
+      ...readInput,
+      timestamp: "2026-08-05T11:03:00.000Z",
+    })).toMatchObject({
       replayed: true,
-      notification: { state: "read", version: 2 },
+      notification: { state: "read", version: 2, updatedAt: readInput.timestamp },
     });
     expect(() => journal.archive({
       ...archiveInput,
@@ -540,6 +563,100 @@ describe("AC-10E durable notification ledger", () => {
     }
     expect(journal.list({ projectId: targetProject, limit: 10 }))
       .toMatchObject([{ notificationId: "assistant-notification:bulk-500" }]);
+    database.close();
+  });
+
+  it("pages by createdAt and notificationId across restart after applying filters", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-notification-cursor-"));
+    directories.push(directory);
+    const databasePath = path.join(directory, "host.sqlite");
+    let database = new AgentHostDatabase(databasePath);
+    const targetProject = "33333333-3333-4333-8333-333333333333";
+    const otherProject = "44444444-4444-4444-8444-444444444444";
+
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-other-project",
+      projectId: otherProject,
+      createdAt: "2026-08-05T12:03:00.000Z",
+    });
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-read",
+      projectId: targetProject,
+      state: "read",
+      createdAt: "2026-08-05T12:02:00.000Z",
+    });
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-newer",
+      projectId: targetProject,
+      createdAt: "2026-08-05T12:01:00.000Z",
+    });
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-same-b",
+      projectId: targetProject,
+      createdAt: "2026-08-05T12:00:00.000Z",
+    });
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-same-a",
+      projectId: targetProject,
+      createdAt: "2026-08-05T12:00:00.000Z",
+    });
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-older",
+      projectId: targetProject,
+      createdAt: "2026-08-05T11:59:00.000Z",
+    });
+
+    const first = new AssistantNotificationJournal(database).listPage({
+      projectId: targetProject,
+      state: "unread",
+      limit: 2,
+    });
+    expect(first.notifications.map(({ notificationId }) => notificationId))
+      .toEqual([
+        "assistant-notification:cursor-newer",
+        "assistant-notification:cursor-same-b",
+      ]);
+    expect(first.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/u);
+
+    database.close();
+    database = new AgentHostDatabase(databasePath);
+    const second = new AssistantNotificationJournal(database).listPage({
+      projectId: targetProject,
+      state: "unread",
+      limit: 2,
+      cursor: first.nextCursor!,
+    });
+    expect(second).toMatchObject({
+      notifications: [
+        { notificationId: "assistant-notification:cursor-same-a" },
+        { notificationId: "assistant-notification:cursor-older" },
+      ],
+    });
+    expect(second.nextCursor).toBeUndefined();
+    database.close();
+  });
+
+  it("rejects malformed and invalid-integrity list cursors without returning data", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-notification-cursor-invalid-"));
+    directories.push(directory);
+    const database = new AgentHostDatabase(path.join(directory, "host.sqlite"));
+    const journal = new AssistantNotificationJournal(database);
+    seedListNotification(database, {
+      notificationId: "assistant-notification:cursor-invalid",
+      projectId: "33333333-3333-4333-8333-333333333333",
+      createdAt: "2026-08-05T12:00:00.000Z",
+    });
+
+    expect(() => journal.listPage({ cursor: "not+base64" }))
+      .toThrow();
+    const forged = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      createdAt: "2026-08-05T12:00:00.000Z",
+      notificationId: "assistant-notification:cursor-invalid",
+      integrity: "0".repeat(64),
+    }), "utf8").toString("base64url");
+    expect(() => journal.listPage({ cursor: forged }))
+      .toThrow(/cursor is invalid/iu);
     database.close();
   });
 
@@ -653,4 +770,51 @@ function claimExecution(
 
 function reference(value: string): string {
   return `sha256:${sha256(value)}`;
+}
+
+function seedListNotification(
+  database: AgentHostDatabase,
+  input: {
+    notificationId: string;
+    projectId: string;
+    createdAt: string;
+    state?: "unread" | "read" | "archived";
+  },
+) {
+  const state = input.state ?? "unread";
+  const notification = assistantNotificationSchema.parse({
+    schemaVersion: 1,
+    notificationId: input.notificationId,
+    version: 1,
+    source: {
+      sourceKind: "scheduled-work",
+      executionRef: reference(`execution:${input.notificationId}`),
+      dispatchRef: reference(`dispatch:${input.notificationId}`),
+      scheduleRef: reference(`schedule:${input.notificationId}`),
+      scheduleVersion: 1,
+      projectId: input.projectId,
+      threadId: "55555555-5555-4555-8555-555555555555",
+      runId: `scheduled-run:${sha256(input.notificationId).slice(0, 48)}`,
+    },
+    kind: "completed",
+    outcomeCode: "completed",
+    state,
+    deliveries: {
+      browser: { state: "disabled" },
+      desktop: { state: "disabled" },
+    },
+    createdAt: input.createdAt,
+    updatedAt: input.createdAt,
+  });
+  database.transitionAssistantNotificationState({
+    aggregateType: "assistant-notification",
+    aggregateId: notification.notificationId,
+    expectedVersion: 0,
+    nextState: state,
+    statePayload: notification,
+    eventType: "assistant.notification.cursor-test",
+    eventPayload: { runId: notification.source.runId },
+    idempotencyKey: `assistant-notification:cursor-test:${sha256(input.notificationId)}`,
+    commandPayload: { notification },
+  });
 }

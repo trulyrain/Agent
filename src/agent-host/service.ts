@@ -931,7 +931,10 @@ export class AgentHostService {
           request.params,
         );
         return assistantNotificationPolicyUpdateResultSchema.parse(
-          this.assistantNotifications.updatePolicy(input),
+          this.assistantNotifications.updatePolicy({
+            ...input,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
         );
       }
       case "assistant.notification.get": {
@@ -942,16 +945,19 @@ export class AgentHostService {
       }
       case "assistant.notification.list": {
         const input = assistantNotificationListParamsSchema.parse(request.params);
-        return assistantNotificationListResultSchema.parse({
-          notifications: this.assistantNotifications.list(input),
-        });
+        return assistantNotificationListResultSchema.parse(
+          this.assistantNotifications.listPage(input),
+        );
       }
       case "assistant.notification.markRead": {
         const input = assistantNotificationTransitionParamsSchema.parse(
           request.params,
         );
         return assistantNotificationTransitionResultSchema.parse(
-          this.assistantNotifications.markRead(input),
+          this.assistantNotifications.markRead({
+            ...input,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
         );
       }
       case "assistant.notification.archive": {
@@ -959,7 +965,10 @@ export class AgentHostService {
           request.params,
         );
         return assistantNotificationTransitionResultSchema.parse(
-          this.assistantNotifications.archive(input),
+          this.assistantNotifications.archive({
+            ...input,
+            timestamp: new Date(this.now()).toISOString(),
+          }),
         );
       }
       case "assistant.notification.delivery.claim": {
