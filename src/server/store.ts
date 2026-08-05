@@ -125,6 +125,28 @@ type ThreadUpdate = Partial<
     "projectId" | "title" | "mode" | "status" | "pinnedAt" | "temporary" | "expiresAt" | "lastMessageAt"
   >
 >;
+
+/**
+ * Optional optimistic-concurrency fence for legacy-compatible Store methods.
+ *
+ * Omitting this argument preserves the existing internal call contract. New
+ * lifecycle coordination code must pass the exact `updatedAt` read from the
+ * same source snapshot that was committed to Agent Host.
+ */
+export interface UpdatedAtCas {
+  expectedUpdatedAt: string;
+}
+
+export interface ThreadUpdatedAtCas extends UpdatedAtCas {
+  /** Required when the patch moves the Thread to another Project. */
+  targetProjectExpectedUpdatedAt?: string;
+}
+
+export interface ProjectWorkspaceBindingCas {
+  expectedProjectUpdatedAt: string;
+  operationId: string;
+}
+
 export type AriSettingsUpdate = Partial<{
   theme: AriSettings["theme"];
   language: AriSettings["language"];
@@ -736,33 +758,42 @@ export class AriJsonStore {
     return (await this.snapshot()).projects.find((project) => project.id === id);
   }
 
-  async updateProject(id: string, patch: ProjectUpdate): Promise<Project> {
+  async updateProject(
+    id: string,
+    patch: ProjectUpdate,
+    cas?: UpdatedAtCas,
+  ): Promise<Project> {
+    const detachedPatch = structuredClone(patch);
+    const detachedCas = cas ? structuredClone(cas) : undefined;
     return this.mutate((data) => {
       const project = required(data.projects.find((item) => item.id === id), "Project", id);
-      if (patch.name !== undefined) project.name = requiredText(patch.name, "Project name");
-      if (patch.description !== undefined) project.description = patch.description.trim();
-      if (patch.instructions !== undefined) project.instructions = patch.instructions.trim();
-      if (patch.sensitivity !== undefined) project.sensitivity = patch.sensitivity;
-      if (patch.status !== undefined) {
+      assertUpdatedAtCas(project, detachedCas, "Project");
+      if (detachedPatch.name !== undefined) project.name = requiredText(detachedPatch.name, "Project name");
+      if (detachedPatch.description !== undefined) project.description = detachedPatch.description.trim();
+      if (detachedPatch.instructions !== undefined) project.instructions = detachedPatch.instructions.trim();
+      if (detachedPatch.sensitivity !== undefined) project.sensitivity = detachedPatch.sensitivity;
+      if (detachedPatch.status !== undefined) {
         if (
-          patch.status === "archived" &&
+          detachedPatch.status === "archived" &&
           project.status === "active" &&
           data.projects.filter((item) => item.status === "active" && item.id !== id).length === 0
         ) {
           throw new StoreConflictError("At least one active project must remain.");
         }
-        project.status = patch.status;
+        project.status = detachedPatch.status;
       }
-      if (patch.pinnedAt !== undefined) project.pinnedAt = patch.pinnedAt || undefined;
-      project.updatedAt = isoNow();
+      if (detachedPatch.pinnedAt !== undefined) project.pinnedAt = detachedPatch.pinnedAt || undefined;
+      project.updatedAt = nextUpdatedAt(project.updatedAt);
       return project;
     });
   }
 
-  async deleteProject(id: string): Promise<void> {
+  async deleteProject(id: string, cas?: UpdatedAtCas): Promise<void> {
+    const detachedCas = cas ? structuredClone(cas) : undefined;
     await this.mutate((data) => {
       const index = data.projects.findIndex((project) => project.id === id);
       if (index < 0) throw new StoreNotFoundError("Project", id);
+      assertUpdatedAtCas(data.projects[index], detachedCas, "Project");
       if (data.projects.filter((project) => project.status === "active" && project.id !== id).length === 0) {
         throw new StoreConflictError("At least one active project must remain.");
       }
@@ -854,16 +885,33 @@ export class AriJsonStore {
     return (await this.snapshot()).threads.find((thread) => thread.id === id);
   }
 
-  async updateThread(id: string, patch: ThreadUpdate): Promise<Thread> {
+  async updateThread(
+    id: string,
+    patch: ThreadUpdate,
+    cas?: ThreadUpdatedAtCas,
+  ): Promise<Thread> {
+    const detachedPatch = structuredClone(patch);
+    const detachedCas = cas ? structuredClone(cas) : undefined;
     return this.mutate((data) => {
       const thread = required(data.threads.find((item) => item.id === id), "Thread", id);
       const now = isoNow();
       const previousProjectId = thread.projectId;
-      if (patch.projectId !== undefined && patch.projectId !== previousProjectId) {
+      assertUpdatedAtCas(thread, detachedCas, "Thread");
+      if (detachedPatch.projectId !== undefined && detachedPatch.projectId !== previousProjectId) {
+        if (detachedCas && !detachedCas.targetProjectExpectedUpdatedAt) {
+          throw new StoreValidationError(
+            "A strict Thread move requires the target Project updatedAt value.",
+          );
+        }
         const targetProject = required(
-          data.projects.find((item) => item.id === patch.projectId),
+          data.projects.find((item) => item.id === detachedPatch.projectId),
           "Project",
-          patch.projectId,
+          detachedPatch.projectId,
+        );
+        assertExpectedUpdatedAt(
+          targetProject,
+          detachedCas?.targetProjectExpectedUpdatedAt,
+          "Target Project",
         );
         if (targetProject.status !== "active") {
           throw new StoreConflictError("Threads can only be moved to an active project.");
@@ -875,10 +923,10 @@ export class AriJsonStore {
           new Set([id]),
           "A thread with an active Runtime Chat cannot be moved.",
         );
-        thread.projectId = patch.projectId;
+        thread.projectId = detachedPatch.projectId;
         for (const run of data.runs) {
           if (run.threadId === id) {
-            run.projectId = patch.projectId;
+            run.projectId = detachedPatch.projectId;
             run.updatedAt = now;
           }
         }
@@ -887,15 +935,15 @@ export class AriJsonStore {
             session.schemaVersion === 2 &&
             session.threadId === id
           ) {
-            session.projectId = patch.projectId;
+            session.projectId = detachedPatch.projectId;
             session.revision += 1;
             session.updatedAt = now;
           }
         }
         touchProject(data, previousProjectId, now);
       }
-      if (patch.title !== undefined) thread.title = requiredText(patch.title, "Thread title");
-      if (patch.mode !== undefined && patch.mode !== thread.mode) {
+      if (detachedPatch.title !== undefined) thread.title = requiredText(detachedPatch.title, "Thread title");
+      if (detachedPatch.mode !== undefined && detachedPatch.mode !== thread.mode) {
         if (
           data.messages.some((message) => message.threadId === thread.id) ||
           data.runs.some((run) => run.threadId === thread.id) ||
@@ -909,44 +957,69 @@ export class AriJsonStore {
             "Chat and Work mode cannot change after a conversation starts.",
           );
         }
-        thread.mode = patch.mode;
+        thread.mode = detachedPatch.mode;
       }
-      if (patch.status !== undefined) thread.status = patch.status;
-      if (patch.pinnedAt !== undefined) thread.pinnedAt = patch.pinnedAt || undefined;
-      if (patch.lastMessageAt !== undefined) thread.lastMessageAt = patch.lastMessageAt;
-      if (patch.temporary !== undefined) {
-        thread.temporary = patch.temporary;
-        if (!patch.temporary) thread.expiresAt = undefined;
+      if (detachedPatch.status !== undefined) thread.status = detachedPatch.status;
+      if (detachedPatch.pinnedAt !== undefined) thread.pinnedAt = detachedPatch.pinnedAt || undefined;
+      if (detachedPatch.lastMessageAt !== undefined) thread.lastMessageAt = detachedPatch.lastMessageAt;
+      if (detachedPatch.temporary !== undefined) {
+        thread.temporary = detachedPatch.temporary;
+        if (!detachedPatch.temporary) thread.expiresAt = undefined;
       }
-      if (patch.expiresAt !== undefined) thread.expiresAt = patch.expiresAt || undefined;
-      thread.updatedAt = now;
+      if (detachedPatch.expiresAt !== undefined) thread.expiresAt = detachedPatch.expiresAt || undefined;
+      thread.updatedAt = nextUpdatedAt(thread.updatedAt, now);
       touchProject(data, thread.projectId, thread.updatedAt);
       return thread;
     });
   }
 
-  async deleteThread(id: string): Promise<void> {
+  async deleteThread(id: string, cas?: UpdatedAtCas): Promise<void> {
+    const detachedCas = cas ? structuredClone(cas) : undefined;
     await this.mutate((data) => {
-      const index = data.threads.findIndex((thread) => thread.id === id);
-      if (index < 0) throw new StoreNotFoundError("Thread", id);
-      const runIds = new Set(data.runs.filter((run) => run.threadId === id).map((run) => run.id));
-      assertNoActiveRuns(data, runIds, "A thread with active Work cannot be deleted.");
-      assertNoActiveRuntimeChats(
-        data,
-        new Set([id]),
-        "A thread with an active Runtime Chat cannot be deleted.",
-      );
-      data.threads.splice(index, 1);
-      removeThreadCascade(data, id, runIds);
+      const thread = required(data.threads.find((item) => item.id === id), "Thread", id);
+      assertUpdatedAtCas(thread, detachedCas, "Thread");
+      deleteThreadMutation(data, thread);
       return undefined;
     });
   }
 
-  async closeTemporaryThread(id: string): Promise<void> {
-    const thread = await this.getThread(id);
-    if (!thread) throw new StoreNotFoundError("Thread", id);
-    if (!thread.temporary) throw new StoreConflictError("Only a temporary chat can be closed this way.");
-    await this.deleteThread(id);
+  async closeTemporaryThread(id: string, cas?: UpdatedAtCas): Promise<void> {
+    const detachedCas = cas ? structuredClone(cas) : undefined;
+    await this.mutate((data) => {
+      const thread = required(data.threads.find((item) => item.id === id), "Thread", id);
+      assertUpdatedAtCas(thread, detachedCas, "Thread");
+      if (!thread.temporary) {
+        throw new StoreConflictError("Only a temporary chat can be closed this way.");
+      }
+      deleteThreadMutation(data, thread);
+      return undefined;
+    });
+  }
+
+  async purgeExpiredTemporaryThread(
+    id: string,
+    input: UpdatedAtCas & { now?: string },
+  ): Promise<boolean> {
+    const detachedInput = structuredClone(input);
+    return this.mutate((data) => {
+      const thread = required(data.threads.find((item) => item.id === id), "Thread", id);
+      assertUpdatedAtCas(thread, detachedInput, "Thread");
+      const now = detachedInput.now ?? isoNow();
+      if (
+        !thread.temporary ||
+        !thread.expiresAt ||
+        thread.expiresAt > now ||
+        hasActiveRuntimeChat(data, thread.id)
+      ) {
+        return false;
+      }
+      deleteThreadMutation(
+        data,
+        thread,
+        "An expired temporary chat still has active Work.",
+      );
+      return true;
+    });
   }
 
   async purgeExpiredTemporaryThreads(now = isoNow()): Promise<string[]> {
@@ -2764,12 +2837,37 @@ export class AriJsonStore {
   async bindProjectWorkspace(input: {
     binding: WorkspaceBinding;
     replace: boolean;
+    cas?: ProjectWorkspaceBindingCas;
   }): Promise<WorkspaceBinding> {
+    const detachedInput = structuredClone(input);
     return this.mutate((data) => {
+      assertWorkspaceBindingCas(detachedInput.cas);
+      const binding = detachedInput.cas
+        ? {
+            ...detachedInput.binding,
+            id: workspaceBindingIdForOperation(detachedInput.cas.operationId),
+          }
+        : detachedInput.binding;
+      const existingOperation = detachedInput.cas
+        ? data.workspaceBindings.find((item) => item.id === binding.id)
+        : undefined;
+      if (existingOperation) {
+        if (!sameWorkspaceBindingOperation(existingOperation, binding)) {
+          throw new StoreConflictError(
+            "The workspace binding operation ID was already used for another mutation.",
+          );
+        }
+        return existingOperation;
+      }
       const project = required(
-        data.projects.find((item) => item.id === input.binding.projectId),
+        data.projects.find((item) => item.id === binding.projectId),
         "Project",
-        input.binding.projectId,
+        binding.projectId,
+      );
+      assertExpectedUpdatedAt(
+        project,
+        detachedInput.cas?.expectedProjectUpdatedAt,
+        "Project",
       );
       if (project.status !== "active") {
         throw new StoreConflictError("A workspace can only be connected to an active project.");
@@ -2778,11 +2876,11 @@ export class AriJsonStore {
         (item) => item.projectId === project.id && item.enabled,
       );
       const sameKind = current.filter(
-        (item) => item.kind === input.binding.kind,
+        (item) => item.kind === binding.kind,
       );
-      if (sameKind.length && !input.replace) {
+      if (sameKind.length && !detachedInput.replace) {
         throw new StoreConflictError(
-          `This project already has an active '${input.binding.kind}' workspace binding.`,
+          `This project already has an active '${binding.kind}' workspace binding.`,
         );
       }
       const projectRunIds = new Set(
@@ -2806,7 +2904,7 @@ export class AriJsonStore {
         const fromRevision = existing.revision;
         existing.enabled = false;
         existing.revision += 1;
-        existing.updatedAt = input.binding.createdAt;
+        existing.updatedAt = nextUpdatedAt(existing.updatedAt, binding.createdAt);
         data.registryEvents.push({
           schemaVersion: 1,
           id: `registry-event:${randomUUID()}`,
@@ -2816,21 +2914,22 @@ export class AriJsonStore {
           fromRevision,
           toRevision: existing.revision,
           changedFields: ["enabled"],
-          createdAt: input.binding.createdAt,
+          createdAt: binding.createdAt,
         });
       }
-      data.workspaceBindings.push(input.binding);
+      data.workspaceBindings.push(binding);
       data.registryEvents.push({
         schemaVersion: 1,
         id: `registry-event:${randomUUID()}`,
         entityType: "workspace",
-        entityId: input.binding.id,
+        entityId: binding.id,
         action: "created",
-        toRevision: input.binding.revision,
+        toRevision: binding.revision,
         changedFields: ["projectId", "kind", "rootPath", "access", "status"],
-        createdAt: input.binding.createdAt,
+        createdAt: binding.createdAt,
       });
-      return input.binding;
+      project.updatedAt = nextUpdatedAt(project.updatedAt, binding.updatedAt);
+      return binding;
     });
   }
 
@@ -3204,6 +3303,23 @@ function isTerminalRun(run: WorkRun) {
     run.status === "cancelled" ||
     run.status === "interrupted"
   );
+}
+
+function deleteThreadMutation(
+  data: AriStoreData,
+  thread: Thread,
+  activeWorkMessage = "A thread with active Work cannot be deleted.",
+): void {
+  const runIds = new Set(
+    data.runs.filter((run) => run.threadId === thread.id).map((run) => run.id),
+  );
+  assertNoActiveRuns(data, runIds, activeWorkMessage);
+  assertNoActiveRuntimeChats(
+    data,
+    new Set([thread.id]),
+    "A thread with an active Runtime Chat cannot be deleted.",
+  );
+  removeThreadCascade(data, thread.id, runIds);
 }
 
 function removeThreadCascade(data: AriStoreData, threadId: string, runIds?: ReadonlySet<string>) {
@@ -4119,7 +4235,86 @@ function requiredText(value: string, label: string): string {
 
 function touchProject(data: AriStoreData, id: string, timestamp: string) {
   const project = data.projects.find((item) => item.id === id);
-  if (project) project.updatedAt = timestamp;
+  if (project) project.updatedAt = nextUpdatedAt(project.updatedAt, timestamp);
+}
+
+function assertUpdatedAtCas(
+  value: { updatedAt: string },
+  cas: UpdatedAtCas | undefined,
+  label: string,
+): void {
+  if (!cas) return;
+  if (
+    typeof cas.expectedUpdatedAt !== "string" ||
+    !cas.expectedUpdatedAt.trim()
+  ) {
+    throw new StoreValidationError(`${label} updatedAt CAS is invalid.`);
+  }
+  assertExpectedUpdatedAt(value, cas.expectedUpdatedAt, label);
+}
+
+function assertExpectedUpdatedAt(
+  value: { updatedAt: string },
+  expectedUpdatedAt: string | undefined,
+  label: string,
+): void {
+  if (expectedUpdatedAt === undefined) return;
+  if (typeof expectedUpdatedAt !== "string" || !expectedUpdatedAt.trim()) {
+    throw new StoreValidationError(`${label} updatedAt CAS is invalid.`);
+  }
+  if (value.updatedAt !== expectedUpdatedAt) {
+    throw new StoreConflictError(`${label} changed after it was read.`);
+  }
+}
+
+function assertWorkspaceBindingCas(
+  cas: ProjectWorkspaceBindingCas | undefined,
+): void {
+  if (!cas) return;
+  if (
+    typeof cas.operationId !== "string" ||
+    !cas.operationId.trim() ||
+    cas.operationId !== cas.operationId.trim() ||
+    cas.operationId.length > 200
+  ) {
+    throw new StoreValidationError("Workspace binding operation ID is invalid.");
+  }
+  if (
+    typeof cas.expectedProjectUpdatedAt !== "string" ||
+    !cas.expectedProjectUpdatedAt.trim()
+  ) {
+    throw new StoreValidationError("Workspace binding Project updatedAt CAS is invalid.");
+  }
+}
+
+export function workspaceBindingIdForOperation(operationId: string): string {
+  if (
+    typeof operationId !== "string" ||
+    !operationId.trim() ||
+    operationId !== operationId.trim() ||
+    operationId.length > 200
+  ) {
+    throw new StoreValidationError("Workspace binding operation ID is invalid.");
+  }
+  return `workspace:operation:${sha256(`ari.workspace.binding.v1\0${operationId}`)}`;
+}
+
+function sameWorkspaceBindingOperation(
+  current: WorkspaceBinding,
+  requested: WorkspaceBinding,
+): boolean {
+  const { id: _currentId, createdAt: _currentCreatedAt, updatedAt: _currentUpdatedAt, ...currentIntent } = current;
+  const { id: _requestedId, createdAt: _requestedCreatedAt, updatedAt: _requestedUpdatedAt, ...requestedIntent } = requested;
+  return payloadHash(currentIntent) === payloadHash(requestedIntent);
+}
+
+function nextUpdatedAt(current: string, candidate = isoNow()): string {
+  const currentTime = Date.parse(current);
+  const candidateTime = Date.parse(candidate);
+  if (Number.isFinite(candidateTime) && candidateTime > currentTime) {
+    return new Date(candidateTime).toISOString();
+  }
+  return new Date(currentTime + 1).toISOString();
 }
 
 function byUpdatedDesc<T extends { updatedAt: string }>(left: T, right: T) {

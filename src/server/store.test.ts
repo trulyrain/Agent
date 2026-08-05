@@ -11,6 +11,7 @@ import type {
   UsageEntry,
   WorkRunStatus,
 } from "@/core/types";
+import type { WorkspaceBinding } from "@/core/registry";
 import { AriRuntime, summarizeUsage } from "./runtime";
 import { ProviderGateway } from "./providers/gateway";
 import type {
@@ -25,6 +26,7 @@ import {
   StoreConflictError,
   StoreCorruptError,
   StoreValidationError,
+  workspaceBindingIdForOperation,
 } from "./store";
 import { prepareImport } from "./data-transfer";
 import {
@@ -1464,6 +1466,232 @@ describe("AriRuntime reliability", () => {
   });
 });
 
+describe("AriJsonStore lifecycle CAS", () => {
+  it("applies Project updatedAt CAS atomically while preserving legacy calls", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const disposable = await store.createProject({ name: "Disposable" });
+
+    const contenders = await Promise.allSettled([
+      store.updateProject(project.id, { name: "First winner" }, {
+        expectedUpdatedAt: project.updatedAt,
+      }),
+      store.updateProject(project.id, { name: "Second winner" }, {
+        expectedUpdatedAt: project.updatedAt,
+      }),
+    ]);
+    expect(contenders.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(contenders.filter((result) => result.status === "rejected")).toHaveLength(1);
+
+    const current = await store.getProject(project.id);
+    expect(current?.updatedAt).not.toBe(project.updatedAt);
+    await expect(
+      store.deleteProject(project.id, { expectedUpdatedAt: project.updatedAt }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect(await store.getProject(project.id)).toBeDefined();
+
+    await expect(
+      store.deleteProject(disposable.id, { expectedUpdatedAt: disposable.updatedAt }),
+    ).resolves.toBeUndefined();
+    await expect(store.updateProject(project.id, { description: "legacy" }))
+      .resolves.toMatchObject({ description: "legacy" });
+  });
+
+  it("checks Thread and target Project CAS in the same move mutation", async () => {
+    const store = await createStore();
+    const [source] = await store.listProjects();
+    const target = await store.createProject({ name: "Target" });
+    const thread = await store.createThread({ projectId: source.id, mode: "chat" });
+    const changedTarget = await store.updateProject(
+      target.id,
+      { description: "changed concurrently" },
+      { expectedUpdatedAt: target.updatedAt },
+    );
+
+    await expect(
+      store.updateThread(
+        thread.id,
+        { projectId: target.id },
+        {
+          expectedUpdatedAt: thread.updatedAt,
+          targetProjectExpectedUpdatedAt: target.updatedAt,
+        },
+      ),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect((await store.getThread(thread.id))?.projectId).toBe(source.id);
+
+    await expect(
+      store.updateThread(
+        thread.id,
+        { projectId: target.id },
+        { expectedUpdatedAt: thread.updatedAt },
+      ),
+    ).rejects.toBeInstanceOf(StoreValidationError);
+
+    const moved = await store.updateThread(
+      thread.id,
+      { projectId: target.id },
+      {
+        expectedUpdatedAt: thread.updatedAt,
+        targetProjectExpectedUpdatedAt: changedTarget.updatedAt,
+      },
+    );
+    expect(moved.projectId).toBe(target.id);
+    expect(moved.updatedAt).not.toBe(thread.updatedAt);
+    await expect(
+      store.deleteThread(thread.id, { expectedUpdatedAt: thread.updatedAt }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect(await store.getThread(thread.id)).toBeDefined();
+  });
+
+  it("closes and purges temporary Threads with a single-mutation CAS", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const closeCandidate = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      temporary: true,
+    });
+    const changed = await store.updateThread(
+      closeCandidate.id,
+      { title: "Changed" },
+      { expectedUpdatedAt: closeCandidate.updatedAt },
+    );
+    await expect(
+      store.closeTemporaryThread(closeCandidate.id, {
+        expectedUpdatedAt: closeCandidate.updatedAt,
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.closeTemporaryThread(closeCandidate.id, {
+        expectedUpdatedAt: changed.updatedAt,
+      }),
+    ).resolves.toBeUndefined();
+
+    const first = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      temporary: true,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    });
+    const second = await store.createThread({
+      projectId: project.id,
+      mode: "chat",
+      temporary: true,
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    });
+    const firstChanged = await store.updateThread(
+      first.id,
+      { title: "New title" },
+      { expectedUpdatedAt: first.updatedAt },
+    );
+
+    await expect(
+      store.purgeExpiredTemporaryThread(first.id, {
+        expectedUpdatedAt: first.updatedAt,
+        now: "2026-08-05T00:00:00.000Z",
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    await expect(
+      store.purgeExpiredTemporaryThread(second.id, {
+        expectedUpdatedAt: second.updatedAt,
+        now: "2026-08-05T00:00:00.000Z",
+      }),
+    ).resolves.toBe(true);
+    expect(await store.getThread(first.id)).toBeDefined();
+    expect(await store.getThread(second.id)).toBeUndefined();
+    await expect(
+      store.purgeExpiredTemporaryThread(first.id, {
+        expectedUpdatedAt: firstChanged.updatedAt,
+        now: "2026-08-05T00:00:00.000Z",
+      }),
+    ).resolves.toBe(true);
+  });
+
+  it("binds a workspace with Project CAS and exact operation replay", async () => {
+    const store = await createStore();
+    const [project] = await store.listProjects();
+    const operationId = "workspace-bind-operation-1";
+    const firstInput = workspaceBinding(project.id, "caller-random-id", "C:\\workspace\\one");
+    const first = await store.bindProjectWorkspace({
+      binding: firstInput,
+      replace: false,
+      cas: {
+        expectedProjectUpdatedAt: project.updatedAt,
+        operationId,
+      },
+    });
+    expect(first.id).toBe(workspaceBindingIdForOperation(operationId));
+    expect(first.id).not.toBe(firstInput.id);
+    const afterFirst = await store.getProject(project.id);
+    expect(afterFirst?.updatedAt).not.toBe(project.updatedAt);
+    const eventCount = (await store.snapshot()).registryEvents.length;
+    const restarted = new AriJsonStore({ dataDir: path.dirname(store.filePath) });
+    await restarted.initialize();
+
+    await expect(
+      restarted.bindProjectWorkspace({
+        binding: {
+          ...firstInput,
+          createdAt: "2026-08-05T01:00:00.000Z",
+          updatedAt: "2026-08-05T01:00:00.000Z",
+        },
+        replace: false,
+        cas: {
+          expectedProjectUpdatedAt: project.updatedAt,
+          operationId,
+        },
+      }),
+    ).resolves.toEqual(first);
+    expect((await restarted.snapshot()).registryEvents).toHaveLength(eventCount);
+    expect((await restarted.getProject(project.id))?.updatedAt).toBe(afterFirst?.updatedAt);
+
+    await expect(
+      store.bindProjectWorkspace({
+        binding: { ...firstInput, rootPath: "C:\\workspace\\other" },
+        replace: true,
+        cas: {
+          expectedProjectUpdatedAt: afterFirst!.updatedAt,
+          operationId,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+
+    const replacementInput = workspaceBinding(
+      project.id,
+      "caller-random-id-2",
+      "C:\\workspace\\two",
+    );
+    await expect(
+      store.bindProjectWorkspace({
+        binding: replacementInput,
+        replace: true,
+        cas: {
+          expectedProjectUpdatedAt: project.updatedAt,
+          operationId: "workspace-bind-operation-2",
+        },
+      }),
+    ).rejects.toBeInstanceOf(StoreConflictError);
+    expect((await store.registrySnapshot()).workspaceBindings).toHaveLength(1);
+
+    const replacement = await store.bindProjectWorkspace({
+      binding: replacementInput,
+      replace: true,
+      cas: {
+        expectedProjectUpdatedAt: afterFirst!.updatedAt,
+        operationId: "workspace-bind-operation-2",
+      },
+    });
+    const registry = await store.registrySnapshot();
+    expect(replacement.id).toBe(
+      workspaceBindingIdForOperation("workspace-bind-operation-2"),
+    );
+    expect(registry.workspaceBindings).toHaveLength(2);
+    expect(registry.workspaceBindings.find((item) => item.id === first.id))
+      .toMatchObject({ enabled: false, revision: 2 });
+  });
+});
+
 class DiagnosticProvider implements ModelProvider {
   static readonly secret = "sk-test-diagnostic-secret-123456";
   readonly descriptor: ProviderDescriptor = {
@@ -1554,6 +1782,29 @@ function runtimeChatBinding(
     promptHash: "b".repeat(64),
     promptByteCount: 128,
     ...overrides,
+  };
+}
+
+function workspaceBinding(
+  projectId: string,
+  id: string,
+  rootPath: string,
+): WorkspaceBinding {
+  const now = "2026-08-05T00:00:00.000Z";
+  return {
+    schemaVersion: 1,
+    id,
+    revision: 1,
+    displayName: "Test workspace",
+    enabled: true,
+    managedBy: "user",
+    projectId,
+    kind: "linked-folder",
+    rootPath,
+    access: "read",
+    status: "ready",
+    createdAt: now,
+    updatedAt: now,
   };
 }
 
