@@ -49,6 +49,7 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-09A Managed Tool Runtime Binding 보고서](./ac09a-managed-tool-runtime-report.md): fail-closed Host aggregate/RPC/API와 AC09-01/02 검증 결과
 - [AC-09 Managed Tools & Browser 구현 보고서](./ac09-implementation-report.md): credential/probe/invocation/Browser/UI/orchestrator 구현과 실제 운영 canary evidence
 - [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md): durable Schedule, timezone/DST, dispatch·알림·UI의 단계별 안전 계약
+- [AC-10F-S7 수동 테스트 실행서](./manual-test-runbook-ac10-s7.md): 비용 없는 기본 점검과 선택형 실제 Chat/Work canary, Schedule 보관·복원 체크리스트
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계

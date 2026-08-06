@@ -209,6 +209,11 @@ source branch는 remote에 미리 존재해야 합니다. merge, deploy, delete�
 
 ### 3. 검증 명령
 
+현재 Web/설정/Project/대화/Workspace/Schedule과 선택형 실제 모델 호출을 직접
+검증하려면 [AC-10F-S7 수동 테스트 실행서](docs/agent-cloud/manual-test-runbook-ac10-s7.md)를
+따릅니다. 실제 Provider 예약 실행, hard-kill 복구와 closed-page 알림은 아직 이
+수동 기준선의 완료 항목이 아닙니다.
+
 ```powershell
 npm run check:fast
 npm run check
