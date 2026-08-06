@@ -210,7 +210,8 @@ source branch는 remote에 미리 존재해야 합니다. merge, deploy, delete�
 ### 3. 검증 명령
 
 현재 Web/설정/Project/대화/Workspace/Schedule과 선택형 실제 모델 호출을 직접
-검증하려면 [AC-10F-S7 수동 테스트 실행서](docs/agent-cloud/manual-test-runbook-ac10-s7.md)를
+검증하려면 [공간융합연구소 팀장용 Ari 개인비서 수동 테스트 실행서](docs/agent-cloud/manual-test-runbook-ac10-s7.md)와
+[직접 입력용 Excel 체크리스트](outputs/ari-spatial-lead-manual-test-20260806/Ari_%EA%B3%B5%EA%B0%84%EC%9C%B5%ED%95%A9%EC%97%B0%EA%B5%AC%EC%86%8C_%EA%B0%9C%EC%9D%B8%EB%B9%84%EC%84%9C_%EC%88%98%EB%8F%99%ED%85%8C%EC%8A%A4%ED%8A%B8.xlsx)를
 따릅니다. 실제 Provider 예약 실행, hard-kill 복구와 closed-page 알림은 아직 이
 수동 기준선의 완료 항목이 아닙니다.
 

@@ -49,7 +49,8 @@ Orca는 선택적 runtime adapter로만 검증한다. `orca serve` 또는 JSON C
 - [AC-09A Managed Tool Runtime Binding 보고서](./ac09a-managed-tool-runtime-report.md): fail-closed Host aggregate/RPC/API와 AC09-01/02 검증 결과
 - [AC-09 Managed Tools & Browser 구현 보고서](./ac09-implementation-report.md): credential/probe/invocation/Browser/UI/orchestrator 구현과 실제 운영 canary evidence
 - [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md): durable Schedule, timezone/DST, dispatch·알림·UI의 단계별 안전 계약
-- [AC-10F-S7 수동 테스트 실행서](./manual-test-runbook-ac10-s7.md): 비용 없는 기본 점검과 선택형 실제 Chat/Work canary, Schedule 보관·복원 체크리스트
+- [공간융합연구소 팀장용 Ari 개인비서 수동 테스트 실행서](./manual-test-runbook-ac10-s7.md): 팀 관리·일정·GIS 리서치/기획·컨설팅·교육·개발·문서·품질 업무를 현재 지원 수준과 향후 확장 경계로 나눈 실행 시나리오
+- [직접 입력용 Excel 체크리스트](../../outputs/ari-spatial-lead-manual-test-20260806/Ari_%EA%B3%B5%EA%B0%84%EC%9C%B5%ED%95%A9%EC%97%B0%EA%B5%AC%EC%86%8C_%EA%B0%9C%EC%9D%B8%EB%B9%84%EC%84%9C_%EC%88%98%EB%8F%99%ED%85%8C%EC%8A%A4%ED%8A%B8.xlsx): 11개 시나리오·111개 체크 항목·결함/산출물/Agent 확장 계획을 한 파일에서 기록하고 자동 집계
 - [검증 파이프라인 최적화](./validation-pipeline-optimization.md): 빠른 변경 검증, 캐시 무효화, 준비된 E2E와 최종 전체 gate의 분리
 
 ## 현재 구현과의 관계
