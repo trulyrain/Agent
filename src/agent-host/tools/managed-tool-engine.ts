@@ -11,6 +11,7 @@ import type { ManagedToolAdapterRegistry, ManagedToolCredentialResolver, Managed
 import type { ManagedToolRuntimeJournal } from "./managed-tool-runtime-journal";
 import type { ManagedToolArtifactStore } from "./managed-tool-artifact-store";
 import { managedToolRuntimeProbeParamsSchema, type ManagedToolRuntimeProbeParams } from "./managed-tool-runtime-protocol";
+import { requiresDeploymentHealthSanitization } from "./deployment-health-attestation";
 
 const PROBE_TIMEOUT_MS = 10_000;
 const INVOCATION_TIMEOUT_MS = 60_000;
@@ -119,7 +120,23 @@ export class ManagedToolEngine {
     this.active.set(input.invocationId, controller);
     const timer = setTimeout(() => controller.abort(), Math.min(INVOCATION_TIMEOUT_MS, this.options.invocationTimeoutMs ?? INVOCATION_TIMEOUT_MS));
     try {
-      const result = await adapter.invoke({ runtime, invocation: started, operation: current.operation, arguments: input.arguments, credentials, signal: controller.signal });
+      const rawResult = await adapter.invoke({ runtime, invocation: started, operation: current.operation, arguments: input.arguments, credentials, signal: controller.signal });
+      const healthResult = requiresDeploymentHealthSanitization(runtime.toolId, current.operation);
+      if (healthResult && !adapter.sanitizeResult) throw new InvalidToolOutputError();
+      let result;
+      try {
+        result = adapter.sanitizeResult
+          ? await adapter.sanitizeResult({
+              runtime,
+              invocation: started,
+              operation: current.operation,
+              arguments: input.arguments,
+              result: rawResult,
+            })
+          : rawResult;
+      } finally {
+        if (healthResult) rawResult.output.fill(0);
+      }
       if (result.output.byteLength > MAX_OUTPUT_BYTES) throw new InvalidToolOutputError();
       const decoded = new TextDecoder("utf-8", { fatal: true }).decode(result.output);
       const safe = redactText(decoded, buffers.map((item) => item.toString("utf8")));

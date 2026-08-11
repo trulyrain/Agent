@@ -8,11 +8,19 @@ export type AssistantScheduleTriggerKind = "once" | "daily" | "weekly";
 export type AssistantScheduleSpecialistRole =
   | "researcher"
   | "coder"
+  | "tester"
+  | "architect"
+  | "usage-monitor"
+  | "deployer"
   | "analyst";
 
 const SPECIALIST_ROLE_ORDER: AssistantScheduleSpecialistRole[] = [
   "researcher",
   "coder",
+  "tester",
+  "architect",
+  "usage-monitor",
+  "deployer",
   "analyst",
 ];
 

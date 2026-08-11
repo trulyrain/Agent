@@ -15,6 +15,7 @@ import {
   captureAssistantScheduleScopeCommitment,
   encodeAssistantScheduleInstruction,
   sha256Bytes,
+  type AssistantScheduleSpecialistRole,
 } from "@/server/assistant-schedules/mutations";
 import {
   publicAssistantSchedule,
@@ -177,7 +178,7 @@ async function captureRefreshedBinding(input: {
     projectId: string;
     threadId?: string;
   };
-  specialistRoles: Array<"researcher" | "coder" | "analyst">;
+  specialistRoles: AssistantScheduleSpecialistRole[];
 }) {
   if (!input.schedule.threadId) {
     throw new StoreConflictError(

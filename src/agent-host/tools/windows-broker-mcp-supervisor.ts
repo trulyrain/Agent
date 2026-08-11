@@ -22,7 +22,11 @@ export class WindowsBrokerMcpSupervisor implements ManagedMcpStdioSupervisor {
   constructor(private readonly options: {
     catalog: ManagedToolCommandCatalog;
     transport: WindowsBrokerMcpTransport;
-    resolveWorkspace?: (projectId: string) => Promise<string> | string;
+    resolveWorkspace?: (input: {
+      projectId: string;
+      toolId: string;
+      operation: string;
+    }) => Promise<string> | string;
     probeId?: () => string;
   }) {}
 
@@ -43,7 +47,13 @@ export class WindowsBrokerMcpSupervisor implements ManagedMcpStdioSupervisor {
           invocation: requireInvocation(input.invocation),
           credentialSlotIds,
           ...(input.runtime.workspaceAccess === "read"
-            ? { workspacePath: await this.resolveWorkspace(input.invocation?.provenance.projectId) }
+            ? {
+                workspacePath: await this.resolveWorkspace({
+                  projectId: input.invocation?.provenance.projectId,
+                  toolId: input.runtime.toolId,
+                  operation: input.invocation?.operation,
+                }),
+              }
             : {}),
         });
     return launch.consumeAndDispose((owned) => this.options.transport.open({
@@ -57,11 +67,19 @@ export class WindowsBrokerMcpSupervisor implements ManagedMcpStdioSupervisor {
     }));
   }
 
-  private async resolveWorkspace(projectId?: string): Promise<string> {
-    if (!projectId || !this.options.resolveWorkspace) {
+  private async resolveWorkspace(input: {
+    projectId?: string;
+    toolId: string;
+    operation?: string;
+  }): Promise<string> {
+    if (!input.projectId || !input.operation || !this.options.resolveWorkspace) {
       throw new Error("The Windows Broker MCP workspace resolver is unavailable.");
     }
-    return this.options.resolveWorkspace(projectId);
+    return this.options.resolveWorkspace({
+      projectId: input.projectId,
+      toolId: input.toolId,
+      operation: input.operation,
+    });
   }
 }
 

@@ -61,6 +61,9 @@ export function publicAssistantScheduleDetail(
             schemaVersion: schedule.compositionSummary.schemaVersion,
             capturedAt: schedule.compositionSummary.capturedAt,
             routingPolicy: schedule.compositionSummary.routingPolicy,
+            ...(schedule.compositionSummary.sensitivity
+              ? { sensitivity: schedule.compositionSummary.sensitivity }
+              : {}),
             assignments: schedule.compositionSummary.assignments.map(
               (assignment) => ({
                 role: assignment.role,

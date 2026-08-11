@@ -35,12 +35,12 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
         localTime: "09:00",
         timeZone: "Asia/Seoul",
       },
-      specialistRoles: ["analyst", "researcher"],
+      specialistRoles: ["analyst", "deployer", "usage-monitor", "architect", "tester", "researcher"],
     });
     expect(input).toMatchObject({
       operationId,
       displayName: "정기 조사",
-      specialistRoles: ["researcher", "analyst"],
+      specialistRoles: ["researcher", "tester", "architect", "usage-monitor", "deployer", "analyst"],
       misfirePolicy: "skip",
     });
     expect(assistantScheduleId(input.operationId)).toBe(
@@ -138,11 +138,11 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
     const retained = parseIntent({ mode: "retain" });
     const refreshed = parseIntent({
       mode: "refresh",
-      specialistRoles: ["analyst", "researcher"],
+      specialistRoles: ["analyst", "deployer", "usage-monitor", "architect", "tester", "researcher"],
     });
     const sameCanonicalRefresh = parseIntent({
       mode: "refresh",
-      specialistRoles: ["researcher", "analyst"],
+      specialistRoles: ["researcher", "tester", "architect", "usage-monitor", "deployer", "analyst"],
     });
     const differentRoles = parseIntent({
       mode: "refresh",
@@ -204,8 +204,9 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       item.packageDigestSha256.length === 64 &&
       item.permissionPolicyHash.length === 64)).toBe(true);
     expect(readRegistry).toHaveBeenCalledTimes(1);
-    expect(composition.schemaVersion).toBe(2);
-    if (composition.schemaVersion !== 2) throw new Error("expected v2");
+    expect(composition.schemaVersion).toBe(3);
+    if (composition.schemaVersion !== 3) throw new Error("expected v3");
+    expect(composition.sensitivity).toBe("internal");
     expect(composition.publicIdentitySnapshot.assignments).toEqual([
       {
         role: "main",
@@ -278,7 +279,7 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       } as never,
       now: () => "2026-08-05T00:00:00.000Z",
     });
-    if (composition.schemaVersion !== 2) throw new Error("expected v2");
+    if (composition.schemaVersion !== 3) throw new Error("expected v3");
     expect(composition.publicIdentitySnapshot.assignments.every((item) =>
       item.ownerKind === "runtime" &&
       item.ownerDisplayName === "Codex Runtime")).toBe(true);
@@ -350,8 +351,9 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
     })).rejects.toThrow(/Registry|표시 이름/iu);
   });
 
-  it("fails closed for non-internal projects and unavailable package-backed Agents", async () => {
-    const dependencies = (sensitivity: "public" | "internal") => ({
+  it("passes the exact Project sensitivity to routing and fails closed when package-backed Agents are unavailable", async () => {
+    const resolveAgentModelSelection = vi.fn(async () => undefined);
+    const dependencies = (sensitivity: "public" | "internal" | "confidential") => ({
       runtime: {
         store: {
           getProject: vi.fn(async () => ({
@@ -367,7 +369,7 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
           })),
           registrySnapshot: vi.fn(async () => registrySnapshot()),
         },
-        resolveAgentModelSelection: vi.fn(async () => undefined),
+        resolveAgentModelSelection,
       } as never,
       client: { getAgentPackage: vi.fn() } as never,
       now: () => "2026-08-05T00:00:00.000Z",
@@ -377,13 +379,22 @@ describe("AC-10F-S2 Schedule Web mutation contract", () => {
       projectId,
       threadId,
       specialistRoles: ["researcher"],
-    }, dependencies("public"))).rejects.toThrow(/internal/iu);
+    }, dependencies("public"))).rejects.toThrow(/패키지/iu);
+    expect(resolveAgentModelSelection).toHaveBeenCalledWith(
+      "main",
+      expect.objectContaining({ sensitivity: "public" }),
+    );
+    resolveAgentModelSelection.mockClear();
     await expect(captureAssistantScheduleComposition({
       operationId,
       projectId,
       threadId,
       specialistRoles: ["researcher"],
-    }, dependencies("internal"))).rejects.toThrow(/패키지/iu);
+    }, dependencies("confidential"))).rejects.toThrow(/패키지/iu);
+    expect(resolveAgentModelSelection).toHaveBeenCalledWith(
+      "main",
+      expect.objectContaining({ sensitivity: "confidential" }),
+    );
   });
 
   it.each([

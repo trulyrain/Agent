@@ -13,6 +13,10 @@ import type {
   WorkPlanOrigin,
   WorkRun,
 } from "@/core/types";
+import {
+  deploymentProposalSchema,
+  type DeploymentProposal,
+} from "./deployment-proposal";
 import { pendingWorkClarification } from "./work-clarification";
 
 export interface PublicProject {
@@ -129,7 +133,16 @@ export interface PublicRun {
   status: WorkRun["status"];
   planOrigin?: WorkPlanOrigin;
   completion?: WorkCompletionAssessment;
+  deploymentProposal?: DeploymentProposal;
   mainAgent?: {
+    displayName: string;
+    agentDefinitionId?: string;
+    agentDefinitionRevision?: number;
+    provider?: string;
+    model?: string;
+    reasoningEffort?: RunTask["reasoningEffort"];
+  };
+  planningAgent?: {
     displayName: string;
     agentDefinitionId?: string;
     agentDefinitionRevision?: number;
@@ -384,11 +397,14 @@ export function toPublicRun(
   run: WorkRun & {
     tasks?: readonly RunTask[];
     events?: readonly RunEvent[];
+    deploymentProposal?: DeploymentProposal;
   },
 ): PublicRun {
   const planOrigin = publicPlanOrigin(run.metadata);
   const completion = publicCompletionAssessment(run.metadata);
+  const deploymentProposal = publicDeploymentProposal(run.deploymentProposal);
   const mainAgent = publicMainAgent(run.metadata);
+  const planningAgent = publicPlanningAgent(run.metadata);
   const verificationAssignment = publicVerificationAssignment(run.metadata);
   const clarification = pendingWorkClarification(run.metadata);
   return {
@@ -401,7 +417,11 @@ export function toPublicRun(
     status: run.status,
     ...(planOrigin ? { planOrigin } : {}),
     ...(completion ? { completion } : {}),
+    ...(deploymentProposal
+      ? { deploymentProposal }
+      : {}),
     ...(mainAgent ? { mainAgent } : {}),
+    ...(planningAgent ? { planningAgent } : {}),
     ...(verificationAssignment ? { verificationAssignment } : {}),
     ...(clarification
       ? {
@@ -443,6 +463,11 @@ export function toPublicRun(
   };
 }
 
+function publicDeploymentProposal(value: unknown) {
+  const parsed = deploymentProposalSchema.safeParse(value);
+  return parsed.success ? structuredClone(parsed.data) : undefined;
+}
+
 function publicPlanOrigin(
   metadata: Record<string, JsonValue> | undefined,
 ): WorkPlanOrigin | undefined {
@@ -471,6 +496,33 @@ function publicMainAgent(
       : {}),
     ...(isPublicReasoningEffort(metadata.reasoningEffort)
       ? { reasoningEffort: metadata.reasoningEffort }
+      : {}),
+  };
+}
+
+function publicPlanningAgent(
+  metadata: Record<string, JsonValue> | undefined,
+): PublicRun["planningAgent"] | undefined {
+  const value = metadata?.plannerAgentAssignment;
+  if (!isRecord(value) || typeof value.agentDisplayName !== "string") {
+    return undefined;
+  }
+  return {
+    displayName: value.agentDisplayName.slice(0, 300),
+    ...(typeof value.agentDefinitionId === "string"
+      ? { agentDefinitionId: value.agentDefinitionId.slice(0, 300) }
+      : {}),
+    ...(isSafePositiveInteger(value.agentDefinitionRevision)
+      ? { agentDefinitionRevision: value.agentDefinitionRevision }
+      : {}),
+    ...(typeof value.providerId === "string"
+      ? { provider: value.providerId.slice(0, 300) }
+      : {}),
+    ...(typeof value.model === "string"
+      ? { model: value.model.slice(0, 300) }
+      : {}),
+    ...(isPublicReasoningEffort(value.reasoningEffort)
+      ? { reasoningEffort: value.reasoningEffort }
       : {}),
   };
 }

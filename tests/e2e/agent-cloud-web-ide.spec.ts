@@ -66,6 +66,32 @@ test("AC06 pane tree supports keyboard split, resize, tab move, merge, close, ma
   await expect(page.locator(".workbench-pane")).toHaveCount(2);
 });
 
+test("AC06 Agents panel distinguishes available configurations from user registrations", async ({ page }) => {
+  await page.goto("/");
+  if ((page.viewportSize()?.width ?? 0) <= 850) {
+    await page.getByRole("button", { name: "실행 패널 전환" }).click();
+  }
+  await page.getByRole("button", { name: "IDE 에이전트 화면" }).click();
+  const panel = page.getByRole("region", { name: "Agents pane" });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("구성", { exact: true })).toBeVisible();
+  await expect(panel.getByText("등록", { exact: true })).toHaveCount(0);
+  await expect(panel.getByText("Ari 기본 제공", { exact: true }).first()).toBeVisible();
+  const dimensions = await panel.evaluate((element) => ({
+    clientWidth: element.clientWidth,
+    scrollWidth: element.scrollWidth,
+  }));
+  expect(dimensions.scrollWidth).toBeLessThanOrEqual(dimensions.clientWidth);
+  const accessibility = await new AxeBuilder({ page })
+    .include('[aria-label="Agents pane"]')
+    .analyze();
+  expect(
+    accessibility.violations.filter(
+      (item) => item.impact === "critical" || item.impact === "serious",
+    ),
+  ).toEqual([]);
+});
+
 test("AC09 Tool and Browser workbench surface stays accessible without horizontal overflow", async ({ page }) => {
   await page.route("**/api/managed-browser/sessions*", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [] }) });
@@ -74,7 +100,10 @@ test("AC09 Tool and Browser workbench surface stays accessible without horizonta
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ invocations: [] }) });
   });
   await page.goto("/");
-  await page.keyboard.press("Alt+9");
+  if ((page.viewportSize()?.width ?? 0) <= 850) {
+    await page.getByRole("button", { name: "실행 패널 전환" }).click();
+  }
+  await page.getByRole("button", { name: "IDE Managed Browser 화면" }).click();
   const panel = page.locator(".managed-browser-panel");
   await expect(panel).toBeVisible();
   await expect(panel.getByText("Tools & Browser", { exact: true })).toBeVisible();
@@ -238,8 +267,12 @@ test("AC06 Inbox approves the exact Run and returns to its conversation without 
   });
 
   await page.goto("/");
-  await page.keyboard.press("Alt+5");
-  await expect(page.getByText("해양 디지털트윈 조사 계획")).toBeVisible();
+  const inboxNavigation = page.getByRole("button", { name: "IDE 받은 요청 화면" });
+  await inboxNavigation.focus();
+  await page.keyboard.press("Enter");
+  const inboxPane = page.getByRole("region", { name: "Inbox pane" });
+  await expect(inboxPane).toBeVisible();
+  await expect(inboxPane.getByText("해양 디지털트윈 조사 계획")).toBeVisible();
   const approve = page.getByRole("button", { name: "승인하고 실행" });
   await approve.focus();
   await page.keyboard.press("Enter");
@@ -251,11 +284,7 @@ test("AC06 Inbox approves the exact Run and returns to its conversation without 
 test("AC06 Review and Run surfaces show DAG, immutable provenance, artifacts and usage source", async ({
   page,
   request,
-}, testInfo) => {
-  test.skip(
-    testInfo.project.name !== "desktop-chromium",
-    "Structured Review assertions run once on desktop.",
-  );
+}) => {
   const bootstrap = await (await request.get("/api/bootstrap")).json();
   const now = new Date().toISOString();
   const project = {
@@ -280,7 +309,7 @@ test("AC06 Review and Run surfaces show DAG, immutable provenance, artifacts and
     {
       id: "task-research",
       title: "Cesium 공식 출처 조사",
-      role: "research",
+      role: "researcher",
       agent: "Research Agent",
       status: "completed",
       dependsOn: [],
@@ -316,6 +345,18 @@ test("AC06 Review and Run surfaces show DAG, immutable provenance, artifacts and
         ],
       },
     },
+    {
+      id: "task-deploy",
+      title: "배포 준비 상태 검토",
+      role: "deployer",
+      agent: "Deployment Readiness Agent",
+      status: "completed",
+      dependsOn: ["task-code"],
+      provider: "Codex",
+      model: "gpt-5.6-terra",
+      reasoningEffort: "high",
+      result: "배포 전 검토 항목을 정리했습니다.",
+    },
   ];
   const run = {
     id: "ac06-review-run",
@@ -331,19 +372,66 @@ test("AC06 Review and Run surfaces show DAG, immutable provenance, artifacts and
         notes: ["공식 출처 링크와 산출물 hash를 확인했습니다."],
         agent: "Quality Agent",
       },
-      totalTasks: 2,
-      completedTasks: 2,
+      totalTasks: 3,
+      completedTasks: 3,
       failedTasks: 0,
       skippedTasks: 0,
       notes: [],
     },
     result: "검증된 Release Note를 생성했습니다.",
+    deploymentProposal: {
+      schemaVersion: 1,
+      kind: "deployment-readiness",
+      state: "ready-for-review",
+      generatedAt: now,
+      mutation: { status: "not-authorized", executable: false },
+      readiness: { status: "ready-for-review", blockers: [] },
+      evidence: {
+        deployerTaskStatus: "completed",
+        verificationStatus: "passed",
+        currentRunArtifacts: 1,
+        verifiedCompletedRuns: 1,
+        projectWorktreeResultTasks: 1,
+        artifactIntegrityStatus: "verified",
+        artifactEvidenceCommitment: "e".repeat(64),
+      },
+      requiredChecks: [
+        { id: "rollback-plan", status: "verified", evidenceCount: 1 },
+        { id: "pre-deploy-health", status: "verified", evidenceCount: 1 },
+        { id: "post-deploy-health", status: "missing", evidenceCount: 0 },
+        { id: "exact-payload-approval", status: "user-action-required", evidenceCount: 0 },
+      ],
+      allowedNextActions: ["review", "prepare-r2-forge"],
+      blockedActions: ["deploy", "merge", "delete"],
+      source: {
+        role: "deployer",
+        agent: "Deployment Readiness Agent",
+        provider: "Codex",
+        model: "gpt-5.6-terra",
+      },
+    },
     createdAt: now,
     updatedAt: now,
     completedAt: now,
   };
   const registry = {
     ...bootstrap.registry,
+    forgeConnections: [
+      {
+        schemaVersion: 1,
+        id: "forge-review-github",
+        revision: 2,
+        displayName: "GitHub Review",
+        enabled: true,
+        managedBy: "user",
+        createdAt: now,
+        updatedAt: now,
+        kind: "github",
+        baseUrl: "https://github.com",
+        secretConfigured: true,
+        health: "ready",
+      },
+    ],
     providerConnections: [
       {
         id: "provider-codex",
@@ -451,19 +539,188 @@ test("AC06 Review and Run surfaces show DAG, immutable provenance, artifacts and
       });
     },
   );
+  await page.route(
+    "**/api/runs/ac06-review-run/forge-actions",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schemaVersion: 1,
+          runId: run.id,
+          actions: [{
+            actionId: "forge-action-reviewed",
+            actionKind: "draft-change-request",
+            riskLevel: "R2",
+            state: "applied",
+            version: 3,
+            forge: { kind: "github", displayName: "GitHub Review" },
+            approval: { payloadHash: "a".repeat(64) },
+            receipt: {
+              hash: "b".repeat(64),
+              externalObjectId: "42",
+            },
+            createdAt: now,
+            updatedAt: now,
+            terminalAt: now,
+          }],
+        }),
+      });
+    },
+  );
+  let healthExecutions: Array<Record<string, unknown>> = [];
+  const healthInvocationId = "deployment-health:" + "d".repeat(48);
+  await page.route(
+    "**/api/runs/ac06-review-run/deployment-health",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schemaVersion: 1,
+          runId: run.id,
+          executions: healthExecutions,
+        }),
+      });
+    },
+  );
+  await page.route(
+    "**/api/runs/ac06-review-run/deployment-health/prepare",
+    async (route) => {
+      expect(route.request().postDataJSON()).toEqual({ phase: "pre-deploy" });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schemaVersion: 1,
+          kind: "deployment-health-approval",
+          runId: run.id,
+          phase: "pre-deploy",
+          expectedCommitSha: "4".repeat(40),
+          invocation: {
+            invocationId: healthInvocationId,
+            version: 1,
+            state: "awaiting-approval",
+          },
+          approval: {
+            risk: "R2",
+            required: true,
+            payloadHash: "5".repeat(64),
+            confirmation: "approve-exact-r2-health",
+          },
+        }),
+      });
+    },
+  );
+  await page.route(
+    "**/api/runs/ac06-review-run/deployment-health/execute",
+    async (route) => {
+      expect(route.request().postDataJSON()).toEqual({
+        phase: "pre-deploy",
+        invocationId: healthInvocationId,
+        expectedVersion: 1,
+        approvedPayloadHash: "5".repeat(64),
+        confirmation: "approve-exact-r2-health",
+      });
+      healthExecutions = [{
+        invocationId: healthInvocationId,
+        version: 3,
+        state: "completed",
+        approved: true,
+        phase: "pre-deploy",
+        status: "passed",
+        commitSha: "4".repeat(40),
+        commitment: "6".repeat(64),
+        checks: [
+          { id: "git-head-match", status: "passed", durationMs: 1 },
+          { id: "web-loopback-health", status: "passed", durationMs: 2 },
+          { id: "agent-host-loopback-health", status: "passed", durationMs: 3 },
+        ],
+        bundleId: "deployment-health-1.0.1-win32-x64",
+        bundleManifestHash: "7".repeat(64),
+        usageSource: "unavailable",
+        createdAt: now,
+        updatedAt: now,
+      }];
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schemaVersion: 1,
+          kind: "deployment-health-attestation",
+          runId: run.id,
+          invocation: {
+            invocationId: healthInvocationId,
+            version: 3,
+            state: "completed",
+          },
+          usageTelemetry: "unavailable",
+        }),
+      });
+    },
+  );
 
   await page.goto("/");
-  await page.keyboard.press("Alt+6");
+  if ((page.viewportSize()?.width ?? 0) <= 850) {
+    await page.getByRole("button", { name: "실행 패널 전환" }).click();
+  }
+  await page.getByRole("button", { name: "IDE 검토 화면" }).click();
   await expect(page.getByText("Git provenance")).toBeVisible();
   await expect(page.getByText("docs/cesium-release-note.md")).toBeVisible();
   await expect(page.getByText("Codex CLI / gpt-5.6-terra")).toBeVisible();
   await expect(page.getByText("120 / 80")).toBeVisible();
   await expect(page.getByText("runtime", { exact: true })).toBeVisible();
+  await expect(page.getByText("Deployment Readiness", { exact: true })).toBeVisible();
+  await expect(page.getByText("검토 준비", { exact: true })).toBeVisible();
+  await expect(page.getByText("Rollback 계획 · 검증 근거 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("배포 전 Health check · 검증 근거 1", { exact: true })).toBeVisible();
+  await expect(page.getByText("배포 후 Health check · 배포 후 확인", { exact: true })).toBeVisible();
+  await page.getByText("검증 가능한 증거 파일 형식", { exact: true }).click();
+  await expect(page.getByText(/ops\/rollback-plan\.json/)).toBeVisible();
+  await expect(page.getByText("Exact payload 승인 · 사용자 승인 필요", { exact: true })).toBeVisible();
+  await expect(page.getByText("Forge 승인 이력", { exact: true })).toBeVisible();
+  await expect(page.getByText("Draft PR/MR", { exact: true })).toBeVisible();
+  await expect(page.getByText("외부 객체 42", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(/외부 변경은 아직 승인되지 않았습니다/),
+  ).toBeVisible();
+  const healthRegion = page.getByRole("region", { name: "Trusted Health Runner" });
+  await expect(healthRegion).toBeVisible();
+  await expect(healthRegion.getByText("이 Run의 health 실행 이력이 없습니다.", { exact: true })).toBeVisible();
+  await healthRegion.getByRole("button", { name: "배포 전 검사 준비" }).click();
+  await expect(healthRegion.getByText("배포 전 검사 승인 대기", { exact: true })).toBeVisible();
+  await expect(healthRegion.getByText("444444444444", { exact: true })).toBeVisible();
+  await expect(healthRegion.getByText("555555555555", { exact: true })).toBeVisible();
+  await healthRegion.getByRole("button", { name: "승인 후 실행" }).click();
+  await expect(healthRegion.getByText("배포 전", { exact: true })).toBeVisible();
+  await expect(healthRegion.getByText("통과", { exact: true })).toBeVisible();
+  await expect(healthRegion.getByText(/deployment-health-1\.0\.1-win32-x64/)).toBeVisible();
+  await expect(healthRegion.getByText(/attestation 666666666666/)).toBeVisible();
+  const prepareDraft = page.getByRole("button", { name: "Draft PR/MR 준비" });
+  await expect(prepareDraft).toBeEnabled();
+  await prepareDraft.click();
+  const forgeDialog = page.getByRole("dialog", { name: "Draft PR/MR 준비" });
+  await expect(forgeDialog).toBeVisible();
+  await expect(
+    forgeDialog.getByText(/이 서버 제안은 실행 승인이 아닙니다/),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(forgeDialog).toBeHidden();
 
-  await page.keyboard.press("Alt+1");
+  await page.getByRole("button", { name: "IDE 실행 화면" }).click();
   await expect(page.getByText("Task DAG")).toBeVisible();
   await expect(page.getByText("Stage 1")).toBeVisible();
   await expect(page.getByText("Stage 2")).toBeVisible();
+  await expect(page.getByText("Research Agent · 역할 리서치", { exact: true }))
+    .toBeVisible();
+  await expect(page.getByText("Coder Agent · 역할 코드 구현", { exact: true }))
+    .toBeVisible();
+  await expect(
+    page.getByText("Deployment Readiness Agent · 역할 배포", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.getByText("Stage 3")).toBeVisible();
   await expect(page.getByText("선행: Cesium 공식 출처 조사")).toBeVisible();
   await expect(page.getByText("Codex Runtime")).toBeVisible();
 
@@ -568,6 +825,7 @@ test("AC06 Agent editor restores a historical configuration as a new immutable r
   await expect(page.locator(".agent-form").getByRole("textbox").first()).toHaveValue(
     originalName,
   );
+  await page.getByRole("checkbox", { name: "이 Agent 활성화" }).uncheck();
   await page.getByRole("button", { name: "새 revision 저장" }).click();
   await expect(page.getByText("Agent 구성을 새 revision으로 저장했습니다.")).toBeVisible();
 
@@ -579,7 +837,7 @@ test("AC06 Agent editor restores a historical configuration as a new immutable r
   expect(current).toMatchObject({
     revision: 3,
     displayName: originalName,
-    enabled: true,
+    enabled: false,
   });
   const history = latest.registry.agentDefinitions.filter(
     (item: { familyId: string }) => item.familyId === revisionOne.familyId,

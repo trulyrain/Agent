@@ -46,12 +46,12 @@ export function AgentFleetPanel({
     <div className="ide-data-panel">
       <IdeHeader icon={<Bot size={17} />} title="Agents" onClose={onClose} />
       <div className="ide-data-summary">
-        <div><strong>{agents.length}</strong><span>등록</span></div>
+        <div><strong>{agents.length}</strong><span>구성</span></div>
         <div><strong>{ready}</strong><span>준비</span></div>
         <div><strong>{running}</strong><span>실행 중</span></div>
         <button type="button" onClick={onSettings}><Settings2 size={13} /> Agent 설정</button>
       </div>
-      <div className="fleet-list" role="list" aria-label="Agent fleet">
+      <div className="fleet-list" role="list" aria-label="Agent fleet" tabIndex={0}>
         {agents.map((agent) => (
           <article className={`fleet-card ${agent.state}`} role="listitem" key={agent.id}>
             <header>
@@ -66,6 +66,7 @@ export function AgentFleetPanel({
               </span>
             </header>
             <dl>
+              <div><dt>출처</dt><dd>{agentOriginLabel(agent.managedBy)}</dd></div>
               <div><dt>정책</dt><dd>{agent.selection}</dd></div>
               <div><dt>Runtime</dt><dd>{agent.runtime}</dd></div>
               <div><dt>Model</dt><dd>{agent.model}</dd></div>
@@ -85,13 +86,17 @@ export function AgentFleetPanel({
         {agents.length === 0 && (
           <IdeEmpty
             icon={<Bot size={25} />}
-            title="등록된 Agent가 없습니다"
+            title="사용 가능한 Agent 구성이 없습니다"
             text="Settings에서 역할과 모델 정책을 가진 Agent를 등록하세요."
           />
         )}
       </div>
     </div>
   );
+}
+
+function agentOriginLabel(managedBy: string) {
+  return managedBy === "user" ? "사용자 등록" : "Ari 기본 제공";
 }
 
 export type RepositoryEntry = {

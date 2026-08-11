@@ -30,7 +30,7 @@ afterEach(async () => {
 });
 
 describe("AriRuntime scheduled Work callback", () => {
-  it("prevalidates all frozen assignments and does not repeat Provider calls on replay", async () => {
+  it("prevalidates all frozen assignments and does not repeat Provider calls on replay", { timeout: 30_000 }, async () => {
     vi.stubEnv("ARI_DEMO_MODE", "true");
     const root = await mkdtemp(path.join(os.tmpdir(), "ari-runtime-scheduled-"));
     roots.push(root);
@@ -42,8 +42,12 @@ describe("AriRuntime scheduled Work callback", () => {
     const service = new RegistryService(store);
     const packageRecords = await Promise.all([
       packagedAgent(service, "researcher", "1"),
-      packagedAgent(service, "verifier", "2"),
-      packagedAgent(service, "main", "3"),
+      packagedAgent(service, "tester", "2"),
+      packagedAgent(service, "architect", "3"),
+      packagedAgent(service, "usage-monitor", "4"),
+      packagedAgent(service, "deployer", "7"),
+      packagedAgent(service, "verifier", "5"),
+      packagedAgent(service, "main", "6"),
     ]);
     const catalogs = packageRecords.map(({ agent, role, digest }) => ({
       schemaVersion: 1 as const,
@@ -144,7 +148,15 @@ describe("AriRuntime scheduled Work callback", () => {
       mode: "work",
     });
     const selections = new Map<string, ResolvedAgentModelSelection>();
-    for (const role of ["researcher", "verifier", "main"] as const) {
+    for (const role of [
+      "researcher",
+      "tester",
+      "architect",
+      "usage-monitor",
+      "deployer",
+      "verifier",
+      "main",
+    ] as const) {
       const selected = await runtime.resolveAgentModelSelection(role, {
         mode: "work",
         sensitivity: project!.sensitivity,
@@ -234,8 +246,30 @@ describe("AriRuntime scheduled Work callback", () => {
       completed?.status,
       JSON.stringify({ error: completed?.error, roles: provider.calls.map((call) => call.role) }),
     ).toBe("completed");
-    expect(callsAfterFirst).toBe(3);
+    expect(callsAfterFirst).toBe(7);
     expect(coordinator.validatePrecomposedRun).toHaveBeenCalledTimes(1);
+    const usageMonitoringCall = provider.calls.find(
+      (call) => call.role === "usage-monitor",
+    );
+    expect(usageMonitoringCall?.messages.some((message) =>
+      message.role === "system" &&
+      message.content.includes("Trusted server-owned project usage telemetry")
+    )).toBe(true);
+    expect(usageMonitoringCall?.messages.map((message) => message.content).join("\n"))
+      .not.toContain(objective);
+    const deploymentReadinessCall = provider.calls.find(
+      (call) => call.role === "deployer",
+    );
+    const deploymentReadinessTranscript = deploymentReadinessCall?.messages
+      .map((message) => message.content).join("\n") ?? "";
+    expect(deploymentReadinessTranscript)
+      .toContain("Trusted server-owned deployment readiness snapshot");
+    expect(deploymentReadinessTranscript).toContain('"externalMutation":"disabled"');
+    expect(deploymentReadinessTranscript).not.toContain("rootPath");
+    expect(deploymentReadinessTranscript).not.toContain("baseUrl");
+    expect(deploymentReadinessTranscript).not.toContain("secretRef");
+    expect(deploymentReadinessCall?.workspaceDir).toBeUndefined();
+    expect(deploymentReadinessCall?.toolAllowlist).toEqual([]);
 
     await invoke({
       execution,
@@ -275,6 +309,45 @@ describe("AriRuntime scheduled Work callback", () => {
       expect.any(Error),
     );
 
+    const mismatchedSensitivityComposition: AssistantScheduleComposition = {
+      ...composition,
+      schemaVersion: 3,
+      sensitivity: "public",
+      publicIdentitySnapshot: {
+        schemaVersion: 1,
+        assignments: composition.assignments.map((binding) => ({
+          role: binding.role,
+          agentDisplayName: `${binding.role} Agent`,
+          ownerKind: "provider",
+          ownerDisplayName: "Demo Provider",
+          modelDisplayName: "Demo Model",
+        })),
+      },
+    };
+    mismatchedSensitivityComposition.policySnapshotHash =
+      assistantSchedulePolicySnapshotHash(mismatchedSensitivityComposition);
+    const mismatchedSensitivityExecution: AssistantScheduleExecutionJob = {
+      ...execution,
+      sourceJobId: "source-job:runtime-sensitivity-mismatch",
+      runId: `scheduled-run:${"8".repeat(48)}`,
+      scheduleId: "schedule:runtime-sensitivity-mismatch",
+      composition: mismatchedSensitivityComposition,
+    };
+    await invoke({
+      execution: mismatchedSensitivityExecution,
+      requestBytes: Buffer.from(objective),
+      signal: new AbortController().signal,
+    });
+    expect(provider.calls).toHaveLength(callsAfterFirst);
+    expect(await store.getRun(mismatchedSensitivityExecution.runId))
+      .toBeUndefined();
+    expect(coordinator.failRun).toHaveBeenCalledWith(
+      mismatchedSensitivityExecution.runId,
+      expect.objectContaining({
+        message: expect.stringContaining("sensitivity changed"),
+      }),
+    );
+
     const temporaryExecution: AssistantScheduleExecutionJob = {
       ...execution,
       sourceJobId: "source-job:runtime-temporary",
@@ -308,7 +381,7 @@ describe("AriRuntime scheduled Work callback", () => {
       signal: new AbortController().signal,
     });
     const callsAfterTemporaryRecovery = provider.calls.length;
-    expect(callsAfterTemporaryRecovery).toBe(callsAfterFirst + 3);
+    expect(callsAfterTemporaryRecovery).toBe(callsAfterFirst + 7);
 
     const settlementExecution: AssistantScheduleExecutionJob = {
       ...execution,
@@ -324,7 +397,7 @@ describe("AriRuntime scheduled Work callback", () => {
       signal: new AbortController().signal,
     })).rejects.toThrow("temporary Host settlement failure");
     const callsAfterUnsettledResult = provider.calls.length;
-    expect(callsAfterUnsettledResult).toBe(callsAfterTemporaryRecovery + 3);
+    expect(callsAfterUnsettledResult).toBe(callsAfterTemporaryRecovery + 7);
     expect((await store.getRun(settlementExecution.runId))?.status)
       .toBe("completed");
     expect((await store.listMessages(thread.id)).filter((message) =>
@@ -353,7 +426,7 @@ describe("AriRuntime scheduled Work callback", () => {
       signal: new AbortController().signal,
     })).rejects.toThrow("temporary Host settlement failure");
     const callsAfterMismatch = provider.calls.length;
-    expect(callsAfterMismatch).toBe(callsAfterUnsettledResult + 3);
+    expect(callsAfterMismatch).toBe(callsAfterUnsettledResult + 7);
     await expect(invoke({
       execution: mismatchedExecution,
       requestBytes: Buffer.from(objective),
@@ -418,7 +491,7 @@ class CountingDemoProvider extends DemoProvider {
 
 async function packagedAgent(
   service: RegistryService,
-  role: "researcher" | "verifier" | "main",
+  role: "researcher" | "tester" | "architect" | "usage-monitor" | "deployer" | "verifier" | "main",
   digit: string,
 ) {
   const digest = digit.repeat(64);
@@ -452,7 +525,15 @@ async function packagedAgent(
 function compositionFromSelections(
   selections: ReadonlyMap<string, ResolvedAgentModelSelection>,
 ): AssistantScheduleComposition {
-  const assignments = ["researcher", "verifier", "main"].map((role) => {
+  const assignments = [
+    "researcher",
+    "tester",
+    "architect",
+    "usage-monitor",
+    "deployer",
+    "verifier",
+    "main",
+  ].map((role) => {
     const selection = selections.get(role)!;
     return {
       role,

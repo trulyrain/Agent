@@ -25,6 +25,57 @@ afterEach(async () => {
 });
 
 describe("registered model dispatch selection", () => {
+  it("resolves only an explicit single-role user Agent as the dedicated planner", async () => {
+    vi.stubEnv("ARI_DEMO_MODE", "true");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ari-dedicated-planner-"));
+    directories.push(directory);
+    const store = new AriJsonStore({
+      dataDir: directory,
+      registryEnvironment: { ARI_DEMO_MODE: "true" },
+    });
+    await store.initialize();
+    const runtime = new AriRuntime({
+      store,
+      gateway: new ProviderGateway([new DemoProvider({ enabled: true })]),
+      secrets: new MemorySecretStore(),
+    });
+    await runtime.initialize();
+
+    expect(await runtime.resolveDedicatedAgentModelSelection("planner", {
+      mode: "work",
+      sensitivity: "public",
+    })).toBeUndefined();
+
+    const service = new RegistryService(store);
+    const planner = await service.createAgent({
+      displayName: "My Planning Agent",
+      roles: ["planner"],
+      enabled: true,
+      allowedRuntimeIds: [],
+      allowedModelIds: [],
+      selectionMode: "auto",
+      requiredCapabilities: ["chat"],
+      fallbackPolicy: "policy-routed",
+      defaultReasoning: "auto",
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 1,
+    });
+
+    await expect(runtime.resolveDedicatedAgentModelSelection("planner", {
+      mode: "work",
+      sensitivity: "public",
+    })).resolves.toMatchObject({
+      agentDefinitionId: planner.id,
+      agentDefinitionRevision: planner.revision,
+      agentDisplayName: "My Planning Agent",
+      providerId: "demo",
+      model: "ari-demo-v1",
+    });
+  });
+
   it("resolves every frozen scheduled binding field and rejects drift", async () => {
     vi.stubEnv("ARI_DEMO_MODE", "true");
     const directory = await mkdtemp(path.join(os.tmpdir(), "ari-scheduled-binding-"));
@@ -410,7 +461,7 @@ describe("registered model dispatch selection", () => {
       allowedModelIds: [model.id],
       requiredCapabilities: ["chat", "tools"],
       fallbackPolicy: "none",
-      defaultReasoning: "medium",
+      defaultReasoning: "auto",
       toolAllowlist: ["web-search"],
       permissionPolicyId: "policy:default:ask",
       workspaceAccess: "read",
@@ -449,6 +500,8 @@ describe("registered model dispatch selection", () => {
         permissionPolicyId: "policy:default:ask",
         permissionPolicyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
         agentDefinitionId: agent.id,
+        requestedReasoning: "auto",
+        resolvedReasoning: "medium",
         toolGrant: ["web-search"],
       },
     });

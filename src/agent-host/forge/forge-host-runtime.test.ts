@@ -84,6 +84,21 @@ describe("ForgeHostRuntime", () => {
         actionId: params.actionId,
       }).action,
     ).toEqual(first.action);
+    const history = runtime.list({
+      protocolVersion: FORGE_HOST_PROTOCOL_VERSION,
+      runId: params.runId,
+      limit: 50,
+    });
+    expect(history.actions).toMatchObject([{
+      actionId: params.actionId,
+      actionKind: "draft-change-request",
+      state: "applied",
+      payloadHash: forgePayloadHash(params.action),
+      externalReceiptHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      externalObjectId: "17",
+    }]);
+    expect(JSON.stringify(history)).not.toContain("trulyrain/Agent");
+    expect(JSON.stringify(history)).not.toContain("test-only-host-forge-token");
     fixture.database.close();
   });
 

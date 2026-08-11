@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { payloadHash } from "@/agent-host/canonical";
 import type {
   AssistantScheduleScope,
@@ -59,6 +61,20 @@ export interface AssistantScheduleScopeFenceHost {
   listPendingAssistantScheduleScopes(
     params?: AssistantScheduleScopePendingParams,
   ): Promise<{ scopes: AssistantScheduleScope[]; nextCursor?: string }>;
+  beginAssistantScheduleScopeRecovery(params: {
+    idempotencyKey: string;
+    recoveryId: string;
+  }): Promise<{ acquired: boolean; epoch?: number; expiresAt?: string }>;
+  renewAssistantScheduleScopeRecovery(params: {
+    idempotencyKey: string;
+    recoveryId: string;
+    epoch: number;
+  }): Promise<{ acquired: boolean; epoch?: number; expiresAt?: string }>;
+  endAssistantScheduleScopeRecovery(params: {
+    idempotencyKey: string;
+    recoveryId: string;
+    epoch: number;
+  }): Promise<{ acquired: boolean; epoch?: number; expiresAt?: string }>;
 }
 
 export interface AssistantScheduleScopeFenceStore {
@@ -74,6 +90,8 @@ export type AssistantScheduleScopeFenceErrorCode =
   | "invalid_target"
   | "ambiguous_store_state"
   | "host_reconciliation_required"
+  | "recovery_in_progress"
+  | "recovery_fence_lost"
   | "recovery_limit_exceeded";
 
 /** Fixed, content-free errors suitable for the server API error boundary. */
@@ -655,12 +673,63 @@ export function recoverPendingAssistantScheduleScopes(
   options: { pageSize?: number; maxPages?: number } = {},
 ): Promise<PendingScopeRecoveryResult> {
   return withLifecycleGate(() =>
-    recoverPendingAssistantScheduleScopesInternal(dependencies, options));
+    recoverPendingAssistantScheduleScopesWithHostFence(dependencies, options));
+}
+
+async function recoverPendingAssistantScheduleScopesWithHostFence(
+  dependencies: AssistantScheduleScopeFenceDependencies,
+  options: { pageSize?: number; maxPages?: number },
+): Promise<PendingScopeRecoveryResult> {
+  const recoveryId = randomUUID();
+  const begin = await dependencies.host.beginAssistantScheduleScopeRecovery({
+    idempotencyKey: `scope-recovery:begin:${recoveryId}`,
+    recoveryId,
+  });
+  if (!begin.acquired || begin.epoch === undefined) {
+    throw new AssistantScheduleScopeFenceError(
+      "recovery_in_progress",
+      "Another Schedule lifecycle recovery is already active.",
+      503,
+    );
+  }
+  const epoch = begin.epoch;
+  let completed = false;
+  try {
+    const result = await recoverPendingAssistantScheduleScopesInternal(
+      dependencies,
+      options,
+      async (checkpoint) => {
+        const renewed = await dependencies.host
+          .renewAssistantScheduleScopeRecovery({
+            idempotencyKey:
+              `scope-recovery:renew:${recoveryId}:${epoch}:${checkpoint}`,
+            recoveryId,
+            epoch,
+          });
+        if (!renewed.acquired || renewed.epoch !== epoch) {
+          throw recoveryFenceLost();
+        }
+      },
+    );
+    completed = true;
+    return result;
+  } finally {
+    try {
+      await dependencies.host.endAssistantScheduleScopeRecovery({
+        idempotencyKey: `scope-recovery:end:${recoveryId}:${epoch}`,
+        recoveryId,
+        epoch,
+      });
+    } catch (error) {
+      if (completed) throw error;
+    }
+  }
 }
 
 async function recoverPendingAssistantScheduleScopesInternal(
   dependencies: AssistantScheduleScopeFenceDependencies,
   options: { pageSize?: number; maxPages?: number } = {},
+  renewFence: (checkpoint: number) => Promise<void>,
 ): Promise<PendingScopeRecoveryResult> {
   const pageSize = Math.max(1, Math.min(500, options.pageSize ?? 100));
   const maxPages = Math.max(1, Math.min(1_000, options.maxPages ?? 100));
@@ -671,8 +740,10 @@ async function recoverPendingAssistantScheduleScopesInternal(
   };
   const seenCursors = new Set<string>();
   let afterScopeKey: string | undefined;
+  let checkpoint = 0;
 
   while (result.pages < maxPages) {
+    await renewFence(checkpoint++);
     const page = await dependencies.host.listPendingAssistantScheduleScopes({
       limit: pageSize,
       ...(afterScopeKey ? { afterScopeKey } : {}),
@@ -733,7 +804,10 @@ async function recoverPendingAssistantScheduleScopesInternal(
       }
     }
 
-    if (!page.nextCursor) return result;
+    if (!page.nextCursor) {
+      await renewFence(checkpoint);
+      return result;
+    }
     if (seenCursors.has(page.nextCursor)) {
       throw new AssistantScheduleScopeFenceError(
         "recovery_limit_exceeded",
@@ -1332,6 +1406,14 @@ function reconciliationRequired() {
   return new AssistantScheduleScopeFenceError(
     "host_reconciliation_required",
     "The Schedule lifecycle fence requires private Host reconciliation.",
+    503,
+  );
+}
+
+function recoveryFenceLost() {
+  return new AssistantScheduleScopeFenceError(
+    "recovery_fence_lost",
+    "The Schedule lifecycle recovery fence expired or changed.",
     503,
   );
 }

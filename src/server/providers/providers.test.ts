@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { AntigravityCliProvider } from "./antigravity-cli";
+import { AntigravityCliProvider, antigravityCompleteArguments, parseAntigravityStream } from "./antigravity-cli";
 import { readProviderEnvironment } from "./env";
 import { GeminiNativeProvider } from "./gemini-native";
 import { LocalOpenAICompatibleProvider } from "./local-openai-compatible";
@@ -20,6 +20,96 @@ afterEach(() => {
 });
 
 describe("provider environment", () => {
+  it("passes the Antigravity prompt exactly once without conflicting aliases", () => {
+    const args = antigravityCompleteArguments("Gemini 3.6 Flash (High)", "C:\\workspace", "research this");
+
+    expect(args).toEqual([
+      "--mode", "plan",
+      "--sandbox",
+      "--model", "Gemini 3.6 Flash (High)",
+      "--add-dir", "C:\\workspace",
+      "--prompt", "research this",
+    ]);
+    expect(args).not.toContain("--print");
+  });
+
+  it("parses Antigravity Web Search evidence and CLI-reported usage", () => {
+    const stream = [
+      JSON.stringify({ event: "step_update", step_update: { state: "DONE", step_type: "tool", tool_name: "search_web" } }),
+      JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "[Release](https://github.com/CesiumGS/cesium/releases/tag/1.144)", usage: { input_tokens: 41, output_tokens: 9, total_tokens: 50 } } }),
+    ].join("\n");
+
+    expect(parseAntigravityStream(stream)).toEqual({
+      text: "[Release](https://github.com/CesiumGS/cesium/releases/tag/1.144)",
+      usage: { inputTokens: 41, outputTokens: 9, totalTokens: 50, estimatedCostUsd: 0 },
+      evidence: [{
+        kind: "web-search",
+        status: "completed",
+        sources: [{ url: "https://github.com/CesiumGS/cesium/releases/tag/1.144", domain: "github.com" }],
+      }],
+    });
+    expect(antigravityCompleteArguments("model", "C:\\workspace", "research", true))
+      .toContain("stream-json");
+    expect(antigravityCompleteArguments("model", "C:\\workspace", "research", true))
+      .not.toContain("--add-dir");
+  });
+
+  it("recovers an Antigravity final answer from stream text deltas", () => {
+    const stream = [
+      JSON.stringify({ event: "step_update", step_update: { state: "DONE", step_type: "tool", tool_name: "search_web" } }),
+      JSON.stringify({ event: "step_update", step_update: { state: "DONE", step_type: "agent_response", text_delta: "https://cesium.com/downloads/" } }),
+    ].join("\n");
+
+    expect(parseAntigravityStream(stream)).toMatchObject({
+      text: "https://cesium.com/downloads/",
+      evidence: [{
+        kind: "web-search",
+        status: "completed",
+        sources: [{ url: "https://cesium.com/downloads/", domain: "cesium.com" }],
+      }],
+    });
+  });
+
+  it("records cited sources when Antigravity reads an official URL without a separate search", () => {
+    const stream = [
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          state: "done",
+          step_type: "tool",
+          tool_name: "read_url_content",
+        },
+      }),
+      JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          response: [
+            "Official release: `https://github.com/CesiumGS/cesium/releases/tag/1.144`",
+            "https://github.com/CesiumGS/cesium/blob/1.144/CHANGES.md",
+          ].join("\n"),
+        },
+      }),
+    ].join("\n");
+
+    expect(parseAntigravityStream(stream)).toMatchObject({
+      evidence: [{
+        kind: "web-search",
+        status: "completed",
+        sources: [
+          {
+            url: "https://github.com/CesiumGS/cesium/releases/tag/1.144",
+            domain: "github.com",
+          },
+          {
+            url: "https://github.com/CesiumGS/cesium/blob/1.144/CHANGES.md",
+            domain: "github.com",
+          },
+        ],
+      }],
+    });
+  });
+
   it("does not mark missing credentials as configured", async () => {
     const config = readProviderEnvironment({
       NODE_ENV: "test",

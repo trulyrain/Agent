@@ -16,9 +16,12 @@ import {
   AriOrchestrator,
   createStorePersistence,
   orchestratorInternals,
+  type OrchestratorOptions,
 } from "./orchestrator";
 import { DeterministicModelRouter } from "./router";
 import { AriJsonStore } from "./store";
+import type { UsageMonitoringSnapshot } from "./usage-monitoring";
+import type { DeploymentReadinessSnapshot } from "./deployment-readiness";
 
 class LifecycleProvider implements ModelProvider {
   readonly descriptor: ProviderDescriptor = {
@@ -129,7 +132,15 @@ class LifecycleProvider implements ModelProvider {
         ],
       });
     }
-    if (role === "researcher" || role === "analyst" || role === "coder") {
+    if (
+      role === "researcher" ||
+      role === "analyst" ||
+      role === "coder" ||
+      role === "tester" ||
+      role === "architect" ||
+      role === "usage-monitor" ||
+      role === "deployer"
+    ) {
       this.activeSpecialists += 1;
       this.maxActiveSpecialists = Math.max(
         this.maxActiveSpecialists,
@@ -208,11 +219,18 @@ function modelResponse(text: string, totalTokens: number): ModelResponse {
   };
 }
 
-function fixture() {
+function fixture(
+  options: Pick<OrchestratorOptions, "recordApprovalRequiredNotification"> = {},
+) {
   const provider = new LifecycleProvider();
   const gateway = new ProviderGateway([provider]);
   const router = new DeterministicModelRouter(gateway, "balanced");
-  const orchestrator = new AriOrchestrator({ gateway, router, maxParallel: 3 });
+  const orchestrator = new AriOrchestrator({
+    gateway,
+    router,
+    maxParallel: 3,
+    ...options,
+  });
   return { provider, orchestrator };
 }
 
@@ -379,7 +397,10 @@ describe("AriOrchestrator", () => {
   });
 
   it("waits for approval then runs independent specialists in parallel", async () => {
-    const { provider, orchestrator } = fixture();
+    const recordApprovalRequiredNotification = vi.fn(async () => undefined);
+    const { provider, orchestrator } = fixture({
+      recordApprovalRequiredNotification,
+    });
     const planned = await orchestrator.planWork({
       projectId: "project",
       threadId: "thread",
@@ -387,6 +408,10 @@ describe("AriOrchestrator", () => {
       sensitivity: "confidential",
     });
     expect(planned.run.status).toBe("awaiting_approval");
+    expect(recordApprovalRequiredNotification).toHaveBeenCalledOnce();
+    expect(recordApprovalRequiredNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ id: planned.run.id, status: "awaiting_approval" }),
+    );
     expect(provider.maxActiveSpecialists).toBe(0);
 
     const completed = await orchestrator.approveWork({
@@ -397,6 +422,444 @@ describe("AriOrchestrator", () => {
     expect(completed.response?.text).toBe("final synthesized result");
     expect(completed.taskResults).toHaveLength(2);
     expect(provider.maxActiveSpecialists).toBe(2);
+  });
+
+  it("delegates architecture and test-evidence review to distinct Agents in parallel", async () => {
+    const { provider } = fixture();
+    provider.plannerResponseOverride = JSON.stringify({
+      summary: "Review the target design and its test evidence",
+      tasks: [
+        {
+          id: "architecture",
+          title: "Architecture review",
+          description: "Assess boundaries and operational risk",
+          role: "architect",
+          dependsOn: [],
+        },
+        {
+          id: "test-evidence",
+          title: "Test evidence review",
+          description: "Assess the test plan and supplied execution evidence",
+          role: "tester",
+          dependsOn: [],
+        },
+      ],
+    });
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      maxParallel: 2,
+      resolveAgentModelSelection: async (role) =>
+        role === "architect" || role === "tester" || role === "verifier"
+          ? {
+              agentDefinitionId: `agent:${role}:v1`,
+              agentDefinitionRevision: 1,
+              agentDisplayName: `${role} Agent`,
+              providerId: provider.descriptor.id,
+              model: `${role}-model`,
+              reasoningEffort: "auto",
+              toolAllowlist: [],
+            }
+          : undefined,
+    });
+
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "Review architecture and test evidence",
+      preferredProvider: provider.descriptor.id,
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(completed.run.status).toBe("completed");
+    expect(completed.taskResults).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        role: "architect",
+        agent: "architect Agent",
+        model: "architect-model",
+      }),
+      expect.objectContaining({
+        role: "tester",
+        agent: "tester Agent",
+        model: "tester-model",
+      }),
+    ]));
+    expect(provider.maxActiveSpecialists).toBe(2);
+    const specialistPrompts = provider.requests
+      .filter((request) => request.role === "architect" || request.role === "tester")
+      .map((request) => ({
+        role: request.role,
+        prompt: request.messages.find((message) => message.role === "system")?.content,
+      }));
+    expect(specialistPrompts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        role: "architect",
+        prompt: expect.stringContaining("without claiming implementation changes"),
+      }),
+      expect.objectContaining({
+        role: "tester",
+        prompt: expect.stringContaining("only when the runtime result contains direct execution evidence"),
+      }),
+    ]));
+  });
+
+  it("gives the Usage Monitoring Agent only a trusted project aggregate snapshot", async () => {
+    const provider = new LifecycleProvider();
+    provider.plannerResponseOverride = JSON.stringify({
+      summary: "Review project usage telemetry",
+      tasks: [{
+        id: "usage-review",
+        title: "Usage review",
+        description: "Report measured and unavailable usage",
+        role: "usage-monitor",
+        dependsOn: [],
+      }],
+    });
+    const gateway = new ProviderGateway([provider]);
+    const loadUsageMonitoringSnapshot = vi.fn(
+      async (_projectId: string): Promise<UsageMonitoringSnapshot> => ({
+      schemaVersion: 1 as const,
+      scope: "project" as const,
+      capturedAt: "2026-08-11T00:00:00.000Z",
+      status: "available" as const,
+      requests: 2,
+      measuredRequests: 1,
+      unavailableRequests: 1,
+      costMeasuredRequests: 0,
+      costUnavailableRequests: 2,
+      totalTokens: 30,
+      tokenSources: ["provider_reported", "unavailable"],
+      costSources: ["unavailable"],
+      estimates: [],
+      byProvider: [],
+      byModel: [],
+      byAgent: [],
+      omittedBreakdownRows: { providers: 0, models: 0, agents: 0 },
+      }),
+    );
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      loadUsageMonitoringSnapshot,
+      resolveAgentModelSelection: async (role) =>
+        role === "usage-monitor" || role === "verifier"
+          ? {
+              agentDefinitionId: `agent:${role}:v1`,
+              agentDefinitionRevision: 1,
+              agentDisplayName: `${role} Agent`,
+              providerId: provider.descriptor.id,
+              model: `${role}-model`,
+              reasoningEffort: "auto",
+              toolAllowlist: [],
+            }
+          : undefined,
+    });
+
+    const planned = await orchestrator.planWork({
+      projectId: "project:usage",
+      threadId: "thread:usage",
+      objective: "Analyze this project's model usage",
+      preferredProvider: provider.descriptor.id,
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(completed.run.status).toBe("completed");
+    expect(loadUsageMonitoringSnapshot).toHaveBeenCalledWith("project:usage");
+    const request = provider.requests.find(
+      (candidate) => candidate.role === "usage-monitor",
+    );
+    const trustedSnapshotPrompt = request?.messages.find(
+      (message) => message.role === "system" &&
+        message.content.includes("Trusted server-owned project usage telemetry"),
+    )?.content;
+    expect(trustedSnapshotPrompt).toContain('"unavailableRequests":1');
+    expect(trustedSnapshotPrompt).toContain('"totalTokens":30');
+    expect(trustedSnapshotPrompt).not.toContain("thread:usage");
+    expect(trustedSnapshotPrompt).not.toContain("Analyze this project's model usage");
+    expect(request?.messages.map((message) => message.content).join("\n"))
+      .not.toContain("Analyze this project's model usage");
+  });
+
+  it("fails a Usage Monitoring task closed when its trusted snapshot is unavailable", async () => {
+    const provider = new LifecycleProvider();
+    provider.plannerResponseOverride = JSON.stringify({
+      summary: "Review project usage telemetry",
+      tasks: [{
+        id: "usage-review",
+        title: "Usage review",
+        description: "Report measured and unavailable usage",
+        role: "usage-monitor",
+        dependsOn: [],
+      }],
+    });
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      resolveAgentModelSelection: async (role) =>
+        role === "usage-monitor" || role === "verifier"
+          ? {
+              agentDefinitionId: `agent:${role}:v1`,
+              agentDefinitionRevision: 1,
+              agentDisplayName: `${role} Agent`,
+              providerId: provider.descriptor.id,
+              model: `${role}-model`,
+              reasoningEffort: "auto",
+              toolAllowlist: [],
+            }
+          : undefined,
+    });
+
+    const planned = await orchestrator.planWork({
+      projectId: "project:usage",
+      threadId: "thread:usage",
+      objective: "Analyze project usage",
+      preferredProvider: provider.descriptor.id,
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(completed.taskResults).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        role: "usage-monitor",
+        status: "failed",
+        error: "Usage Monitoring Agent requires a server-owned telemetry snapshot.",
+      }),
+    ]));
+    expect(provider.callsByRole.get("usage-monitor")).toBeUndefined();
+  });
+
+  it("gives the Deployment Readiness Agent bounded evidence and strips execution grants", async () => {
+    const provider = new LifecycleProvider();
+    provider.plannerResponseOverride = JSON.stringify({
+      summary: "Assess release readiness",
+      tasks: [{
+        id: "deployment-readiness",
+        title: "Deployment readiness",
+        description: "Review rollout, health, and rollback evidence",
+        role: "deployer",
+        dependsOn: [],
+      }],
+    });
+    const gateway = new ProviderGateway([provider]);
+    const snapshot: DeploymentReadinessSnapshot = {
+      schemaVersion: 1,
+      scope: "project",
+      capturedAt: "2026-08-11T00:00:00.000Z",
+      status: "ready-for-review",
+      project: { status: "active", sensitivity: "internal" },
+      workspace: { bindings: 1, ready: 1, writable: 1, gitWorktrees: 1 },
+      forge: { connections: 1, ready: 1, credentialReady: 1, kinds: ["github"] },
+      runEvidence: {
+        completedRuns: 2,
+        verifiedCompletedRuns: 2,
+        failedRuns: 0,
+        activeRuns: 0,
+        completedTasks: 4,
+        failedTasks: 0,
+        worktreeResultTasks: 2,
+      },
+      executionPolicy: {
+        externalMutation: "disabled",
+        allowedProposalKinds: ["release-readiness", "forge-push", "draft-change-request"],
+        blockedActionKinds: ["deploy", "merge", "delete"],
+        requiredEvidence: [
+          "completed-and-verified-work",
+          "rollback-plan",
+          "health-check-plan",
+          "exact-payload-approval",
+        ],
+      },
+      blockers: [],
+    };
+    const loadDeploymentReadinessSnapshot = vi.fn(async () => snapshot);
+    const executeManagedToolRoundTrip = vi.fn();
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      loadDeploymentReadinessSnapshot,
+      executeManagedToolRoundTrip,
+      resolveAgentModelSelection: async (role) =>
+        role === "deployer" || role === "verifier"
+          ? {
+              agentDefinitionId: `agent:${role}:v1`,
+              agentDefinitionRevision: 1,
+              agentDisplayName: `${role} Agent`,
+              providerId: provider.descriptor.id,
+              model: `${role}-model`,
+              reasoningEffort: "auto",
+              toolAllowlist: ["web-search"],
+              managedToolIds: ["mcp:deployment"],
+            }
+          : undefined,
+    });
+
+    const planned = await orchestrator.planWork({
+      projectId: "project:deployment",
+      threadId: "thread:deployment",
+      objective: "Deploy the release now",
+      preferredProvider: provider.descriptor.id,
+      workspaceDir: "C:\\private\\workspace",
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(completed.run.status).toBe("completed");
+    expect(loadDeploymentReadinessSnapshot).toHaveBeenCalledWith(
+      "project:deployment",
+    );
+    const request = provider.requests.find((candidate) => candidate.role === "deployer");
+    const transcript = request?.messages.map((message) => message.content).join("\n") ?? "";
+    expect(transcript).toContain("Trusted server-owned deployment readiness snapshot");
+    expect(transcript).toContain('"externalMutation":"disabled"');
+    expect(transcript).not.toContain("C:\\private\\workspace");
+    expect(request?.workspaceDir).toBeUndefined();
+    expect(request?.toolAllowlist).toEqual([]);
+    expect(executeManagedToolRoundTrip).not.toHaveBeenCalled();
+    expect(completed.taskResults).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: "deployer", status: "completed" }),
+    ]));
+    expect(completed.taskResults.find((result) => result.role === "deployer"))
+      .not.toHaveProperty("toolGrant");
+  });
+
+  it("fails a Deployment Readiness task closed before Provider dispatch when its snapshot is unavailable", async () => {
+    const provider = new LifecycleProvider();
+    provider.plannerResponseOverride = JSON.stringify({
+      summary: "Assess release readiness",
+      tasks: [{
+        id: "deployment-readiness",
+        title: "Deployment readiness",
+        description: "Review rollout evidence",
+        role: "deployer",
+        dependsOn: [],
+      }],
+    });
+    const gateway = new ProviderGateway([provider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+      resolveAgentModelSelection: async (role) =>
+        role === "deployer" || role === "verifier"
+          ? {
+              agentDefinitionId: `agent:${role}:v1`,
+              agentDefinitionRevision: 1,
+              agentDisplayName: `${role} Agent`,
+              providerId: provider.descriptor.id,
+              model: `${role}-model`,
+              reasoningEffort: "auto",
+              toolAllowlist: [],
+            }
+          : undefined,
+    });
+
+    const planned = await orchestrator.planWork({
+      projectId: "project:deployment",
+      threadId: "thread:deployment",
+      objective: "Assess release readiness",
+      preferredProvider: provider.descriptor.id,
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(completed.taskResults).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        role: "deployer",
+        status: "failed",
+        error: "Deployment Readiness Agent requires a server-owned readiness snapshot.",
+      }),
+    ]));
+    expect(provider.callsByRole.get("deployer")).toBeUndefined();
+  });
+
+  it("keeps Work awaiting approval when notification delivery is unavailable", async () => {
+    const { orchestrator } = fixture({
+      recordApprovalRequiredNotification: async () => {
+        throw new Error("notification host unavailable");
+      },
+    });
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "preserve the approval gate",
+    });
+    expect(planned.run.status).toBe("awaiting_approval");
+    expect(planned.run.error).toBeUndefined();
+  });
+
+  it("keeps final verification and synthesis out of specialist plan tasks", async () => {
+    const { provider, orchestrator } = fixture();
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "Research a release, verify it, and let Main Agent summarize it",
+    });
+    await orchestrator.reviseWork({
+      runId: planned.run.id,
+      feedback: "Keep only work that specialists must perform",
+    });
+
+    const plannerRequests = provider.requests.filter(
+      (request) => request.role === "planner",
+    );
+    expect(plannerRequests).toHaveLength(2);
+    for (const request of plannerRequests) {
+      const systemPrompt = request.messages
+        .filter((message) => message.role === "system")
+        .map((message) => message.content)
+        .join("\n");
+      expect(systemPrompt).toContain(
+        "Ari performs independent whole-run verification and Main Agent final synthesis",
+      );
+      expect(systemPrompt).toContain(
+        "Do not add a task whose sole purpose is whole-run verification, final reporting, summarization, synthesis, or a Main Agent response.",
+      );
+    }
+  });
+
+  it("removes a terminal Main Agent synthesis task without dropping real analysis", () => {
+    const plan = orchestratorInternals.validatePlan({
+      summary: "research, analyze, and report",
+      tasks: [
+        {
+          id: "research",
+          title: "Release research",
+          description: "Collect official release evidence",
+          role: "researcher",
+          dependsOn: [],
+        },
+        {
+          id: "analysis",
+          title: "Impact analysis",
+          description: "Analyze compatibility and risk",
+          role: "analyst",
+          dependsOn: ["research"],
+        },
+        {
+          id: "main-summary",
+          title: "최종 한 문장 요약",
+          description: "Main Agent가 검증된 결과를 최종 요약한다.",
+          role: "analyst",
+          dependsOn: ["analysis"],
+        },
+      ],
+    });
+
+    expect(plan.tasks.map((task) => task.id)).toEqual(["research", "analysis"]);
+    expect(plan.tasks[1]?.dependsOn).toEqual(["research"]);
   });
 
   it("enforces Agent concurrency and retry policy during specialist dispatch", async () => {
@@ -857,6 +1320,120 @@ describe("AriOrchestrator", () => {
     });
   });
 
+  it("uses a dedicated Planning Agent for planning and keeps Main Agent for final synthesis", async () => {
+    const provider = new LifecycleProvider();
+    const planningComplete = vi.fn(async (request: CompleteRequest): Promise<ModelResponse> => ({
+      id: crypto.randomUUID(),
+      provider: "planning-fixture",
+      model: request.model ?? "planning-model",
+      text: JSON.stringify({
+        kind: "plan",
+        summary: "dedicated planning result",
+        tasks: [{
+          id: "analysis",
+          title: "Analyze",
+          description: "Analyze the requested outcome",
+          role: "analyst",
+          dependsOn: [],
+        }],
+        question: null,
+      }),
+      finishReason: "stop",
+      usage: {
+        inputTokens: 10,
+        outputTokens: 10,
+        totalTokens: 20,
+        estimatedCostUsd: 0,
+      },
+    }));
+    const planningProvider: ModelProvider = {
+      descriptor: {
+        id: "planning-fixture",
+        label: "Planning fixture",
+        model: "planning-model",
+        remote: false,
+        costClass: 0,
+        maxSensitivity: "confidential",
+        capabilities: new Set(["text", "json"]),
+        roles: new Set(["planner"]),
+        qualityByRole: { planner: 100 },
+        reasoningEfforts: { "planning-model": ["high"] },
+      },
+      readiness: async () => ({
+        id: "planning-fixture",
+        configured: true,
+        ready: true,
+      }),
+      complete: planningComplete,
+    };
+    const gateway = new ProviderGateway([provider, planningProvider]);
+    const orchestrator = new AriOrchestrator({
+      gateway,
+      router: new DeterministicModelRouter(gateway, "balanced"),
+    });
+    const mainAgentSelection = {
+      agentDefinitionId: "agent:main:v1",
+      agentDefinitionRevision: 1,
+      agentDisplayName: "Main Agent",
+      providerId: provider.descriptor.id,
+      model: "selected-work-model",
+      reasoningEffort: "high" as const,
+      toolAllowlist: [],
+      managedToolIds: [],
+      timeoutMs: 60_000,
+    };
+    const plannerAgentSelection = {
+      agentDefinitionId: "agent:planner:v3",
+      agentDefinitionRevision: 3,
+      agentDisplayName: "Planning Agent",
+      providerId: planningProvider.descriptor.id,
+      model: "planning-model",
+      reasoningEffort: "high" as const,
+      toolAllowlist: [],
+      managedToolIds: [],
+      timeoutMs: 30_000,
+    };
+
+    const planned = await orchestrator.planWork({
+      projectId: "project",
+      threadId: "thread",
+      objective: "Use a dedicated planner",
+      preferredProvider: provider.descriptor.id,
+      preferredModel: "selected-work-model",
+      reasoningEffort: "high",
+      agentDefinitionId: mainAgentSelection.agentDefinitionId,
+      agentDefinitionRevision: mainAgentSelection.agentDefinitionRevision,
+      agentDisplayName: mainAgentSelection.agentDisplayName,
+      mainAgentSelection,
+      plannerAgentSelection,
+    });
+    const completed = await orchestrator.approveWork({
+      runId: planned.run.id,
+      approved: true,
+    });
+
+    expect(planningComplete).toHaveBeenCalledTimes(1);
+    expect(planningComplete.mock.calls[0]?.[0]).toMatchObject({
+      role: "planner",
+      model: "planning-model",
+      reasoningEffort: "high",
+    });
+    expect(provider.callsByRole.get("planner")).toBeUndefined();
+    expect(provider.callsByRole.get("synthesizer")).toBe(1);
+    expect(completed.run.metadata).toMatchObject({
+      mainAgentAssignment: {
+        agentDefinitionId: "agent:main:v1",
+        providerId: "lifecycle-test",
+        model: "selected-work-model",
+      },
+      plannerAgentAssignment: {
+        agentDefinitionId: "agent:planner:v3",
+        providerId: "planning-fixture",
+        model: "planning-model",
+      },
+    });
+  });
+
   it("creates a project Work and delegates specialist roles to configured Agent models", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "ari-project-agent-work-"));
     try {
@@ -1146,7 +1723,18 @@ describe("AriOrchestrator", () => {
             path: "docs/result.md",
           })],
         }),
+        deploymentEvidenceReceipt: expect.objectContaining({
+          schemaVersion: 1,
+          authority: "ari-managed-workspace-readback-v1",
+          status: "verified",
+          commitment: {
+            algorithm: "sha256",
+            value: expect.stringMatching(/^[a-f0-9]{64}$/u),
+          },
+        }),
       });
+      expect(JSON.stringify(task.metadata?.deploymentEvidenceReceipt))
+        .not.toContain("Host-verified artifact marker");
       const verifierRequests = provider.requests.filter(
         (request) => request.role === "verifier",
       );

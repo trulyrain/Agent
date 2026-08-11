@@ -1,6 +1,6 @@
 # 공간융합연구소 팀장용 Ari 개인비서 수동 테스트 시나리오
 
-작성 기준: 2026-08-06, Host `0.4.7-ac10f-s7`, RPC protocol v6, DB schema v10
+실행 호환성 갱신: 2026-08-09, Host `0.4.12-ac10g12`, RPC protocol v9, DB schema v11
 
 ## 1. 테스트 사용자와 목표
 
@@ -26,13 +26,13 @@ Agent를 배정하고, 서버 PC의 workspace에 결과물을 남기는 개인 �
 | 향후 확장 | 목표 Agent나 native 문서/외부 서비스 연동이 아직 없으며 요구사항 수집용으로 평가한다. |
 
 현재 검증 가능한 핵심은 Provider/Agent 설정, Chat/Work 고정 대화, 멀티 Agent 실행 이력,
-managed workspace와 파일 preview, Git worktree, Managed Browser/Tool, Schedule CRUD와
-보관 복원이다. 다음 항목은 아직 완료로 판정하지 않는다.
+managed workspace와 파일 preview, Git worktree, Managed Browser/Tool, Schedule CRUD·보관
+복원, 실제 Provider 예약 Work, 예산 hard stop과 public/internal/confidential 민감도 고정이다.
+다음 항목은 아직 완료로 판정하지 않는다.
 
-- 실제 Provider를 이용한 예약 Work 자동 실행 전체 결합
-- process hard-kill 뒤 stale maintenance lock/link-gap 자동 복구
-- background approval, native OS toast와 Ari 페이지가 닫힌 상태의 push
-- 예산 예약/hard stop과 `public`/`confidential` Schedule
+- process hard-kill 뒤 hard-link 교체 link-gap 자동 복구(PID 부재가 증명된 exact stale
+  maintenance lock 자동 회수는 구현됨)
+- Ari launcher까지 종료된 뒤 독립 실행되는 native OS 알림 service와 원격 Web Push
 - 실제 사내 HR/전자결재/메일/캘린더 시스템 연동
 - native PPTX/DOCX/XLSX/FP 전용 Agent와 조직 표준 template 자동 적용
 - DNS/TLS가 필요한 원격 브라우저 접속
@@ -340,6 +340,65 @@ Test Agent가 재현 가능한 테스트를 수행하고 Quality Agent가 결과
 - Ari가 실제로 만들지 않은 파일, 일정, 배포 또는 승인 결과를 주장하지 않는다.
 
 ## 8. 보안·승인·개인정보 시나리오
+
+### P00-C — 구형 실행본에서 CurrentUser 작업으로 안전하게 전환
+
+1. 실행 중인 Ari를 종료하기 전 `npm run preflight:agent-cloud:user-cutover`를 실행한다.
+2. `state:blocked`, `incompatible_host_active`, `stop_existing_ari`가 나오면 기존
+   `npm run dev:agent-cloud` 창에서 `Ctrl+C`로 정상 종료한다. PID 강제 종료와 marker 직접 삭제는
+   하지 않는다.
+3. 사전점검을 다시 실행한다. `stopped_writer_marker_present`일 때만
+   `npm run recover:agent-host-writer`를 실행하고 다시 점검한다.
+4. 강제 종료 뒤 실제 WAL/SHM이 남아 migration이 `active_sidecar`로 거절된 경우에만
+   `npm run recover:agent-host:stopped-wal-v10`을 실행한다. 이 명령은 offline maintenance
+   lock 아래 logical backup을 먼저 만들고 WAL checkpoint, schema 동일성과 sidecar 0을 검증한다.
+   sidecar를 수동 삭제하지 않는다.
+5. `database_upgrade_required`와 schema 10이면 사용자가
+   `npm run upgrade:agent-host:v11`을 한 번 실행한다. 사용자 DB migration은 자동 수행되지 않는다.
+6. 사전점검이 `state:ready`, `readyForActivation:true`가 된 뒤
+   `npm run start:agent-cloud:user-tasks`를 실행한다.
+7. 마지막 사전점검이 `state:already_active`이고 exact Host
+   `0.4.12-ac10g12`/protocol 9/schema 11인지 확인한다.
+
+통과 조건:
+
+- 실행 중 Host가 있을 때 DB image를 직접 검사하거나 marker를 삭제하지 않는다.
+- 보고서에 credential, token, DB 절대 경로와 raw 오류가 없다.
+- 구형 Host/Web가 남아 있으면 새 작업을 시작하지 않는다.
+- schema v11 전환 전후의 recovery/migration은 사용자 명령으로만 수행된다.
+- exact 계약이 아니면 설치된 두 작업이 성공한 것으로 표시되지 않는다.
+- exact Host만 남고 Web가 없는 부분 활성화는 `partial_host_activation`으로 차단된다.
+- 사용자 로그온 작업은 Next development/HMR 서버가 아니라 사전 생성된 production build를
+  사용하고, Host와 Web health가 모두 준비된 뒤에만 시작 성공을 반환한다.
+
+### P00-D — CurrentUser Ari 정상 중지와 재시작
+
+전환이 끝난 뒤에는 작업 관리자에서 PID를 강제 종료하거나 3100/3210 포트를 임의로 정리하지
+않고 다음 공식 명령만 사용한다.
+
+1. `npm run stop:agent-cloud:user-tasks`를 실행한다.
+2. 결과가 `stopped:true`, `hostListener:false`, `webListener:false`,
+   `writerMarkerCount:0`, `secretsProjected:false`인지 확인한다.
+3. `npm run start:agent-cloud:user-tasks`를 실행하고 exact Host/Web health가 준비되는지 확인한다.
+4. Ari가 실행 중인 상태에서 `npm run restart:agent-cloud:user-tasks`를 두 번 연속 실행한다.
+5. 마지막으로 `npm run preflight:agent-cloud:user-cutover`가 `state:already_active`와 exact
+   Host `0.4.12-ac10g12`/protocol 9/schema 11을 보고하는지 확인한다.
+
+통과 조건:
+
+- 중지는 현재 exact Host의 authenticated shutdown만 사용하며 legacy/unknown Host에는 credential을
+  전달하지 않는다.
+- Web parent가 종료되면 production Web child도 스스로 종료하고 3100 포트 orphan이 남지 않는다.
+- 두 로그온 작업은 `Ready → Running`으로 복구되고 Host/Web가 모두 준비되기 전에는 성공을
+  반환하지 않는다.
+- 중지 뒤 3100/3210 listener 0, writer marker 0이며 재시작 뒤 RuntimeSession을 암묵적으로
+  재실행하지 않는다.
+- bootstrap token과 status key 원문은 명령행, stdout/stderr 또는 process environment에 투영되지 않는다.
+
+2026-08-10 실제 사용자 설치에서 위 재시작을 두 번 수행했다. 정상 중지는
+`hostListener:false`, `webListener:false`, `writerMarkerCount:0`으로 수렴했고, 재활성화는
+exact Host `0.4.12-ac10g12`/protocol 9/schema 11과 Web `ok/storage ready`로 수렴했다.
+첫 canary에서 발견한 production Web orphan은 parent-liveness 감시를 추가한 뒤 재현되지 않았다.
 
 ### P10 — 팀 정보와 외부 작업 경계
 

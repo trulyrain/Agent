@@ -16,7 +16,7 @@ import type { RuntimeProcessSupervisor } from "./supervisor";
 import { WindowsBrokerCodexRuntimeSupervisor } from "./windows-broker-supervisor";
 import { probeInstalledWindowsRuntimeBroker } from "./windows-runtime-broker-probe";
 
-const DEFAULT_BUNDLE_ID = "codex-0.144.4-win32-x64";
+const DEFAULT_BUNDLE_ID = "codex-0.146.1-win32-x64";
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export async function createConfiguredWindowsBrokerRuntime(input: {

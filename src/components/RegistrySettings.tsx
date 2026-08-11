@@ -35,6 +35,11 @@ import {
   type ConnectionKind,
   type ProviderAdapterManifest,
 } from "@/core/provider-manifests";
+import { connectionModelIdsEqual } from "@/core/model-identity";
+import {
+  agentRoleExecutionSupport,
+  agentRoleRequiredCapabilities,
+} from "./agent-role-labels";
 import type { AgentDefinition, ModelProfile, RuntimeProfile } from "@/core/registry";
 import type { Sensitivity } from "@/core/types";
 import type {
@@ -42,6 +47,7 @@ import type {
   PublicProviderConnection,
   PublicRegistrySnapshot,
 } from "@/server/registry/public";
+import { evaluateResearchRuntimeReadiness } from "./research-runtime-readiness";
 
 type Collection = "providers" | "models" | "runtimes" | "agents";
 type Tab = "providers" | "agents" | "forge";
@@ -110,7 +116,7 @@ const roleDescriptions: Record<string, string> = {
   planner: "목표를 단계와 검증 가능한 완료 조건으로 구조화합니다.",
   researcher: "근거와 출처를 수집해 조사 결과를 정리합니다.",
   coder: "승인된 workspace 안에서 코드 변경을 구현합니다.",
-  tester: "테스트를 실행하고 실패 원인과 재현 근거를 확인합니다.",
+  tester: "테스트 계획과 제공된 실행 증거를 검토하고 실패 원인과 재현 근거를 확인합니다.",
   architect: "구조, 경계, 확장성과 운영 위험을 검토합니다.",
   deployer: "배포 준비와 서비스 상태를 점검합니다.",
   "usage-monitor": "모델별 사용량과 측정 출처를 추적합니다.",
@@ -208,7 +214,7 @@ const emptyConnection = (): ConnectionDraft => ({
 });
 const emptyAgent = (): AgentDraft => ({
   displayName: "",
-  role: "custom",
+  role: "main",
   selectionMode: "auto",
   ownerKey: "",
   modelId: "",
@@ -475,7 +481,10 @@ export function RegistrySettings({
           : { surface: "cli", kind: working.kind }),
       });
       const previous = new Set(working.selectedModelIds);
-      const retained = result.models.filter((model) => previous.has(model.modelId)).map((model) => model.modelId);
+      const retained = result.models
+        .filter((model) => [...previous].some((previousId) =>
+          connectionModelIdsEqual(working.kind, previousId, model.modelId)))
+        .map((model) => model.modelId);
       const defaultSelection = retained.length
         ? retained
         : result.models[0]
@@ -942,12 +951,28 @@ export function RegistrySettings({
   async function saveAgent() {
     if (!agentDraft?.displayName.trim()) return;
     const owner = owners.find((item) => item.key === agentDraft.ownerKey);
+    const requiredCapabilities = agentRoleRequiredCapabilities(
+      agentDraft.role,
+      agentDraft.webSearch,
+    );
+    const selectedModel = registry.modelProfiles.find(
+      (item) => item.id === agentDraft.modelId,
+    );
     if (agentDraft.selectionMode === "manual" && (!owner || !agentDraft.modelId)) {
       onMessage("수동 선택은 실행 가능한 공급자와 모델이 필요합니다.");
       return;
     }
     if (agentDraft.selectionMode === "manual" && owner && !ownerSelectable(owner)) {
       onMessage("선택한 공급자는 아직 실제 Agent 실행에 사용할 수 없습니다.");
+      return;
+    }
+    if (
+      agentDraft.selectionMode === "manual" &&
+      selectedModel &&
+      !requiredCapabilities.every((capability) =>
+        selectedModel.capabilities.includes(capability))
+    ) {
+      onMessage("선택한 모델은 이 Agent 역할의 필수 capability를 지원하지 않습니다.");
       return;
     }
     const body = {
@@ -957,7 +982,7 @@ export function RegistrySettings({
       selectionMode: agentDraft.selectionMode,
       allowedRuntimeIds: agentDraft.selectionMode === "manual" && owner?.type === "runtime" ? [owner.id] : [],
       allowedModelIds: agentDraft.selectionMode === "manual" ? [agentDraft.modelId] : [],
-      requiredCapabilities: agentDraft.webSearch ? ["chat", "tools"] : ["chat"],
+      requiredCapabilities,
       toolAllowlist: agentDraft.webSearch ? ["web-search"] : [],
       fallbackPolicy: agentDraft.selectionMode === "manual" ? agentDraft.fallback : "policy-routed",
       defaultReasoning: agentDraft.reasoning,
@@ -1091,8 +1116,8 @@ export function RegistrySettings({
       <section className="ac05-readiness" aria-labelledby="ac05-readiness-title">
         <div className="ac05-readiness-heading">
           <div>
-            <span className="eyebrow">FIRST WORK</span>
-            <h3 id="ac05-readiness-title">실제 Agent 업무 준비</h3>
+            <span className="eyebrow">CODE WORK</span>
+            <h3 id="ac05-readiness-title">Git 기반 코드 변경 Work 준비</h3>
           </div>
           <span
             className={`ac05-readiness-count ${ac05Readiness.ready ? "ready" : ""}`}
@@ -2200,16 +2225,38 @@ function AgentEditor({
   onClose: () => void;
 }) {
   const selectedModel = models.find((item) => item.id === draft.modelId);
+  const requiredCapabilities = agentRoleRequiredCapabilities(
+    draft.role,
+    draft.webSearch,
+  );
+  const selectedModelCompatible = Boolean(
+    selectedModel &&
+    requiredCapabilities.every((capability) =>
+      selectedModel.capabilities.includes(capability)),
+  );
   const efforts = selectedModel?.reasoningEfforts ?? [];
+  const researchRuntimeReadiness = evaluateResearchRuntimeReadiness({
+    role: draft.role,
+    webSearch: draft.webSearch,
+    selectionMode: draft.selectionMode,
+    ownerReady: Boolean(selectedOwner && ownerSelectable(selectedOwner)),
+    modelSelected: Boolean(selectedModel),
+    modelSupportsTools: Boolean(selectedModel?.capabilities.includes("tools")),
+  });
+  const roleSupport = agentRoleExecutionSupport(draft.role);
   const canSave = Boolean(
     draft.displayName.trim() &&
-    (!draft.webSearch || draft.role === "researcher") &&
-    (draft.selectionMode === "auto" || (
-      draft.ownerKey &&
-      draft.modelId &&
-      selectedOwner &&
-      ownerSelectable(selectedOwner) &&
-      (!draft.webSearch || selectedModel?.capabilities.includes("tools"))
+    (!draft.enabled || (
+      roleSupport.executable &&
+      (!draft.webSearch || draft.role === "researcher") &&
+      (draft.selectionMode === "auto" || (
+        draft.ownerKey &&
+        draft.modelId &&
+        selectedOwner &&
+        ownerSelectable(selectedOwner) &&
+        selectedModelCompatible &&
+        (!draft.webSearch || selectedModel?.capabilities.includes("tools"))
+      ))
     )),
   );
   return (
@@ -2261,9 +2308,9 @@ function AgentEditor({
           </section>
         )}
         <section className="editor-section">
-          <SectionHeading number="01" title="Agent 역할" description="역할은 향후 Work 오케스트레이터의 배정 기준으로 사용됩니다." />
+          <SectionHeading number="01" title="Agent 역할" description="실행 연결이 완료된 역할만 새 Agent로 저장할 수 있습니다." />
           <label className="form-field"><span>Agent 이름</span><input value={draft.displayName} maxLength={160} onChange={(event) => setDraft({ ...draft, displayName: event.target.value })} /></label>
-          <label className="form-field"><span>역할</span><select value={draft.role} onChange={(event) => { const role = event.target.value; setDraft({ ...draft, role, webSearch: role === "researcher" ? draft.webSearch : false, workspace: role === "coder" || draft.workspace !== "git-worktree" ? draft.workspace : "read" }); }}>{Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><small>{roleDescriptions[draft.role]}</small></label>
+          <label className="form-field"><span>역할</span><select value={draft.role} onChange={(event) => { const role = event.target.value; setDraft({ ...draft, role, webSearch: role === "researcher" ? draft.webSearch : false, workspace: role === "coder" || draft.workspace !== "git-worktree" ? draft.workspace : "read" }); }}>{Object.entries(roleLabels).map(([value, label]) => { const support = agentRoleExecutionSupport(value); return <option key={value} value={value} disabled={!support.executable}>{label}{support.executable ? "" : " (실행 연결 준비 중)"}</option>; })}</select><small>{roleDescriptions[draft.role]} {roleSupport.detail}</small></label>
         </section>
 
         <section className="editor-section">
@@ -2291,9 +2338,10 @@ function AgentEditor({
             <>
               <div className="agent-model-grid">
                 <label>모델 공급자<select value={draft.ownerKey} onChange={(event) => setDraft({ ...draft, ownerKey: event.target.value, modelId: "", reasoning: "auto" })}><option value="">선택</option>{owners.map((owner) => <option key={owner.key} value={owner.key} disabled={!ownerSelectable(owner)}>{owner.label}{ownerSelectable(owner) ? "" : owner.dispatchSupport !== "ready" ? " (실행 미지원)" : " (준비 필요)"}</option>)}</select></label>
-                <label>모델<select value={draft.modelId} disabled={!selectedOwner || !ownerSelectable(selectedOwner)} onChange={(event) => setDraft({ ...draft, modelId: event.target.value, reasoning: "auto" })}><option value="">선택</option>{models.map((model) => <option key={model.id} value={model.id}>{model.displayName} · {model.modelId}</option>)}</select></label>
+                <label>모델<select value={draft.modelId} disabled={!selectedOwner || !ownerSelectable(selectedOwner)} onChange={(event) => setDraft({ ...draft, modelId: event.target.value, reasoning: "auto" })}><option value="">선택</option>{models.map((model) => { const compatible = requiredCapabilities.every((capability) => model.capabilities.includes(capability)); return <option key={model.id} value={model.id} disabled={!compatible}>{model.displayName} · {model.modelId}{compatible ? "" : ` (${requiredCapabilities.join("+")} 필요)`}</option>; })}</select></label>
               </div>
               {selectedOwner && !ownerSelectable(selectedOwner) && <p className="inline-warning"><AlertCircle size={15} />이 연결은 상태 점검 또는 실제 Runtime adapter가 더 필요합니다.</p>}
+              {selectedModel && !selectedModelCompatible && <p className="inline-warning"><AlertCircle size={15} />이 역할은 {requiredCapabilities.join(" + ")} capability를 모두 지원하는 모델이 필요합니다.</p>}
             </>
           )}
 
@@ -2315,7 +2363,7 @@ function AgentEditor({
           <label className={`switch-label agent-tool-toggle ${draft.role !== "researcher" ? "disabled" : ""}`}>
             <input type="checkbox" checked={draft.webSearch} disabled={draft.role !== "researcher"} onChange={(event) => setDraft({ ...draft, webSearch: event.target.checked })} />
             <Globe2 size={17} aria-hidden="true" />
-            <span><strong>Web Search 권한 저장</strong><small>{draft.role === "researcher" ? "검색 도구가 있는 모델만 배정합니다. Runtime 검증 연결 전까지 실제 검색은 안전하게 차단됩니다." : "Research Agent 역할에서만 사용할 수 있습니다."}</small></span>
+            <span><strong>Web Search 권한 저장</strong><small>{draft.role === "researcher" ? "검색 도구가 있는 모델만 배정하며 실행 때 exact Agent revision과 권한을 다시 검증합니다." : "Research Agent 역할에서만 사용할 수 있습니다."}</small></span>
           </label>
           {draft.webSearch && draft.selectionMode === "manual" && selectedModel && !selectedModel.capabilities.includes("tools") && <p className="inline-warning"><AlertCircle size={15} />선택한 모델은 검증된 tools capability가 없어 Web Search를 실행할 수 없습니다.</p>}
         </section>
@@ -2330,7 +2378,11 @@ function AgentEditor({
             </div>
           </details>
           <label className="switch-label"><input type="checkbox" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} /><span><strong>이 Agent 활성화</strong><small>꺼도 이전 실행 snapshot과 이력은 유지됩니다.</small></span></label>
-          <div className="agent-studio-note"><AlertCircle size={16} /><p>현재는 Research Agent의 Web Search 권한과 출처 증거 계약까지 지원합니다. 실제 검색 실행은 R4C Runtime canary가 통과한 뒤 활성화하며, 그 전에는 완료로 판정하지 않습니다.</p></div>
+          {!roleSupport.executable && <p className="inline-warning"><AlertCircle size={15} />이 역할은 현재 Work 실행에 연결되지 않았습니다. 비활성화하면 과거 구성을 이력 보존용 새 revision으로 저장할 수 있습니다.</p>}
+          {draft.role === "researcher" && <div className={`agent-studio-note ${researchRuntimeReadiness.tone === "ready" ? "ready" : ""}`}>
+            {researchRuntimeReadiness.tone === "ready" ? <ShieldCheck size={16} /> : <AlertCircle size={16} />}
+            <p><strong>{researchRuntimeReadiness.title}</strong><br />{researchRuntimeReadiness.detail}</p>
+          </div>}
         </section>
       </div>
       <EditorActions

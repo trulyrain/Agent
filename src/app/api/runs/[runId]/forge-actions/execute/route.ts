@@ -10,6 +10,11 @@ import {
 } from "@/agent-host/forge/forge-write-contract";
 import { FORGE_HOST_PROTOCOL_VERSION } from "@/agent-host/forge/forge-host-protocol";
 import { requireAgentHostClient } from "@/server/agent-host/client";
+import { hasVerifiedCompletionAssessment } from "@/server/deployment-proposal";
+import {
+  hasVerifiedR2ForgeEvidence,
+  summarizeDeploymentEvidence,
+} from "@/server/deployment-evidence";
 import { apiError } from "@/server/http";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
@@ -35,6 +40,9 @@ const executeSchema = z
     connectionRevision: z.number().int().positive().safe(),
     action: forgeWriteActionSchema,
     approvedPayloadHash: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/u),
+    approvedEvidenceCommitment: z
       .string()
       .regex(/^[a-f0-9]{64}$/u),
     confirmation: z.literal("approve-exact-r2"),
@@ -92,9 +100,24 @@ export async function POST(
     ]);
     const run = await ariRuntime.store.getRun(runId);
     if (!run) throw new StoreNotFoundError("Run", runId);
-    if (run.status !== "completed") {
+    if (!hasVerifiedCompletionAssessment(run)) {
       throw new StoreConflictError(
-        "검증을 마친 완료 Run만 Forge 변경을 실행할 수 있습니다.",
+        "서버 품질 검증을 통과한 완료 Run만 Forge 변경을 실행할 수 있습니다.",
+      );
+    }
+    const tasks = await ariRuntime.store.listRunTasks(runId);
+    if (!hasVerifiedR2ForgeEvidence(tasks)) {
+      throw new StoreConflictError(
+        "무결성과 구조 검증을 통과한 rollback 및 pre-deploy health 증거가 필요합니다.",
+      );
+    }
+    const deploymentEvidence = summarizeDeploymentEvidence(tasks);
+    if (
+      !deploymentEvidence.commitment ||
+      deploymentEvidence.commitment !== input.approvedEvidenceCommitment
+    ) {
+      throw new StoreConflictError(
+        "승인 이후 배포 증거가 변경되었거나 commitment가 일치하지 않습니다.",
       );
     }
     const payloadHash = forgePayloadHash(input.action);

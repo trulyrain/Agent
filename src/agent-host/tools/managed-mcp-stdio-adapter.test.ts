@@ -62,6 +62,70 @@ describe("AC-09 MCP stdio server-owned boundary", () => {
     await expect(adapter.invoke({ runtime: runtime(), invocation: { ...invocation({}), runtimeRevision: 2 }, operation: "docs.search", arguments: {}, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/provenance drifted/iu);
     expect(supervisor.open).not.toHaveBeenCalled();
   });
+
+  it("normalizes the exact deployment health result through the stdio adapter hook", () => {
+    const argumentsValue = {
+      schemaVersion: 1,
+      profileId: "ari-loopback-production-v1",
+      phase: "pre-deploy",
+      expectedCommitSha: "c".repeat(40),
+    } as const;
+    const healthRuntime: ManagedToolRuntime = {
+      ...runtime(),
+      toolId: "mcp:deployment-health",
+      commandRef: "server-command:mcp:deployment-health",
+      operationAllowlist: ["deployment.health.run"],
+      workspaceAccess: "read",
+      approvalPolicy: "always",
+    };
+    const healthInvocation: ManagedToolInvocation = {
+      ...invocation(argumentsValue),
+      invocationId: "invocation:deployment-health",
+      toolId: healthRuntime.toolId,
+      operation: "deployment.health.run",
+      risk: "R2",
+      approvalRequired: true,
+      approvalPayloadHashSha256: "d".repeat(64),
+      approvalId: "approval:deployment-health",
+    };
+    const adapter = new ManagedMcpStdioAdapter(
+      healthCatalog(),
+      { open: vi.fn() },
+    );
+    const normalized = adapter.sanitizeResult({
+      runtime: healthRuntime,
+      invocation: healthInvocation,
+      operation: healthInvocation.operation,
+      arguments: argumentsValue,
+      result: {
+        mediaType: "application/json",
+        output: Buffer.from(JSON.stringify({
+          content: [{ type: "text", text: "deployment-health-result" }],
+          structuredContent: {
+            schemaVersion: 1,
+            kind: "deployment-health-result",
+            profileId: argumentsValue.profileId,
+            phase: argumentsValue.phase,
+            commitSha: argumentsValue.expectedCommitSha,
+            status: "passed",
+            startedAt: "2026-08-11T08:00:00.000Z",
+            completedAt: "2026-08-11T08:00:01.000Z",
+            checks: [{ id: "git-head-match", status: "passed", durationMs: 1 }],
+          },
+          isError: false,
+        })),
+      },
+    });
+    expect(JSON.parse(Buffer.from(normalized.output).toString("utf8")))
+      .toMatchObject({
+        authority: "ari-managed-tool-health-runner-v1",
+        profileId: argumentsValue.profileId,
+        runner: {
+          commandRef: "server-command:mcp:deployment-health",
+          bundleId: "deployment-health-1.0.0-win32-x64",
+        },
+      });
+  });
 });
 
 function scriptedSession(options: { notificationBeforeToolResult?: boolean; requestBeforeToolResult?: boolean } = {}): ManagedMcpStdioSession & { methods: string[]; close: ReturnType<typeof vi.fn> } {
@@ -87,5 +151,6 @@ function scriptedSession(options: { notificationBeforeToolResult?: boolean; requ
 }
 
 function catalog() { return new ManagedToolCommandCatalog({ schemaVersion: 1, catalogId: "catalog:mcp", revision: 1, commands: [{ commandRef: "server-command:mcp:docs", bundleId: "mcp-docs-1.0.0-win32-x64", bundleManifestHash: "a".repeat(64), protocolVersion: "2025-06-18", enabled: true }], updatedAt: "2026-08-02T10:00:00.000Z" }); }
+function healthCatalog() { return new ManagedToolCommandCatalog({ schemaVersion: 1, catalogId: "catalog:deployment-health", revision: 1, commands: [{ commandRef: "server-command:mcp:deployment-health", bundleId: "deployment-health-1.0.0-win32-x64", bundleManifestHash: "e".repeat(64), protocolVersion: "2025-06-18", enabled: true }], updatedAt: "2026-08-11T08:00:00.000Z" }); }
 function runtime(): ManagedToolRuntime { return { toolId: "mcp:docs", capabilityRegistryRevision: 1, configurationRevision: 1, runtimeRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], workspaceAccess: "none", approvalPolicy: "risk-gated", enabled: true, state: "ready", stateCode: "ready", dispatchReady: true, createdAt: "2026-08-02T10:00:00.000Z", updatedAt: "2026-08-02T10:00:00.000Z" }; }
 function invocation(argumentsValue: Readonly<Record<string, unknown>>): ManagedToolInvocation { return { schemaVersion: 1, invocationId: "invocation:stdio", version: 2, toolId: "mcp:docs", configurationRevision: 1, runtimeRevision: 1, capabilityRegistryRevision: 1, provenance: { projectId: "project:1", threadId: "thread:1", runId: "run:1", taskId: "task:1", attemptId: "attempt:1", attemptGeneration: 1, packageDigestSha256: "a".repeat(64), policyHashSha256: "b".repeat(64) }, operation: "docs.search", inputHashSha256: payloadHash(argumentsValue), inputByteCount: Buffer.byteLength(canonicalJson(argumentsValue), "utf8"), risk: "R1", approvalRequired: false, state: "running", createdAt: "2026-08-02T10:00:00.000Z", updatedAt: "2026-08-02T10:00:00.000Z" }; }

@@ -292,12 +292,17 @@ import {
   assistantScheduleScopePendingParamsSchema,
   assistantScheduleScopePendingResultSchema,
   assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeRecoveryBeginParamsSchema,
+  assistantScheduleScopeRecoveryFenceParamsSchema,
+  assistantScheduleScopeRecoveryLeaseResultSchema,
   assistantScheduleScopeStatusParamsSchema,
   assistantScheduleScopeStatusResultSchema,
   type AssistantScheduleScopeAbortRpcParams,
   type AssistantScheduleScopeCommitRpcParams,
   type AssistantScheduleScopePendingParams,
   type AssistantScheduleScopePrepareRpcParams,
+  type AssistantScheduleScopeRecoveryBeginParams,
+  type AssistantScheduleScopeRecoveryFenceParams,
   type AssistantScheduleScopeStatusParams,
 } from "@/agent-host/schedules/assistant-schedule-scope-protocol";
 import {
@@ -317,6 +322,8 @@ import {
   assistantNotificationPolicyGetResultSchema,
   assistantNotificationPolicyUpdateParamsSchema,
   assistantNotificationPolicyUpdateResultSchema,
+  assistantNotificationRecordApprovalParamsSchema,
+  assistantNotificationRecordApprovalResultSchema,
   assistantNotificationTransitionParamsSchema,
   assistantNotificationTransitionResultSchema,
   type AssistantNotificationDeliveryAckParams,
@@ -325,6 +332,7 @@ import {
   type AssistantNotificationDeliveryRenewParams,
   type AssistantNotificationListParams,
   type AssistantNotificationPolicyUpdateParams,
+  type AssistantNotificationRecordApprovalParams,
   type AssistantNotificationTransitionParams,
 } from "@/agent-host/schedules/assistant-notification-protocol";
 import {
@@ -332,10 +340,14 @@ import {
   forgeActionExecuteResultSchema,
   forgeActionGetParamsSchema,
   forgeActionGetResultSchema,
+  forgeActionListParamsSchema,
+  forgeActionListResultSchema,
   type ForgeActionExecuteParams,
   type ForgeActionExecuteResult,
   type ForgeActionGetParams,
   type ForgeActionGetResult,
+  type ForgeActionListParams,
+  type ForgeActionListResult,
 } from "@/agent-host/forge/forge-host-protocol";
 import {
   GIT_PUSH_STAGE_CONTENT_TYPE,
@@ -1022,6 +1034,57 @@ export class AgentHostClient {
     );
   }
 
+  async beginAssistantScheduleScopeRecovery(
+    params: AssistantScheduleScopeRecoveryBeginParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeRecoveryBeginParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeRecoveryLeaseResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.recovery.begin",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async renewAssistantScheduleScopeRecovery(
+    params: AssistantScheduleScopeRecoveryFenceParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeRecoveryFenceParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeRecoveryLeaseResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.recovery.renew",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
+  async endAssistantScheduleScopeRecovery(
+    params: AssistantScheduleScopeRecoveryFenceParams,
+  ) {
+    const input = parseClientInput(
+      assistantScheduleScopeRecoveryFenceParamsSchema,
+      params,
+    );
+    return parseHostResult(
+      assistantScheduleScopeRecoveryLeaseResultSchema,
+      await this.rpc<unknown>(
+        "assistant.schedule.scope.recovery.end",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
   async updateAssistantSchedule(params: AssistantScheduleUpdateRpcParams) {
     const input = parseClientInput(
       assistantScheduleUpdateRpcParamsSchema,
@@ -1277,6 +1340,25 @@ export class AgentHostClient {
     );
   }
 
+  async recordApprovalRequiredNotification(
+    params: Omit<AssistantNotificationRecordApprovalParams, "idempotencyKey">,
+  ) {
+    const idempotencyKey =
+      `assistant-notification:approval-operation:${params.operationId}`;
+    const input = parseClientInput(
+      assistantNotificationRecordApprovalParamsSchema,
+      { ...params, idempotencyKey },
+    );
+    return parseHostResult(
+      assistantNotificationRecordApprovalResultSchema,
+      await this.rpc<unknown>(
+        "assistant.notification.recordApprovalRequired",
+        input,
+        input.idempotencyKey,
+      ),
+    );
+  }
+
   async getAssistantNotification(notificationId: string) {
     const input = parseClientInput(
       assistantNotificationGetParamsSchema,
@@ -1349,7 +1431,11 @@ export class AgentHostClient {
     );
     return parseHostResult(
       assistantNotificationDeliveryAckResultSchema,
-      await this.rpc<unknown>("assistant.notification.delivery.ack", input),
+      await this.rpc<unknown>(
+        "assistant.notification.delivery.ack",
+        input,
+        input.idempotencyKey,
+      ),
     );
   }
 
@@ -1362,7 +1448,11 @@ export class AgentHostClient {
     );
     return parseHostResult(
       assistantNotificationDeliveryDeferResultSchema,
-      await this.rpc<unknown>("assistant.notification.delivery.defer", input),
+      await this.rpc<unknown>(
+        "assistant.notification.delivery.defer",
+        input,
+        input.idempotencyKey,
+      ),
     );
   }
 
@@ -1857,6 +1947,14 @@ export class AgentHostClient {
       input,
     );
     return parseHostResult(forgeActionGetResultSchema, result);
+  }
+
+  async listForgeActions(
+    params: ForgeActionListParams,
+  ): Promise<ForgeActionListResult> {
+    const input = parseClientInput(forgeActionListParamsSchema, params);
+    const result = await this.rpc<unknown>("forge.action.list", input);
+    return parseHostResult(forgeActionListResultSchema, result);
   }
 
   async orchestrationCommand(

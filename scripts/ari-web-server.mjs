@@ -8,9 +8,13 @@ import {
   canaryShutdownDelay,
   resolveRemoteBindConfig,
 } from "./lib/remote-bind-config.mjs";
+import { initializeAriWebRuntime } from "./lib/ari-runtime-startup.mjs";
 
 const options = parseArgs(process.argv.slice(2));
 const bind = resolveRemoteBindConfig(options);
+const launcherParentPid = parseOptionalParentPid(
+  process.env.ARI_WEB_PARENT_PID,
+);
 process.env.ARI_REMOTE_LISTENER_ACTIVE = bind.remote ? "1" : "0";
 
 const app = next({
@@ -48,7 +52,12 @@ const realtime = attachRemoteWebSocket(server, {
     : {}),
 });
 
+let shutdownStarted = false;
+let parentMonitor;
 const shutdown = () => {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  if (parentMonitor) clearInterval(parentMonitor);
   realtime.close();
   adminServer?.close();
   server.close(() => process.exit(0));
@@ -63,17 +72,47 @@ if (bind.remote) {
   ).unref();
 }
 
-server.listen(options.port, options.hostname, () => {
-  process.stdout.write(
-    `Ari Web ${options.dev ? "development" : "production"} ${bind.remote ? "bounded remote canary" : "loopback"} server ready on ${options.hostname}:${options.port}\n`,
+await Promise.all([
+  listen(server, options.port, options.hostname),
+  ...(adminServer
+    ? [listen(adminServer, bind.adminPort, "127.0.0.1")]
+    : []),
+]);
+
+if (launcherParentPid !== undefined) {
+  parentMonitor = setInterval(() => {
+    if (!processAlive(launcherParentPid)) shutdown();
+  }, 500);
+  parentMonitor.unref();
+}
+
+const startupOrigin = adminServer
+  ? `http://127.0.0.1:${bind.adminPort}`
+  : loopbackOrigin(options.hostname, options.port);
+try {
+  await initializeAriWebRuntime({ origin: startupOrigin });
+} catch (error) {
+  const code = error && typeof error === "object" && "code" in error
+    ? String(error.code)
+    : "unknown";
+  process.stderr.write(
+    `Ari Web runtime initialization failed safely (${code}).\n`,
   );
-});
+  realtime.close();
+  await Promise.all([
+    close(server),
+    ...(adminServer ? [close(adminServer)] : []),
+  ]);
+  process.exit(1);
+}
+
+process.stdout.write(
+  `Ari Web ${options.dev ? "development" : "production"} ${bind.remote ? "bounded remote canary" : "loopback"} server ready on ${options.hostname}:${options.port}\n`,
+);
 if (adminServer) {
-  adminServer.listen(bind.adminPort, "127.0.0.1", () => {
-    process.stdout.write(
-      `Ari loopback remote-admin ready on 127.0.0.1:${bind.adminPort}\n`,
-    );
-  });
+  process.stdout.write(
+    `Ari loopback remote-admin ready on 127.0.0.1:${bind.adminPort}\n`,
+  );
 }
 
 function parseArgs(args) {
@@ -91,4 +130,47 @@ function parseArgs(args) {
     throw new Error("Ari Web server hostname or port is invalid.");
   }
   return { dev, hostname, port };
+}
+
+function parseOptionalParentPid(value) {
+  if (value === undefined || value.trim() === "") return undefined;
+  const pid = Number(value);
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid === process.pid) {
+    throw new Error("ARI_WEB_PARENT_PID is invalid.");
+  }
+  return pid;
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function listen(target, port, hostname) {
+  return new Promise((resolve, reject) => {
+    const onError = (error) => {
+      target.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      target.off("error", onError);
+      resolve();
+    };
+    target.once("error", onError);
+    target.once("listening", onListening);
+    target.listen(port, hostname);
+  });
+}
+
+function close(target) {
+  return new Promise((resolve) => target.close(() => resolve()));
+}
+
+function loopbackOrigin(hostname, port) {
+  const host = hostname.includes(":") ? `[${hostname}]` : hostname;
+  return `http://${host}:${port}`;
 }

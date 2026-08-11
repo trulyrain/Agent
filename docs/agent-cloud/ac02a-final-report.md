@@ -89,6 +89,9 @@ DB는 `foreign_keys=ON`, `journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5
 
 기존 Next workspace file tracing의 Turbopack NFT 경고는 유지된다. AC-01 standalone leak 검사에서 runtime/source leak은 없었고 이 경고는 workspace backend를 Host RPC로 이동할 후속 단계의 제거 대상이다.
 
+후속 AC-10G-12 보강에서 custom server가 listener 직후 loopback health self-probe로 runtime을
+초기화하도록 분리하여 이 경고를 제거했다. self-probe 성공 전에는 ready를 선언하지 않는다.
+
 ## Dependency와 보안 점검
 
 - runtime: `better-sqlite3` `12.11.1` exact pin

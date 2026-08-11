@@ -41,7 +41,7 @@ try {
       ...process.env,
       ARI_WINDOWS_RUNTIME_LAUNCH: "1",
       ARI_WORKSPACE_ROOT: workspaceRoot,
-      ARI_CODEX_RUNTIME_BUNDLE_ID: "codex-0.144.4-win32-x64",
+      ARI_CODEX_RUNTIME_BUNDLE_ID: "codex-0.146.1-win32-x64",
     },
   });
   if (!supervisor?.runtimeStaging) {

@@ -7,6 +7,49 @@ const operationIdSchema = z.string().uuid();
 const timestampSchema = z.string().datetime();
 const versionSchema = z.number().int().nonnegative().safe();
 
+/**
+ * A private Host-owned lease. Browser callers never choose its name or TTL.
+ * It excludes new lifecycle preparations while a Web process is reconciling
+ * the complete pending-scope journal.
+ */
+export const ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME =
+  "assistant-schedule-scope-recovery";
+export const ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_TTL_MS = 60_000;
+
+const recoveryLeaseCommonSchema = {
+  idempotencyKey: idempotencyKeySchema,
+  recoveryId: operationIdSchema,
+};
+
+export const assistantScheduleScopeRecoveryBeginParamsSchema = z.object({
+  ...recoveryLeaseCommonSchema,
+}).strict();
+
+export const assistantScheduleScopeRecoveryFenceParamsSchema = z.object({
+  ...recoveryLeaseCommonSchema,
+  epoch: z.number().int().positive().safe(),
+}).strict();
+
+export const assistantScheduleScopeRecoveryLeaseResultSchema = z.object({
+  acquired: z.boolean(),
+  epoch: z.number().int().positive().safe().optional(),
+  expiresAt: timestampSchema.optional(),
+}).strict().superRefine((value, context) => {
+  if (value.acquired !== (value.epoch !== undefined && value.expiresAt !== undefined)) {
+    context.addIssue({
+      code: "custom",
+      message: "An acquired recovery lease requires its epoch and expiry.",
+    });
+  }
+});
+
+export type AssistantScheduleScopeRecoveryBeginParams = z.infer<
+  typeof assistantScheduleScopeRecoveryBeginParamsSchema
+>;
+export type AssistantScheduleScopeRecoveryFenceParams = z.infer<
+  typeof assistantScheduleScopeRecoveryFenceParamsSchema
+>;
+
 export const assistantScheduleProjectScopeActionSchema = z.enum([
   "archive",
   "restore",

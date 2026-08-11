@@ -110,7 +110,15 @@ describe("assistant schedule editor", () => {
     const refreshDraft: AssistantScheduleDraft = {
       ...initialDraft,
       rebindComposition: true,
-      specialistRoles: ["analyst", "researcher", "coder"],
+      specialistRoles: [
+        "analyst",
+        "architect",
+        "usage-monitor",
+        "deployer",
+        "researcher",
+        "tester",
+        "coder",
+      ],
     };
 
     expect(assistantScheduleDraftFingerprint(initialDraft)).not.toBe(
@@ -126,7 +134,15 @@ describe("assistant schedule editor", () => {
       expectedVersion: schedule.version,
       bindingUpdate: {
         mode: "refresh",
-        specialistRoles: ["researcher", "coder", "analyst"],
+        specialistRoles: [
+          "researcher",
+          "coder",
+          "tester",
+          "architect",
+          "usage-monitor",
+          "deployer",
+          "analyst",
+        ],
       },
     });
   });

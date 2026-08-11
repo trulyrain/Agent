@@ -56,9 +56,9 @@ try {
       canonicalWorkspaceByteCount: Buffer.byteLength(workspace, "utf8"),
     },
     promptBytes: prompt,
-    bundleId: "codex-0.144.4-win32-x64",
+    bundleId: "codex-0.146.1-win32-x64",
     bundleManifestHash:
-      "69705b93481ba500f73bda91c504d718008c30044ce23bf5f08fc982999114e3",
+      "9dfc1d2abfbde9cc706f3ebb86ef84eec83202e5dd711abe056bcb0a5b0eae1c",
     launchNonceHash: randomBytes(32).toString("hex"),
   });
   const result = await runWindowsBrokerRuntime({

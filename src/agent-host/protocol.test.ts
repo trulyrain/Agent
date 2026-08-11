@@ -41,11 +41,11 @@ const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
 const TIMESTAMP = "2026-07-17T01:02:03.000Z";
 
-describe("Agent Host protocol v6 runtime contract", () => {
+describe("Agent Host protocol v9 runtime contract", () => {
   it("preserves existing RPC methods and adds runtime session and terminal projection methods", () => {
-    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(6);
-    expect(AGENT_HOST_VERSION).toBe("0.4.7-ac10f-s7");
-    expect(AGENT_HOST_SCHEMA_VERSION).toBe(10);
+    expect(AGENT_HOST_PROTOCOL_VERSION).toBe(9);
+    expect(AGENT_HOST_VERSION).toBe("0.4.12-ac10g12");
+    expect(AGENT_HOST_SCHEMA_VERSION).toBe(11);
     expect(rpcMethodSchema.options).toEqual(
       expect.arrayContaining([
         "host.status",
@@ -867,7 +867,7 @@ describe("Agent Host protocol v6 runtime contract", () => {
   });
 });
 
-describe("Agent Host protocol v6 outbox RPC contract", () => {
+describe("Agent Host protocol v9 outbox RPC contract", () => {
   it("defaults bounded list params and keeps list and ack requests strict", () => {
     expect(outboxListParamsSchema.parse({})).toEqual({
       afterSequence: 0,
@@ -999,7 +999,7 @@ describe("Agent Host protocol v6 outbox RPC contract", () => {
   });
 });
 
-describe("Agent Host protocol v6 terminal-consumer contract", () => {
+describe("Agent Host protocol v9 terminal-consumer contract", () => {
   const tuple = {
     consumerId: "ari-runtime-chat-v1" as const,
     outboxSequence: 9,
@@ -1169,7 +1169,7 @@ describe("Agent Host protocol v6 terminal-consumer contract", () => {
     });
   });
 
-  it("negotiates protocol v6 and rejects v5 envelopes for every terminal method", () => {
+  it("negotiates protocol v9 and rejects v8 envelopes for every terminal method", () => {
     for (const [method, params] of [
       [
         "runtime.terminal.claimDue",
@@ -1198,7 +1198,7 @@ describe("Agent Host protocol v6 terminal-consumer contract", () => {
       ).toBe(true);
       expect(
         rpcRequestSchema.safeParse({
-          protocolVersion: 5,
+          protocolVersion: 7,
           requestId: `request-old-${method}`,
           method,
           params,

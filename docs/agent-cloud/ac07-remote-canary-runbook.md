@@ -4,6 +4,15 @@
 
 기준일: 2026-08-01
 
+2026-08-09 로컬 readiness 재감사에서 remote bind config, network policy와 remote-access route
+3 files / 11 tests가 통과했다. 기본 listener는 계속 loopback이며 DNS·certificate·실제 모바일
+장치가 없으므로 실제 remote preflight와 listener는 실행하지 않았다.
+
+2026-08-09 승인 후 서버의 private overlay 후보로 OpenVPN `10.8.0.12/24`를 확인했다. 그러나
+확인 가능한 `rsc.all4land.com`은 `175.198.62.184`로 해석되어 overlay binding과 일치하지 않았다.
+OpenVPN 클라이언트에서도 `10.8.0.12`로 해석되는 사용자 통제 multi-label private FQDN이 없으므로
+인증서 생성, trust 설치와 listener 시작은 fail closed로 중단했다.
+
 ## 1. 목적과 중단 조건
 
 이 절차는 AC07-01~04의 실제 장치 증거를 수집하는 최대 1시간의 제한 canary다.

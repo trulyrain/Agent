@@ -12,6 +12,8 @@ import { WindowsBrokerMcpSupervisor, type WindowsBrokerMcpTransport } from "./wi
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u;
 const HASH = /^[a-f0-9]{64}$/u;
+const DEPLOYMENT_HEALTH_TOOL_ID = "mcp:deployment-health";
+const DEPLOYMENT_HEALTH_OPERATION = "deployment.health.run";
 
 export async function createConfiguredManagedMcpStdioAdapter(input: {
   environment?: NodeJS.ProcessEnv;
@@ -29,6 +31,8 @@ export async function createConfiguredManagedMcpStdioAdapter(input: {
   const catalogPath = environment.ARI_MANAGED_MCP_COMMAND_CATALOG_PATH?.trim();
   const catalogHash = environment.ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256?.trim();
   const workspaceSetting = environment.ARI_WORKSPACE_ROOT?.trim();
+  const deploymentHealthWorkspaceSetting =
+    environment.ARI_DEPLOYMENT_HEALTH_WORKSPACE_ROOT?.trim();
   if (!programFiles || !catalogPath || !catalogHash || !workspaceSetting || !path.win32.isAbsolute(programFiles) || !path.win32.isAbsolute(catalogPath) || !HASH.test(catalogHash)) {
     throw configurationError();
   }
@@ -42,10 +46,26 @@ export async function createConfiguredManagedMcpStdioAdapter(input: {
     await (input.probeBroker ?? probeInstalledWindowsRuntimeBroker)();
     const resolvePath = input.resolveRealPath ?? realpath;
     const workspaceRoot = await resolvePath(path.resolve(workspaceSetting));
+    const deploymentHealthWorkspaceRoot = deploymentHealthWorkspaceSetting
+      ? await resolvePath(path.resolve(deploymentHealthWorkspaceSetting))
+      : undefined;
     const supervisor = new WindowsBrokerMcpSupervisor({
       catalog,
       transport: input.transport ?? new WindowsBrokerMcpPipeTransport(),
-      resolveWorkspace: async (projectId) => resolveManagedWorkspace(workspaceRoot, projectId, resolvePath),
+      resolveWorkspace: async (request) => {
+        if (
+          request.toolId === DEPLOYMENT_HEALTH_TOOL_ID &&
+          request.operation === DEPLOYMENT_HEALTH_OPERATION
+        ) {
+          if (!deploymentHealthWorkspaceRoot) throw configurationError();
+          return deploymentHealthWorkspaceRoot;
+        }
+        return resolveManagedWorkspace(
+          workspaceRoot,
+          request.projectId,
+          resolvePath,
+        );
+      },
     });
     return new ManagedMcpStdioAdapter(catalog, supervisor);
   } catch (error) {

@@ -866,6 +866,9 @@ function scheduleCompositionProjection(
       schemaVersion: 1,
       capturedAt: composition.capturedAt,
       routingPolicy: composition.routingPolicy,
+      ...(composition.schemaVersion === 3
+        ? { sensitivity: composition.sensitivity }
+        : {}),
       assignments: composition.assignments.map((binding, index) => {
         const identity = composition.publicIdentitySnapshot.assignments[index]!;
         return {

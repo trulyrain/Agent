@@ -551,7 +551,19 @@ function taskStatus(value: unknown): RunTask["status"] {
 }
 
 function role(value: unknown): RunTask["role"] {
-  const roles: RunTask["role"][] = ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"];
+  const roles: RunTask["role"][] = [
+    "main",
+    "planner",
+    "researcher",
+    "coder",
+    "tester",
+    "architect",
+    "usage-monitor",
+    "deployer",
+    "analyst",
+    "verifier",
+    "synthesizer",
+  ];
   if (typeof value === "string" && roles.includes(value as RunTask["role"])) return value as RunTask["role"];
   throw new StoreValidationError("Imported task role is invalid.");
 }

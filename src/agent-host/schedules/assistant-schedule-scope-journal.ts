@@ -295,6 +295,7 @@ export class AssistantScheduleScopeJournal {
       scopeKind: input.scopeKind,
       scopeId,
       operationId: input.operationId,
+      nowMs: Date.parse(input.timestamp),
       ...(input.scopeKind === "thread"
         ? { sourceProjectId: input.sourceProjectId }
         : {}),

@@ -18,6 +18,10 @@ import {
 } from "@/agent-host/protocol";
 import { payloadHash, sha256 } from "@/agent-host/canonical";
 import {
+  SCHEDULED_WORK_SPECIALIST_ROLES,
+  type ScheduledWorkSpecialistRole,
+} from "@/agent-host/orchestration/scheduled-work-contract";
+import {
   assistantScheduleAgentBindingSchema,
   assistantScheduleCompositionSchema,
   type AssistantScheduleComposition,
@@ -4388,6 +4392,10 @@ const SCHEDULED_WORK_ROLES = new Set<Role>([
   "planner",
   "researcher",
   "coder",
+  "tester",
+  "architect",
+  "usage-monitor",
+  "deployer",
   "analyst",
   "verifier",
   "synthesizer",
@@ -4459,9 +4467,9 @@ function prepareScheduledWorkProjection(
       (binding) =>
         binding.role !== "main" &&
         binding.role !== "verifier" &&
-        binding.role !== "researcher" &&
-        binding.role !== "coder" &&
-        binding.role !== "analyst",
+        !SCHEDULED_WORK_SPECIALIST_ROLES.includes(
+          binding.role as ScheduledWorkSpecialistRole,
+        ),
     )
   ) {
     throw new StoreValidationError(
@@ -4594,10 +4602,9 @@ function scheduledProjectionTasks(
   plan: WorkPlan,
 ): ScheduledWorkProjectionTaskInput[] {
   const specialistBindings = composition.assignments.filter(
-    (binding) =>
-      binding.role === "researcher" ||
-      binding.role === "coder" ||
-      binding.role === "analyst",
+    (binding) => SCHEDULED_WORK_SPECIALIST_ROLES.includes(
+      binding.role as ScheduledWorkSpecialistRole,
+    ),
   );
   if (
     !Array.isArray(value) ||

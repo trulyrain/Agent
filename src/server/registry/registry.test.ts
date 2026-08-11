@@ -39,6 +39,23 @@ describe("Agent Cloud registry contracts", () => {
     expect(seed.modelProfiles.every((item) => item.schemaVersion === 1)).toBe(true);
     expect(seed.runtimeProfiles.every((item) => item.schemaVersion === 2)).toBe(true);
     expect(seed.agentDefinitions.every((item) => item.schemaVersion === 2)).toBe(true);
+    expect(seed.agentDefinitions).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "agent:system:planner:v1",
+        displayName: "Planning Agent",
+        roles: ["planner"],
+      }),
+      expect.objectContaining({
+        id: "agent:system:tester:v1",
+        displayName: "Test Agent",
+        roles: ["tester"],
+      }),
+      expect.objectContaining({
+        id: "agent:system:architect:v1",
+        displayName: "Architecture Agent",
+        roles: ["architect"],
+      }),
+    ]));
     expect(seed.providerConnections.find((item) => item.id === "provider:env:local"))
       .toMatchObject({ maxSensitivity: "confidential" });
     expect(seed.runtimeProfiles.find((item) => item.id === "runtime:env:codex"))
@@ -246,7 +263,7 @@ describe("Agent Cloud registry contracts", () => {
     expect(reconcileRegistryCollections(collections, seed, reconciledAt)).toBe(true);
     expect(collections.runtimeProfiles[0]).toMatchObject({
       revision: 5,
-      supportedRoles: ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"],
+      supportedRoles: ["main", "planner", "researcher", "coder", "tester", "architect", "usage-monitor", "deployer", "analyst", "verifier", "synthesizer"],
       updatedAt: reconciledAt,
     });
     expect(collections.registryEvents).toContainEqual(expect.objectContaining({

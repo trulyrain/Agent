@@ -41,29 +41,8 @@ export function PageOpenBrowserNotificationConsumer({
           item,
           (notification) => onOpenRef.current(notification),
         ),
-        acknowledge: (item) => requestJson(
-          "/api/assistant/notifications/deliveries/browser",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              action: "ack",
-              jobId: item.jobId,
-              attemptCount: item.attemptCount,
-            }),
-          },
-        ),
-        defer: (item) => requestJson(
-          "/api/assistant/notifications/deliveries/browser",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              action: "defer",
-              jobId: item.jobId,
-              attemptCount: item.attemptCount,
-              reason: "display-failed",
-            }),
-          },
-        ),
+        acknowledge: (item) => requestDeliveryMutationWithReplay("ack", item),
+        defer: (item) => requestDeliveryMutationWithReplay("defer", item),
       });
       if (outcome !== "deferred") {
         onDeliveredRef.current?.();
@@ -95,6 +74,34 @@ export function PageOpenBrowserNotificationConsumer({
   }, [claimOnce]);
 
   return null;
+}
+
+export async function requestDeliveryMutationWithReplay(
+  action: "ack" | "defer",
+  claim: DeliveryClaim,
+) {
+  const operationId = crypto.randomUUID();
+  const body = JSON.stringify({
+    action,
+    operationId,
+    jobId: claim.jobId,
+    attemptCount: claim.attemptCount,
+    ...(action === "defer" ? { reason: "display-failed" as const } : {}),
+  });
+  try {
+    return await requestJson(
+      "/api/assistant/notifications/deliveries/browser",
+      { method: "POST", body },
+    );
+  } catch {
+    // The same operation ID lets Agent Host replay a committed ACK/defer
+    // without applying a second queue or notification transition when only
+    // the first HTTP response was lost.
+    return requestJson(
+      "/api/assistant/notifications/deliveries/browser",
+      { method: "POST", body },
+    );
+  }
 }
 
 export async function processPageOpenDelivery(

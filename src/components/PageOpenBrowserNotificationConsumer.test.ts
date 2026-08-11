@@ -6,6 +6,7 @@ import {
   PAGE_OPEN_NOTIFICATION_TITLE,
   pageOpenNotificationOptions,
   processPageOpenDelivery,
+  requestDeliveryMutationWithReplay,
   waitForNotificationDisplay,
 } from "./PageOpenBrowserNotificationConsumer";
 
@@ -79,6 +80,32 @@ describe("AC-10F page-open notification privacy helpers", () => {
     });
     expect(outcome).toBe("displayed-unacknowledged");
     expect(defer).not.toHaveBeenCalled();
+  });
+
+  it("retries a lost delivery mutation response with the exact same operation", async () => {
+    const bodies: string[] = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      if (bodies.length === 1) throw new Error("lost response");
+      return new Response(JSON.stringify({ acknowledged: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(requestDeliveryMutationWithReplay("ack", claim()))
+        .resolves.toEqual({ acknowledged: true });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(bodies[0]).toBe(bodies[1]);
+      expect(JSON.parse(bodies[0]!)).toMatchObject({
+        action: "ack",
+        jobId: claim().jobId,
+        attemptCount: claim().attemptCount,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("waits for onshow and rejects an asynchronous display error", async () => {

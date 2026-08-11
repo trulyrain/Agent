@@ -135,6 +135,9 @@ export async function POST(
     let mainAgentSelection:
       | Awaited<ReturnType<typeof ariRuntime.resolveAgentForModelSelection>>
       | undefined;
+    let plannerAgentSelection:
+      | Awaited<ReturnType<typeof ariRuntime.resolveDedicatedAgentModelSelection>>
+      | undefined;
 
     if (thread.mode === "work") {
       const mainAgent = await ariRuntime.resolveAgentForModelSelection(
@@ -151,6 +154,12 @@ export async function POST(
       agentDefinitionRevision = mainAgent.agentDefinitionRevision;
       agentDisplayName = mainAgent.agentDisplayName;
       mainAgentSelection = mainAgent;
+      plannerAgentSelection =
+        await ariRuntime.resolveDedicatedAgentModelSelection("planner", {
+          mode: "work",
+          sensitivity,
+          projectId: project.id,
+        });
     } else {
       const chatAgent = await ariRuntime.resolveAgentForModelSelection(
         "main",
@@ -226,6 +235,7 @@ export async function POST(
       agentDefinitionRevision,
       agentDisplayName,
       mainAgentSelection,
+      plannerAgentSelection,
     });
     await ariRuntime.store.updateMessage(userMessage.id, { runId: result.run.id });
     return NextResponse.json(

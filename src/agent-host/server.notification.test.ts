@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentHostClient } from "../server/agent-host/client";
 import { sha256 } from "./canonical";
 import { AgentHostDatabase } from "./database";
+import { ORCHESTRATION_PROTOCOL_VERSION } from
+  "./orchestration/orchestration-protocol-v1";
 import {
   ASSISTANT_NOTIFICATION_BROWSER_DELIVERY_JOB_TYPE,
   ASSISTANT_NOTIFICATION_BROWSER_CONSUMER_ID,
@@ -33,6 +35,82 @@ afterEach(async () => {
 });
 
 describe("AC-10E notification Host RPC", () => {
+  it("records a Work approval notification only from the durable awaiting gate and replays exactly", async () => {
+    const fixture = await hostFixture();
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const threadId = "22222222-2222-4222-8222-222222222222";
+    const runId = "33333333-3333-4333-8333-333333333333";
+    try {
+      await fixture.client.updateAssistantNotificationPolicy({
+        idempotencyKey: "notification-policy:approval-rpc",
+        expectedVersion: 0,
+        channels: { browser: true, desktop: false },
+        quietHours: {
+          enabled: false,
+          startLocalTime: "22:00",
+          endLocalTime: "07:00",
+          timeZone: "UTC",
+        },
+        timestamp: "2026-08-05T10:00:00.000Z",
+      });
+      const journal = fixture.database.orchestrationJournalV8();
+      journal.createRun({
+        runId,
+        projectId,
+        threadId,
+        requestHash: "a".repeat(64),
+        policySnapshotHash: "b".repeat(64),
+        timestamp: "2026-08-05T10:00:00.000Z",
+      });
+      journal.proposePlan({
+        protocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+        runId,
+        revision: 1,
+        proposedByAgentId: "agent:system:main",
+        summary: "Approval notification canary",
+        tasks: [{
+          taskId: "research",
+          title: "Research",
+          role: "researcher",
+          dependsOn: [],
+          requiredCapabilities: ["web-search"],
+          privacyClass: "internal",
+          completionAuthority: "verifier",
+          maxAttempts: 2,
+        }],
+      }, "2026-08-05T10:00:00.000Z");
+
+      const input = { operationId: "44444444-4444-4444-8444-444444444444", projectId, threadId, runId };
+      const first = await fixture.client.recordApprovalRequiredNotification(input);
+      expect(first).toMatchObject({
+        replayed: false,
+        notification: {
+          kind: "approval-required",
+          outcomeCode: "approval-required",
+          source: { sourceKind: "work-run", planRevision: 1, projectId, threadId, runId },
+          deliveries: { browser: { state: "pending" }, desktop: { state: "disabled" } },
+        },
+      });
+      expect(await fixture.client.recordApprovalRequiredNotification(input))
+        .toEqual(first);
+      expect(await fixture.client.recordApprovalRequiredNotification({
+        ...input,
+        operationId: "55555555-5555-4555-8555-555555555555",
+      })).toMatchObject({ replayed: true, notification: { notificationId: first.notification.notificationId } });
+      expect((await fixture.client.listAssistantNotifications({ limit: 10 })).notifications)
+        .toHaveLength(1);
+
+      await expect(fixture.client.recordApprovalRequiredNotification({
+        ...input,
+        operationId: "66666666-6666-4666-8666-666666666666",
+        projectId: "77777777-7777-4777-8777-777777777777",
+      })).rejects.toMatchObject({ code: "conflict", status: 409 });
+    } finally {
+      await fixture.server.close();
+      fixture.database.close();
+    }
+  });
+
   it.each([
     {
       aggregateType: "assistant-notification",
@@ -157,26 +235,38 @@ describe("AC-10E notification Host RPC", () => {
       expect(desktop.deliveries).toHaveLength(1);
       const browserClaim = browser.deliveries[0]!;
       const desktopClaim = desktop.deliveries[0]!;
-      const browserAck = await fixture.client.acknowledgeAssistantNotificationDelivery({
+      const browserAckInput = {
+        idempotencyKey: "notification-delivery-ack:rpc:one",
         consumerId: ASSISTANT_NOTIFICATION_BROWSER_CONSUMER_ID,
         channel: "browser",
         jobId: browserClaim.jobId,
         attemptCount: browserClaim.attemptCount,
-      });
+      } as const;
+      const browserAck = await fixture.client
+        .acknowledgeAssistantNotificationDelivery(browserAckInput);
       expect(browserAck.notification).toMatchObject({
         deliveries: {
           browser: { state: "delivered" },
           desktop: { state: "pending" },
         },
       });
-      await fixture.client.deferAssistantNotificationDelivery({
+      expect(await fixture.client.acknowledgeAssistantNotificationDelivery(
+        browserAckInput,
+      )).toEqual(browserAck);
+      const desktopDeferInput = {
+        idempotencyKey: "notification-delivery-defer:rpc:one",
         consumerId: ASSISTANT_NOTIFICATION_DESKTOP_CONSUMER_ID,
         channel: "desktop",
         jobId: desktopClaim.jobId,
         attemptCount: desktopClaim.attemptCount,
         retryDelayMs: 1_000,
         failureCode: "desktop-consumer-unavailable",
-      });
+      } as const;
+      const desktopDefer = await fixture.client
+        .deferAssistantNotificationDelivery(desktopDeferInput);
+      expect(await fixture.client.deferAssistantNotificationDelivery(
+        desktopDeferInput,
+      )).toEqual(desktopDefer);
 
       const readInput = {
         idempotencyKey: "notification-read:rpc:one",

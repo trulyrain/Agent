@@ -20,6 +20,10 @@ export type Role =
   | "planner"
   | "researcher"
   | "coder"
+  | "tester"
+  | "architect"
+  | "usage-monitor"
+  | "deployer"
   | "analyst"
   | "verifier"
   | "synthesizer";

@@ -88,6 +88,99 @@ describe("Agent Cloud launcher contract", () => {
     );
   });
 
+  it("supports a user-bound independent notification task without projecting its bootstrap", async () => {
+    const installer = await readFile(
+      path.join(process.cwd(), "scripts", "install-user-agent-cloud-tasks.ps1"),
+      "utf8",
+    );
+    const consumer = await readFile(
+      path.join(
+        process.cwd(),
+        "src",
+        "agent-host",
+        "schedules",
+        "assistant-notification-desktop-main.ts",
+      ),
+      "utf8",
+    );
+    const activation = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "start-installed-user-agent-cloud-tasks.ps1",
+      ),
+      "utf8",
+    );
+
+    expect(source).toContain("[switch]$ExternalDesktopNotification");
+    expect(source).toContain("[switch]$ProductionWeb");
+    expect(source).toContain("$sessionToken = $env:ARI_AGENT_HOST_TOKEN");
+    expect(source).toContain('ARI_DESKTOP_NOTIFICATION_INDEPENDENT = "1"');
+    expect(installer).toContain("ProtectedData]::Protect(");
+    expect(installer).toContain("DataProtectionScope]::CurrentUser");
+    expect(installer).toContain('@("AgentCloud", $agentScript)');
+    expect(installer).toContain('@("NotificationConsumer", $notificationScript)');
+    expect(installer).toContain("-LogonType Interactive");
+    expect(installer).toContain("-RunLevel Limited");
+    expect(installer).not.toMatch(/StartPassword|password\s*=/iu);
+    expect(consumer).toContain(
+      'process.env.ARI_DESKTOP_NOTIFICATION_INDEPENDENT === "1"',
+    );
+    expect(consumer).toContain(
+      "parentPid === undefined || processAlive(parentPid)",
+    );
+    expect(activation).toContain(
+      'ari-agent-host.db.online-writer.*.lock',
+    );
+    expect(activation).toContain("$expectedHostVersion");
+    expect(activation).toContain(
+      'Stop-ScheduledTask -TaskPath "\\Ari\\" -TaskName "AgentCloud"',
+    );
+    expect(activation).toContain(
+      'Invoke-RestMethod -Uri "http://127.0.0.1:3100/api/health"',
+    );
+    expect(activation).toContain("$webHealth.storage -ne \"ready\"");
+    const userTask = await readFile(
+      path.join(process.cwd(), "scripts", "start-user-agent-cloud-task.ps1"),
+      "utf8",
+    );
+    expect(userTask).toContain("ProductionWeb = $true");
+    expect(source).toContain(".tmp-ari-web.err.log");
+    expect(source).toContain('"ARI_WEB_PARENT_PID"');
+    expect(source).toContain("$env:ARI_WEB_PARENT_PID");
+    expect(installer).toContain("& npm.cmd run build");
+    expect(source).toContain(".next\\BUILD_ID");
+    const stop = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "stop-installed-user-agent-cloud-tasks.ps1",
+      ),
+      "utf8",
+    );
+    const restart = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "restart-installed-user-agent-cloud-tasks.ps1",
+      ),
+      "utf8",
+    );
+    expect(stop).toContain("/internal/launcher/shutdown");
+    expect(stop).toContain("Import-AriUserAgentCloudBootstrap");
+    expect(stop).toContain("independent-consumer.stop");
+    expect(stop).toContain("Automatic marker deletion is disabled");
+    expect(stop).not.toMatch(/Write-(?:Host|Output).*AgentHostToken/iu);
+    expect(restart).toContain("stop-installed-user-agent-cloud-tasks.ps1");
+    expect(restart).toContain("start-installed-user-agent-cloud-tasks.ps1");
+    const webServer = await readFile(
+      path.join(process.cwd(), "scripts", "ari-web-server.mjs"),
+      "utf8",
+    );
+    expect(webServer).toContain("process.env.ARI_WEB_PARENT_PID");
+    expect(webServer).toContain("processAlive(launcherParentPid)");
+  });
+
   it("requires distinct free loopback ports before starting either process", () => {
     const distinct = source.indexOf("if ($Port -eq $AgentHostPort)");
     const firstWebCheck = source.indexOf(
@@ -127,10 +220,10 @@ describe("Agent Cloud launcher contract", () => {
       "[int]$health.schemaVersion -ne $expectedSchemaVersion",
     );
     expect(source).toContain(
-      '$expectedHostVersion = "0.4.7-ac10f-s7"',
+      '$expectedHostVersion = "0.4.12-ac10g12"',
     );
-    expect(source).toContain("$expectedProtocolVersion = 6");
-    expect(source).toContain("$expectedSchemaVersion = 10");
+    expect(source).toContain("$expectedProtocolVersion = 9");
+    expect(source).toContain("$expectedSchemaVersion = 11");
   });
 
   it("makes the Gateway restart canary fail closed on an exact Host version mismatch", async () => {
@@ -140,7 +233,7 @@ describe("Agent Cloud launcher contract", () => {
     );
 
     expect(restartSource).toContain(
-      'const expectedHostVersion = "0.4.7-ac10f-s7";',
+      'const expectedHostVersion = "0.4.12-ac10g12";',
     );
     expect(restartSource).toContain(
       "health?.hostVersion === expectedHostVersion",
@@ -211,8 +304,20 @@ describe("Agent Cloud launcher contract", () => {
       ),
       "utf8",
     );
+    const deploymentHealthInstaller = await readFile(
+      path.join(
+        process.cwd(),
+        "scripts",
+        "install-windows-deployment-health-runner.ps1",
+      ),
+      "utf8",
+    );
 
-    for (const installer of [serviceInstaller, mcpInstaller]) {
+    for (const installer of [
+      serviceInstaller,
+      mcpInstaller,
+      deploymentHealthInstaller,
+    ]) {
       expect(installer).toContain('[string]$HostSid = ""');
       expect(installer).toContain("$HostSid.Trim()");
       expect(installer).toContain(
@@ -235,6 +340,93 @@ describe("Agent Cloud launcher contract", () => {
     );
     expect(serviceInstaller).toContain(
       "$binaryPath = ('\"{0}\" --service {1}' -f $target, $hostSid)",
+    );
+    expect(deploymentHealthInstaller).toContain(
+      "[Parameter(Mandatory = $true)]",
+    );
+    expect(deploymentHealthInstaller).toContain(
+      "$manifest.manifestHash -cne $ExpectedManifestHash",
+    );
+    expect(deploymentHealthInstaller).toContain(
+      "$catalogSha256 -cne $ExpectedCatalogSha256",
+    );
+  });
+
+  it("enables the deployment health catalog only from an exact installed receipt", async () => {
+    const source = await readFile(
+      path.join(process.cwd(), "scripts", "start-user-agent-cloud-task.ps1"),
+      "utf8",
+    );
+    const agentCloudSource = await readFile(
+      path.join(process.cwd(), "scripts", "start-agent-cloud.ps1"),
+      "utf8",
+    );
+    expect(source).toContain(
+      '".ari-build\\windows-runtime-broker\\deployment-health-install-result.json"',
+    );
+    expect(source).toContain(
+      '"deployment-health-1.0.1-win32-x64"',
+    );
+    expect(source).toContain(
+      '"server-command:mcp:deployment-health"',
+    );
+    expect(source).toContain("Get-FileHash -LiteralPath $catalogPath");
+    expect(source).toContain("$launch.EnableManagedMcpStdio = $true");
+    expect(source).toContain(
+      "$launch.ManagedMcpCatalogSha256 = [string]$healthReceipt.catalogSha256",
+    );
+    expect(source).toContain(
+      "$launch.DeploymentHealthWorkspaceRoot = $bootstrap.RepositoryRoot",
+    );
+    expect(agentCloudSource).toContain(
+      '"ARI_DEPLOYMENT_HEALTH_WORKSPACE_ROOT"',
+    );
+    expect(agentCloudSource).toContain(
+      "Assert-RuntimeBrokerDeploymentHealthAcl `",
+    );
+    expect(agentCloudSource).toContain(
+      '[Security.AccessControl.FileSystemRights]::Traverse',
+    );
+    expect(agentCloudSource).toContain(
+      '$_.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::None',
+    );
+  });
+
+  it("limits the deployment health Broker ACL to Git identity metadata", async () => {
+    const source = await readFile(
+      path.join(process.cwd(), "scripts", "install-windows-deployment-health-workspace-acl.ps1"),
+      "utf8",
+    );
+    expect(source).toContain('[string]$RepositoryRoot');
+    expect(source).toContain('Join-Path $root ".git"');
+    expect(source).toContain('[Security.AccessControl.FileSystemRights]::Traverse');
+    expect(source).toContain('[Security.AccessControl.FileSystemRights]::ReadData');
+    expect(source).toContain('sourceTreeReadable = $false');
+    expect(source).toContain('inheritable = $false');
+    expect(source).not.toContain('InheritanceFlags]::ContainerInherit');
+    expect(source).not.toContain('InheritanceFlags]::ObjectInherit');
+  });
+
+  it("activates the deployment health capability as exact R2 always-approved read runtime", async () => {
+    const source = await readFile(
+      path.join(process.cwd(), "scripts", "activate-deployment-health-runner.ps1"),
+      "utf8",
+    );
+    for (const expected of [
+      '"mcp:deployment-health"',
+      '"server-command:mcp:deployment-health"',
+      '"deployment.health.run"',
+      'risk = "R2"',
+      'workspaceAccess = "read"',
+      'approvalPolicy = "always"',
+      'state -cne "probed"',
+      'state -cne "ready"',
+      "dispatchReady -ne $true",
+    ]) {
+      expect(source).toContain(expected);
+    }
+    expect(source).toContain(
+      'if ($origin.Scheme -cne "http"',
     );
   });
 

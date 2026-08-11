@@ -6,6 +6,7 @@ import type { ManagedToolCommand, ManagedToolCommandCatalog } from "./managed-to
 import type { ManagedToolInvocation } from "./managed-tool-invocation-protocol";
 import { encodeManagedMcpStdioMessage, ManagedMcpStdioDecoder } from "./managed-mcp-stdio-framing";
 import type { ManagedToolRuntime } from "./managed-tool-runtime-protocol";
+import { sanitizeDeploymentHealthResult } from "./deployment-health-attestation";
 
 const responseSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -56,6 +57,10 @@ export class ManagedMcpStdioAdapter implements ManagedToolAdapter {
   async invoke(input: Parameters<ManagedToolAdapter["invoke"]>[0]): Promise<ManagedToolInvocationResult> {
     const result = await this.run(input.runtime, input.credentials, input.signal, input.invocation, { name: input.operation, arguments: input.arguments });
     return { mediaType: "application/json", output: Buffer.from(JSON.stringify(result ?? null), "utf8"), usage: { source: "unavailable" } };
+  }
+
+  sanitizeResult(input: Parameters<NonNullable<ManagedToolAdapter["sanitizeResult"]>>[0]) {
+    return sanitizeDeploymentHealthResult({ catalog: this.catalog, ...input });
   }
 
   private async run(runtime: ManagedToolRuntime, credentials: ReadonlyMap<string, Uint8Array>, signal: AbortSignal, invocation?: ManagedToolInvocation, toolCall?: { name: string; arguments: Readonly<Record<string, unknown>> }) {

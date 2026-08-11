@@ -10,6 +10,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -25,6 +26,7 @@ import {
   authorizeOfflineMaintenanceReplacement,
   cancelOfflineMaintenanceReplacement,
   commitOfflineMaintenanceReplacement,
+  registerOfflineMaintenanceReplacementAlias,
   releaseOfflineMaintenanceLock,
   type OfflineMaintenanceLock,
   type OfflineMaintenanceReplacementClaim,
@@ -59,6 +61,14 @@ export interface HostDatabaseV10TestHooks {
   beforeRollbackIntentPublish?: (destinationPath: string) => void;
   beforeRollbackReceiptPublish?: (destinationPath: string) => void;
   beforeDisplacedPublish?: (destinationPath: string) => void;
+  afterDisplacedPublish?: (
+    destinationPath: string,
+    databasePath: string,
+  ) => void;
+  afterAtomicReplacement?: (
+    displacedPath: string,
+    databasePath: string,
+  ) => void;
 }
 
 export interface HostDatabaseV10UpgradeReceipt {
@@ -191,6 +201,8 @@ export async function coordinateHostDatabaseV10Upgrade(input: {
           backup,
           lock,
           input.testHooks?.beforeDisplacedPublish,
+          input.testHooks?.afterDisplacedPublish,
+          input.testHooks?.afterAtomicReplacement,
         );
       } catch {
         throw new HostDatabaseV10UpgradeError("restore_failed");
@@ -259,6 +271,8 @@ export async function coordinateHostDatabaseV10Rollback(input: {
         prepared.backup,
         lock,
         input.testHooks?.beforeDisplacedPublish,
+        input.testHooks?.afterDisplacedPublish,
+        input.testHooks?.afterAtomicReplacement,
       );
     }
     const restored = assertExactV9Image(databasePath, "rollback_invalid");
@@ -737,6 +751,14 @@ function replaceWithBackup(
   expected: FileIdentity,
   lock: OfflineMaintenanceLock,
   beforeDisplacedPublish?: (destinationPath: string) => void,
+  afterDisplacedPublish?: (
+    destinationPath: string,
+    databasePath: string,
+  ) => void,
+  afterAtomicReplacement?: (
+    displacedPath: string,
+    databasePath: string,
+  ) => void,
 ): void {
   assertOfflineMaintenanceLockOwned(lock, databasePath);
   assertNoSidecars(databasePath, "restore_failed");
@@ -776,18 +798,21 @@ function replaceWithBackup(
       restorePath,
     );
     beforeDisplacedPublish?.(displacedPath);
+    registerOfflineMaintenanceReplacementAlias(claim, displacedPath);
     linkSync(databasePath, displacedPath);
     assertOwnedFileToken(databasePath, originalToken, 2n, "restore_failed");
     assertOwnedFileToken(displacedPath, originalToken, 2n, "restore_failed");
-    unlinkOwnedFile(databasePath, originalToken, 2n, "restore_failed");
-    if (pathEntryExists(databasePath, "restore_failed")) {
+    afterDisplacedPublish?.(displacedPath, databasePath);
+
+    // The original remains reachable at both names until one atomic rename
+    // replaces the database path. There is no unlink/link path gap.
+    renameSync(restorePath, databasePath);
+    if (pathEntryExists(restorePath, "restore_failed")) {
       throw new HostDatabaseV10UpgradeError("restore_failed");
     }
-    linkSync(restorePath, databasePath);
-    assertOwnedFileToken(restorePath, restoreToken, 2n, "restore_failed");
-    assertOwnedFileToken(databasePath, restoreToken, 2n, "restore_failed");
-    unlinkOwnedFile(restorePath, restoreToken, 2n, "restore_failed");
     assertOwnedFileToken(databasePath, restoreToken, 1n, "restore_failed");
+    assertOwnedFileToken(displacedPath, originalToken, 1n, "restore_failed");
+    afterAtomicReplacement?.(displacedPath, databasePath);
     if (!same(assertExactV9Image(databasePath, "restore_failed"), expected)) {
       throw new HostDatabaseV10UpgradeError("restore_failed");
     }
@@ -834,11 +859,12 @@ function restoreOriginalAfterFailedReplacement(input: {
 }): void {
   if (pathEntryExists(input.databasePath, "restore_failed")) {
     if (pathHasOwnedToken(input.databasePath, input.restoreToken)) {
-      removeOwnedFileIfPresent(
-        input.databasePath,
-        input.restoreToken,
-        "restore_failed",
-      );
+      if (!pathHasOwnedToken(input.displacedPath, input.originalToken)) {
+        throw new HostDatabaseV10UpgradeError("restore_failed");
+      }
+      // Restore the original with one atomic replacement as well. A failed
+      // recovery never deliberately leaves the canonical path absent.
+      renameSync(input.displacedPath, input.databasePath);
     } else if (!pathHasOwnedToken(input.databasePath, input.originalToken)) {
       throw new HostDatabaseV10UpgradeError("restore_failed");
     }

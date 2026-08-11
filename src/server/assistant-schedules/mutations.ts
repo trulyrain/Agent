@@ -33,12 +33,20 @@ import {
 import { z } from "zod";
 
 const MAX_INSTRUCTION_BYTES = 1024 * 1024;
-const SPECIALIST_ORDER = ["researcher", "coder", "analyst"] as const;
+const SPECIALIST_ORDER = [
+  "researcher",
+  "coder",
+  "tester",
+  "architect",
+  "usage-monitor",
+  "deployer",
+  "analyst",
+] as const;
 const specialistRoleSchema = z.enum(SPECIALIST_ORDER);
 
 const specialistRolesSchema = z.array(specialistRoleSchema)
   .min(1)
-  .max(3)
+  .max(SPECIALIST_ORDER.length)
   .superRefine((roles, context) => {
     if (new Set(roles).size !== roles.length) {
       context.addIssue({
@@ -232,13 +240,12 @@ export async function captureAssistantScheduleComposition(
   }
   if (
     project.status !== "active" ||
-    project.sensitivity !== "internal" ||
     thread.status !== "active" ||
     thread.mode !== "work" ||
     thread.projectId !== project.id
   ) {
     throw new StoreConflictError(
-      "예약 업무는 같은 활성 프로젝트의 internal 등급 Work 대화에만 연결할 수 있습니다.",
+      "예약 업무는 같은 활성 프로젝트의 Work 대화에만 연결할 수 있습니다.",
     );
   }
 
@@ -251,7 +258,7 @@ export async function captureAssistantScheduleComposition(
     role,
     selection: await dependencies.runtime.resolveAgentModelSelection(role, {
       mode: "work",
-      sensitivity: "internal",
+      sensitivity: project.sensitivity,
       projectId: project.id,
     }),
   })));
@@ -317,10 +324,11 @@ export async function captureAssistantScheduleComposition(
   }));
 
   const composition = assistantScheduleCompositionSchema.parse({
-    schemaVersion: 2,
+    schemaVersion: 3,
     snapshotId: `snapshot:schedule:${input.operationId}`,
     policySnapshotHash: "0".repeat(64),
     routingPolicy: "balanced",
+    sensitivity: project.sensitivity,
     assignments: capturedAssignments.map((item) => item.binding),
     publicIdentitySnapshot: {
       schemaVersion: 1,
@@ -540,13 +548,12 @@ function assertScheduledScopeEligible(project: Project, thread: Thread) {
   }
   if (
     project.status !== "active" ||
-    project.sensitivity !== "internal" ||
     thread.status !== "active" ||
     thread.mode !== "work" ||
     thread.projectId !== project.id
   ) {
     throw new StoreConflictError(
-      "예약 업무는 같은 활성 프로젝트의 internal 등급 Work 대화에만 연결할 수 있습니다.",
+      "예약 업무는 같은 활성 프로젝트의 Work 대화에만 연결할 수 있습니다.",
     );
   }
 }

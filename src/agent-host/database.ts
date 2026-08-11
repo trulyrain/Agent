@@ -37,6 +37,10 @@ import {
   ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL,
 } from "./schedules/assistant-schedule-history-schema-v10";
 import {
+  ASSISTANT_NOTIFICATION_INDEX_SCHEMA_V11_SQL,
+} from "./schedules/assistant-notification-index-schema-v11";
+import {
+  ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
   assistantScheduleScopeAggregateId,
   assistantScheduleScopeSchema,
   type AssistantScheduleScopeCommitment,
@@ -776,9 +780,15 @@ const MIGRATIONS = [
     sql: ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL,
     checksum: sha256(ASSISTANT_SCHEDULE_HISTORY_SCHEMA_V10_SQL),
   },
+  {
+    version: 11,
+    sql: ASSISTANT_NOTIFICATION_INDEX_SCHEMA_V11_SQL,
+    checksum: sha256(ASSISTANT_NOTIFICATION_INDEX_SCHEMA_V11_SQL),
+  },
 ] as const;
 
-export type AgentHostMigrationId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+export type AgentHostMigrationId =
+  1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
 
 export interface AgentHostMigrationChecksumEntry {
   readonly id: AgentHostMigrationId;
@@ -1116,6 +1126,7 @@ export interface AssistantScheduleScopePrepareGuard {
   sourceProjectId?: string;
   targetProjectId?: string;
   allowDependencies?: boolean;
+  nowMs: number;
 }
 
 export interface FencedStateTransitionAndClaimCompletionInput {
@@ -1148,6 +1159,24 @@ export interface FencedStateTransitionAndClaimCompletionResult {
   transition: StateTransitionResult;
   jobs: QueueJobRecord[];
   acknowledged: true;
+}
+
+export interface StateTransitionWithQueueJobsInput {
+  transition: StateTransitionInput;
+  queueJobs?: readonly {
+    jobId: string;
+    jobType: string;
+    payload: unknown;
+    recoveryPolicy?: QueueJobRecord["recoveryPolicy"];
+    availableAtMs?: number;
+  }[];
+  /** Test-only failure points proving notification + deliveries are atomic. */
+  failPoint?: "after-transition" | "after-first-queue" | "after-queue";
+}
+
+export interface StateTransitionWithQueueJobsResult {
+  transition: StateTransitionResult;
+  jobs: QueueJobRecord[];
 }
 
 export interface OutboxEventRecord {
@@ -1783,16 +1812,82 @@ export class AgentHostDatabase {
   }
 
   /**
-   * Stable, non-secret namespace for sidecar bytes owned by this DB path.
+   * Stable, non-secret namespace for sidecar bytes owned by this DB lineage.
    * The database's online-writer lease is the cross-process writer fence for
    * every sidecar rooted under this namespace.
    */
   assistantScheduleRequestNamespaceId(): string {
+    return this.assistantScheduleRequestNamespaceBinding().namespaceId;
+  }
+
+  assertDatabaseLineageExecutionAllowed(): void {
+    const quarantined = this.database.prepare(
+      `SELECT aggregate_id
+       FROM aggregate_states
+       WHERE aggregate_type = 'assistant-request-store-owner-quarantine'
+         AND state = 'quarantined'
+       ORDER BY aggregate_id
+       LIMIT 1`,
+    ).get() as { aggregate_id: string } | undefined;
+    if (quarantined) {
+      throw new AgentHostError(
+        "database_lineage_quarantined",
+        "This database lineage is quarantined and cannot execute Agent Host work.",
+        503,
+      );
+    }
+  }
+
+  assistantScheduleRequestNamespaceBinding(): {
+    namespaceId: string;
+    legacyPathNamespaceId: string;
+    databaseId: string;
+  } {
     const canonical = canonicalDatabasePath(path.resolve(this.filePath));
     const normalized = process.platform === "win32"
       ? canonical.toLocaleLowerCase("en-US")
       : canonical;
-    return sha256(`ari:assistant-schedule-request-store:v1\0${normalized}`);
+    const legacyPathNamespaceId = sha256(
+      `ari:assistant-schedule-request-store:v1\0${normalized}`,
+    );
+    const databaseId = this.database.transaction(() => {
+      const existing = this.database.prepare(
+        `SELECT state, version, payload_json
+         FROM aggregate_states
+         WHERE aggregate_type = 'assistant-request-store-owner'
+           AND aggregate_id = 'database'`,
+      ).get() as {
+        state: string;
+        version: number;
+        payload_json: string;
+      } | undefined;
+      if (existing) {
+        if (existing.state !== "active" || existing.version !== 1) {
+          throw new AgentHostIntegrityError(
+            "The assistant request store database identity is invalid.",
+          );
+        }
+        return parseAssistantRequestStoreDatabaseId(existing.payload_json);
+      }
+      const value = randomUUID();
+      const timestamp = new Date().toISOString();
+      this.database.prepare(
+        `INSERT INTO aggregate_states(
+           aggregate_type, aggregate_id, state, version,
+           payload_json, updated_at
+         ) VALUES (
+           'assistant-request-store-owner', 'database', 'active', 1, ?, ?
+         )`,
+      ).run(canonicalJson({ schemaVersion: 1, databaseId: value }), timestamp);
+      return value;
+    })();
+    return Object.freeze({
+      namespaceId: sha256(
+        `ari:assistant-schedule-request-store:v2\0${databaseId}`,
+      ),
+      legacyPathNamespaceId,
+      databaseId,
+    });
   }
 
   runtimeControllerJournalV5(): RuntimeControllerJournalV5 {
@@ -2613,6 +2708,56 @@ export class AgentHostDatabase {
              updated_at = excluded.updated_at`,
         )
         .run(leaseName, ownerId, epoch, expiresAtMs, updatedAt);
+      return leaseResult(
+        { lease_name: leaseName, owner_id: ownerId, epoch, expires_at_ms: expiresAtMs },
+        true,
+      );
+    }).immediate();
+  }
+
+  /**
+   * Acquires a lease without extending an already-held lease. This makes a
+   * retried recovery-begin RPC return the exact same fence and expiry.
+   */
+  acquireStableLease(
+    leaseName: string,
+    ownerId: string,
+    ttlMs: number,
+    nowMs = Date.now(),
+  ): LeaseResult {
+    assertPositiveDuration(ttlMs);
+    return this.database.transaction(() => {
+      const current = this.database
+        .prepare(
+          "SELECT lease_name, owner_id, epoch, expires_at_ms FROM scheduler_leases WHERE lease_name = ?",
+        )
+        .get(leaseName) as LeaseRow | undefined;
+      if (current?.owner_id === ownerId && current.expires_at_ms > nowMs) {
+        return leaseResult(current, true);
+      }
+      if (current && current.expires_at_ms > nowMs) {
+        return { acquired: false, leaseName };
+      }
+
+      const epoch = current ? current.epoch + 1 : 1;
+      const expiresAtMs = nowMs + ttlMs;
+      this.database
+        .prepare(
+          `INSERT INTO scheduler_leases(lease_name, owner_id, epoch, expires_at_ms, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(lease_name) DO UPDATE SET
+             owner_id = excluded.owner_id,
+             epoch = excluded.epoch,
+             expires_at_ms = excluded.expires_at_ms,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          leaseName,
+          ownerId,
+          epoch,
+          expiresAtMs,
+          new Date(nowMs).toISOString(),
+        );
       return leaseResult(
         { lease_name: leaseName, owner_id: ownerId, epoch, expires_at_ms: expiresAtMs },
         true,
@@ -4883,6 +5028,11 @@ export class AgentHostDatabase {
         "The Runtime session aggregate and event namespace is reserved.",
       );
     }
+    if (input.aggregateType === "assistant-request-store-owner") {
+      throw new AgentHostConflictError(
+        "The assistant request store owner namespace is reserved.",
+      );
+    }
     const notificationAggregate =
       input.aggregateType === "assistant-notification" ||
       input.aggregateType === "assistant-notification-policy";
@@ -5229,6 +5379,32 @@ export class AgentHostDatabase {
     }).immediate();
   }
 
+  transitionStateWithQueueJobs(
+    input: StateTransitionWithQueueJobsInput,
+  ): StateTransitionWithQueueJobsResult {
+    return this.database.transaction(() => {
+      const transition = this.transitionAssistantNotificationState(
+        input.transition,
+      );
+      if (input.failPoint === "after-transition") {
+        throw new Error("Injected failure after notification transition.");
+      }
+      const jobs: QueueJobRecord[] = [];
+      for (const [index, job] of (input.queueJobs ?? []).entries()) {
+        jobs.push(this.enqueueJob(job));
+        if (input.failPoint === "after-first-queue" && index === 0) {
+          throw new Error(
+            "Injected failure after the first notification delivery queue insertion.",
+          );
+        }
+      }
+      if (input.failPoint === "after-queue") {
+        throw new Error("Injected failure after notification delivery queue insertion.");
+      }
+      return { transition, jobs };
+    }).immediate();
+  }
+
   aggregateState(
     aggregateType: string,
     aggregateId: string,
@@ -5407,6 +5583,18 @@ export class AgentHostDatabase {
   private assertAssistantScheduleScopePrepareAllowed(
     guard: AssistantScheduleScopePrepareGuard,
   ): void {
+    if (
+      this.currentLease(
+        ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
+        guard.nowMs,
+      ).acquired
+    ) {
+      throw new AgentHostError(
+        "assistant_schedule_scope_recovery_active",
+        "Schedule lifecycle recovery is active. Retry the operation after recovery completes.",
+        503,
+      );
+    }
     const priorOperation = this.database.prepare(
       `SELECT 1
        FROM outbox_events
@@ -5707,37 +5895,50 @@ export class AgentHostDatabase {
       2,
       Math.min(501, Math.trunc(input.limit ?? 100) + 1),
     );
+    const indexName = input.projectId
+      ? input.state
+        ? "aggregate_states_assistant_notification_project_state_v11"
+        : "aggregate_states_assistant_notification_project_v11"
+      : input.state
+        ? "aggregate_states_assistant_notification_state_v11"
+        : "aggregate_states_assistant_notification_created_v11";
+    const conditions = ["aggregate_type = 'assistant-notification'"];
+    const parameters: Array<string | number> = [];
+    if (input.projectId) {
+      conditions.push(
+        "json_extract(payload_json, '$.source.projectId') = ?",
+      );
+      parameters.push(input.projectId);
+    }
+    if (input.state) {
+      conditions.push("state = ?");
+      parameters.push(input.state);
+    }
+    if (input.cursor) {
+      conditions.push(
+        `(json_extract(payload_json, '$.createdAt') < ? OR
+          (json_extract(payload_json, '$.createdAt') = ? AND aggregate_id < ?))`,
+      );
+      parameters.push(
+        input.cursor.createdAt,
+        input.cursor.createdAt,
+        input.cursor.notificationId,
+      );
+    }
+    parameters.push(limit);
     const rows = this.database
       .prepare(
         `SELECT aggregate_id, state, version, payload_json,
                 json_extract(payload_json, '$.createdAt') AS created_at
-         FROM aggregate_states
-         WHERE aggregate_type = 'assistant-notification'
-           AND (? IS NULL OR json_extract(payload_json, '$.source.projectId') = ?)
-           AND (? IS NULL OR state = ?)
-           AND (
-             ? IS NULL
-             OR json_extract(payload_json, '$.createdAt') < ?
-             OR (
-               json_extract(payload_json, '$.createdAt') = ?
-               AND aggregate_id < ?
-             )
-           )
+         FROM aggregate_states INDEXED BY ${indexName}
+         WHERE ${conditions.join(" AND ")}
          ORDER BY json_extract(payload_json, '$.createdAt') DESC,
                   aggregate_id DESC
          LIMIT ?`,
       )
-      .all(
-        input.projectId ?? null,
-        input.projectId ?? null,
-        input.state ?? null,
-        input.state ?? null,
-        input.cursor?.createdAt ?? null,
-        input.cursor?.createdAt ?? null,
-        input.cursor?.createdAt ?? null,
-        input.cursor?.notificationId ?? null,
-        limit,
-      ) as Array<AggregateRow & { aggregate_id: string; created_at: unknown }>;
+      .all(...parameters) as Array<
+        AggregateRow & { aggregate_id: string; created_at: unknown }
+      >;
     return rows.map((row) => {
       if (typeof row.created_at !== "string") {
         throw new AgentHostIntegrityError(
@@ -9502,6 +9703,33 @@ export function inspectAgentHostDatabaseImage(
     schemaVersion: inspection.sourceSchemaVersion,
     identity: Object.freeze({ ...inspection.identity }),
   });
+}
+
+function parseAssistantRequestStoreDatabaseId(payloadJson: string): string {
+  let value: unknown;
+  try {
+    value = JSON.parse(payloadJson);
+  } catch {
+    throw new AgentHostIntegrityError(
+      "The assistant request store database identity is invalid.",
+    );
+  }
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    JSON.stringify(Object.keys(value).sort()) !==
+      JSON.stringify(["databaseId", "schemaVersion"]) ||
+    (value as { schemaVersion?: unknown }).schemaVersion !== 1 ||
+    typeof (value as { databaseId?: unknown }).databaseId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu
+      .test((value as { databaseId: string }).databaseId)
+  ) {
+    throw new AgentHostIntegrityError(
+      "The assistant request store database identity is invalid.",
+    );
+  }
+  return (value as { databaseId: string }).databaseId;
 }
 
 function canonicalDatabasePath(databasePath: string): string {

@@ -701,6 +701,33 @@ describe("AC-10G-2 server-only Schedule scope fence coordinator", () => {
     await lifecycle;
     expect(lifecycleStore.snapshot).toHaveBeenCalledTimes(2);
   });
+
+  it("fails closed when another Web process owns the Host recovery fence", async () => {
+    const host = new FakeScopeHost();
+    host.denyRecoveryBegin = true;
+    await expect(recoverPendingAssistantScheduleScopes({
+      store: fakeStore(storeData()),
+      host,
+    })).rejects.toMatchObject({
+      code: "recovery_in_progress",
+      status: 503,
+    });
+    expect(host.listPendingAssistantScheduleScopes).not.toHaveBeenCalled();
+  });
+
+  it("does not report recovery success after losing its durable fence", async () => {
+    const host = new FakeScopeHost();
+    host.loseRecoveryOnRenew = true;
+    await expect(recoverPendingAssistantScheduleScopes({
+      store: fakeStore(storeData()),
+      host,
+    })).rejects.toMatchObject({
+      code: "recovery_fence_lost",
+      status: 503,
+    });
+    expect(host.listPendingAssistantScheduleScopes).not.toHaveBeenCalled();
+    expect(host.endAssistantScheduleScopeRecovery).toHaveBeenCalledTimes(1);
+  });
 });
 
 class FakeScopeHost {
@@ -708,7 +735,11 @@ class FakeScopeHost {
   operation?: AssistantScheduleScopeOperationReadModel;
   failPrepare = false;
   loseNextCommitResponse = false;
+  denyRecoveryBegin = false;
+  loseRecoveryOnRenew = false;
   private readonly order?: string[];
+  private recoveryEpoch = 0;
+  private recoveryOwner?: string;
 
   constructor(order?: string[]) {
     this.order = order;
@@ -723,6 +754,49 @@ class FakeScopeHost {
   });
 
   getAssistantScheduleScopeStatus = this.status;
+
+  readonly beginAssistantScheduleScopeRecovery = vi.fn(async (params: {
+    recoveryId: string;
+  }) => {
+    if (this.denyRecoveryBegin) return { acquired: false };
+    if (this.recoveryOwner && this.recoveryOwner !== params.recoveryId) {
+      return { acquired: false };
+    }
+    if (!this.recoveryOwner) this.recoveryEpoch += 1;
+    this.recoveryOwner = params.recoveryId;
+    return {
+      acquired: true,
+      epoch: this.recoveryEpoch,
+      expiresAt: "2026-07-02T01:10:00.000Z",
+    };
+  });
+
+  readonly renewAssistantScheduleScopeRecovery = vi.fn(async (params: {
+    recoveryId: string;
+    epoch: number;
+  }) => !this.loseRecoveryOnRenew &&
+      this.recoveryOwner === params.recoveryId &&
+      this.recoveryEpoch === params.epoch
+    ? {
+        acquired: true,
+        epoch: this.recoveryEpoch,
+        expiresAt: "2026-07-02T01:10:00.000Z",
+      }
+    : { acquired: false });
+
+  readonly endAssistantScheduleScopeRecovery = vi.fn(async (params: {
+    recoveryId: string;
+    epoch: number;
+  }) => {
+    if (
+      this.recoveryOwner !== params.recoveryId ||
+      this.recoveryEpoch !== params.epoch
+    ) {
+      throw new Error("recovery fence lost");
+    }
+    this.recoveryOwner = undefined;
+    return { acquired: false };
+  });
 
   readonly prepare = vi.fn(async (params: AssistantScheduleScopePrepareRpcParams) => {
     this.order?.push("prepare");

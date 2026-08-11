@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -37,7 +38,12 @@ const directories: string[] = [];
 
 afterEach(() => {
   while (directories.length > 0) {
-    rmSync(directories.pop()!, { recursive: true, force: true });
+    rmSync(directories.pop()!, {
+      recursive: true,
+      force: true,
+      maxRetries: 8,
+      retryDelay: 25,
+    });
   }
 });
 
@@ -333,6 +339,64 @@ describe("AC-10G-3 Host database v9 to v10 offline upgrade", () => {
 
     expect(bytes(databasePath).equals(migrated)).toBe(true);
     expect(readFileSync(racedPath, "utf8")).toBe("foreign displaced");
+    await expect(coordinateHostDatabaseV10Rollback({ databasePath }))
+      .resolves.toMatchObject({ targetSchemaVersion: 9 });
+  });
+
+  it("keeps the canonical database path present until the atomic replacement", async () => {
+    const databasePath = fixture();
+    await coordinateHostDatabaseV10Upgrade({ databasePath });
+    const migrated = bytes(databasePath);
+    let displacedPath = "";
+
+    await expect(coordinateHostDatabaseV10Rollback({
+      databasePath,
+      testHooks: {
+        afterDisplacedPublish(candidate, canonicalPath) {
+          displacedPath = candidate;
+          expect(canonicalPath).toBe(databasePath);
+          expect(existsSync(databasePath)).toBe(true);
+          expect(bytes(databasePath).equals(migrated)).toBe(true);
+          expect(bytes(candidate).equals(migrated)).toBe(true);
+          expect(statSync(databasePath, { bigint: true }).nlink).toBe(2n);
+          expect(statSync(candidate, { bigint: true }).nlink).toBe(2n);
+          throw new Error("injected before atomic replacement");
+        },
+      },
+    })).rejects.toMatchObject({ code: "rollback_invalid" });
+
+    expect(existsSync(databasePath)).toBe(true);
+    expect(bytes(databasePath).equals(migrated)).toBe(true);
+    expect(existsSync(displacedPath)).toBe(false);
+    await expect(coordinateHostDatabaseV10Rollback({ databasePath }))
+      .resolves.toMatchObject({ targetSchemaVersion: 9 });
+  });
+
+  it("atomically restores the prior image after a post-replacement failure", async () => {
+    const databasePath = fixture();
+    const source = bytes(databasePath);
+    await coordinateHostDatabaseV10Upgrade({ databasePath });
+    const migrated = bytes(databasePath);
+    let displacedPath = "";
+
+    await expect(coordinateHostDatabaseV10Rollback({
+      databasePath,
+      testHooks: {
+        afterAtomicReplacement(candidate, canonicalPath) {
+          displacedPath = candidate;
+          expect(existsSync(canonicalPath)).toBe(true);
+          expect(bytes(canonicalPath).equals(source)).toBe(true);
+          expect(bytes(candidate).equals(migrated)).toBe(true);
+          expect(statSync(canonicalPath, { bigint: true }).nlink).toBe(1n);
+          expect(statSync(candidate, { bigint: true }).nlink).toBe(1n);
+          throw new Error("injected after atomic replacement");
+        },
+      },
+    })).rejects.toMatchObject({ code: "rollback_invalid" });
+
+    expect(existsSync(databasePath)).toBe(true);
+    expect(bytes(databasePath).equals(migrated)).toBe(true);
+    expect(existsSync(displacedPath)).toBe(false);
     await expect(coordinateHostDatabaseV10Rollback({ databasePath }))
       .resolves.toMatchObject({ targetSchemaVersion: 9 });
   });

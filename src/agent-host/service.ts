@@ -177,6 +177,7 @@ import { OrchestrationHostRuntime } from "./orchestration/orchestration-host-run
 import {
   forgeActionExecuteParamsSchema,
   forgeActionGetParamsSchema,
+  forgeActionListParamsSchema,
 } from "./forge/forge-host-protocol";
 import type { ForgeHostRuntime } from "./forge/forge-host-runtime";
 import { RemoteAuthRuntime } from "./remote/remote-auth-runtime";
@@ -186,12 +187,17 @@ import {
 } from "./schedules/assistant-schedule-journal";
 import { AssistantScheduleScopeJournal } from "./schedules/assistant-schedule-scope-journal";
 import {
+  ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
+  ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_TTL_MS,
   assistantScheduleScopeAbortRpcParamsSchema,
   assistantScheduleScopeCommitRpcParamsSchema,
   assistantScheduleScopeMutationResultSchema,
   assistantScheduleScopePendingParamsSchema,
   assistantScheduleScopePendingResultSchema,
   assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeRecoveryBeginParamsSchema,
+  assistantScheduleScopeRecoveryFenceParamsSchema,
+  assistantScheduleScopeRecoveryLeaseResultSchema,
   assistantScheduleScopeStatusParamsSchema,
   assistantScheduleScopeStatusResultSchema,
 } from "./schedules/assistant-schedule-scope-protocol";
@@ -217,6 +223,8 @@ import {
   assistantNotificationPolicyGetResultSchema,
   assistantNotificationPolicyUpdateParamsSchema,
   assistantNotificationPolicyUpdateResultSchema,
+  assistantNotificationRecordApprovalParamsSchema,
+  assistantNotificationRecordApprovalResultSchema,
   assistantNotificationTransitionParamsSchema,
   assistantNotificationTransitionResultSchema,
 } from "./schedules/assistant-notification-protocol";
@@ -472,18 +480,26 @@ export class AgentHostService {
     this.assistantScheduleWorkComposer = new AssistantScheduleWorkComposer(database);
     this.assistantNotifications = new AssistantNotificationJournal(database);
     if (options.assistantScheduleRequestDirectory) {
-      const namespaceId = database.assistantScheduleRequestNamespaceId();
+      const binding = database.assistantScheduleRequestNamespaceBinding();
       this.assistantScheduleRequests = new AssistantScheduleRequestStore(
         path.join(
           options.assistantScheduleRequestDirectory,
           "databases",
-          namespaceId,
+          binding.namespaceId,
         ),
         undefined,
         undefined,
         {
-          ownerId: namespaceId,
+          ownerId: binding.namespaceId,
           legacyRoot: options.assistantScheduleRequestDirectory,
+          migrationRoots: [{
+            root: path.join(
+              options.assistantScheduleRequestDirectory,
+              "databases",
+              binding.legacyPathNamespaceId,
+            ),
+            ownerId: binding.legacyPathNamespaceId,
+          }],
         },
       );
     }
@@ -502,6 +518,7 @@ export class AgentHostService {
   }
 
   async start(): Promise<void> {
+    this.database.assertDatabaseLineageExecutionAllowed();
     this.stopping = false;
     this.lostLeaseEpoch = undefined;
     this.orchestration.recover(this.startedAt);
@@ -924,6 +941,70 @@ export class AgentHostService {
           this.assistantScheduleScopes.pending(input),
         );
       }
+      case "assistant.schedule.scope.recovery.begin": {
+        const input = assistantScheduleScopeRecoveryBeginParamsSchema.parse(
+          request.params,
+        );
+        requiredMatchingIdempotencyKey(request, input.idempotencyKey);
+        const lease = this.database.acquireStableLease(
+          ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
+          input.recoveryId,
+          ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_TTL_MS,
+          this.now(),
+        );
+        return assistantScheduleScopeRecoveryLeaseResultSchema.parse(
+          lease.acquired
+            ? {
+                acquired: true,
+                epoch: lease.epoch,
+                expiresAt: lease.expiresAt,
+              }
+            : { acquired: false },
+        );
+      }
+      case "assistant.schedule.scope.recovery.renew": {
+        const input = assistantScheduleScopeRecoveryFenceParamsSchema.parse(
+          request.params,
+        );
+        requiredMatchingIdempotencyKey(request, input.idempotencyKey);
+        const lease = this.database.renewLease(
+          ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
+          input.recoveryId,
+          input.epoch,
+          ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_TTL_MS,
+          this.now(),
+        );
+        return assistantScheduleScopeRecoveryLeaseResultSchema.parse(
+          lease.acquired
+            ? {
+                acquired: true,
+                epoch: lease.epoch,
+                expiresAt: lease.expiresAt,
+              }
+            : { acquired: false },
+        );
+      }
+      case "assistant.schedule.scope.recovery.end": {
+        const input = assistantScheduleScopeRecoveryFenceParamsSchema.parse(
+          request.params,
+        );
+        requiredMatchingIdempotencyKey(request, input.idempotencyKey);
+        const released = this.database.releaseLease(
+          ASSISTANT_SCHEDULE_SCOPE_RECOVERY_LEASE_NAME,
+          input.recoveryId,
+          input.epoch,
+        );
+        if (!released) {
+          throw new AgentHostError(
+            "assistant_schedule_scope_recovery_fence_lost",
+            "The Schedule lifecycle recovery fence was lost.",
+            503,
+          );
+        }
+        return assistantScheduleScopeRecoveryLeaseResultSchema.parse({
+          acquired: false,
+        });
+      }
       case "assistant.schedule.scope.prepare": {
         const input = assistantScheduleScopePrepareRpcParamsSchema.parse(
           request.params,
@@ -1207,6 +1288,45 @@ export class AgentHostService {
           policy: this.assistantNotifications.getPolicy(),
         });
       }
+      case "assistant.notification.recordApprovalRequired": {
+        const input = assistantNotificationRecordApprovalParamsSchema.parse(
+          request.params,
+        );
+        return assistantNotificationRecordApprovalResultSchema.parse(
+          this.database.executeIdempotentHostCommand(
+            "assistant.notification.recordApprovalRequired",
+            requiredIdempotencyKey(request),
+            input,
+            () => {
+              const snapshot = this.orchestration.snapshot(input.runId);
+              const run = snapshot?.run as Record<string, unknown> | undefined;
+              const planRevision = run?.current_plan_revision;
+              if (
+                !run ||
+                run.state !== "awaiting-approval" ||
+                run.project_id !== input.projectId ||
+                run.thread_id !== input.threadId ||
+                typeof planRevision !== "number" ||
+                !Number.isSafeInteger(planRevision) ||
+                planRevision <= 0
+              ) {
+                throw new AgentHostError(
+                  "conflict",
+                  "The Work run is not awaiting approval in the requested scope.",
+                  409,
+                );
+              }
+              return this.assistantNotifications.recordApprovalRequired({
+                nowMs: this.now(),
+                projectId: input.projectId,
+                threadId: input.threadId,
+                runId: input.runId,
+                planRevision,
+              });
+            },
+          ),
+        );
+      }
       case "assistant.notification.policy.update": {
         const input = assistantNotificationPolicyUpdateParamsSchema.parse(
           request.params,
@@ -1349,44 +1469,69 @@ export class AgentHostService {
         const input = assistantNotificationDeliveryAckParamsSchema.parse(
           request.params,
         );
-        const nowMs = this.now();
-        const epoch = this.requiredSchedulerFence();
-        const job = this.requiredNotificationDeliveryClaim(input, nowMs, epoch);
-        const delivery = assistantNotificationDeliveryJobSchema.parse(job.payload);
-        const result = this.assistantNotifications.recordDelivered({
-          delivery,
-          schedulerLeaseName: this.leaseName,
-          ownerId: this.hostId,
-          schedulerEpoch: epoch,
-          deliveryJobId: input.jobId,
-          deliveryAttemptCount: input.attemptCount,
-          nowMs,
-        });
         return assistantNotificationDeliveryAckResultSchema.parse({
-          acknowledged: true,
-          notification: result.notification,
+          ...this.database.executeIdempotentHostCommand(
+            "assistant.notification.delivery.ack",
+            requiredIdempotencyKey(request),
+            input,
+            () => {
+              const nowMs = this.now();
+              const epoch = this.requiredSchedulerFence();
+              const job = this.requiredNotificationDeliveryClaim(
+                input,
+                nowMs,
+                epoch,
+              );
+              const delivery = assistantNotificationDeliveryJobSchema.parse(
+                job.payload,
+              );
+              const result = this.assistantNotifications.recordDelivered({
+                delivery,
+                schedulerLeaseName: this.leaseName,
+                ownerId: this.hostId,
+                schedulerEpoch: epoch,
+                deliveryJobId: input.jobId,
+                deliveryAttemptCount: input.attemptCount,
+                nowMs,
+              });
+              return {
+                acknowledged: true as const,
+                notification: result.notification,
+              };
+            },
+          ),
         });
       }
       case "assistant.notification.delivery.defer": {
         const input = assistantNotificationDeliveryDeferParamsSchema.parse(
           request.params,
         );
-        const nowMs = this.now();
-        const deferred = this.database.deferClaimedJob({
-          jobId: input.jobId,
-          jobType: notificationDeliveryJobType(input.channel),
-          schedulerLeaseName: this.leaseName,
-          ownerId: this.hostId,
-          epoch: this.requiredSchedulerFence(),
-          attemptCount: input.attemptCount,
-          retryDelayMs: input.retryDelayMs,
-          nowMs,
-        });
-        if (!deferred) throw notificationClaimChanged();
         return assistantNotificationDeliveryDeferResultSchema.parse({
-          deferred: true,
-          nextAttemptAt: new Date(nowMs + input.retryDelayMs).toISOString(),
-          failureCode: input.failureCode,
+          ...this.database.executeIdempotentHostCommand(
+            "assistant.notification.delivery.defer",
+            requiredIdempotencyKey(request),
+            input,
+            () => {
+              const nowMs = this.now();
+              const deferred = this.database.deferClaimedJob({
+                jobId: input.jobId,
+                jobType: notificationDeliveryJobType(input.channel),
+                schedulerLeaseName: this.leaseName,
+                ownerId: this.hostId,
+                epoch: this.requiredSchedulerFence(),
+                attemptCount: input.attemptCount,
+                retryDelayMs: input.retryDelayMs,
+                nowMs,
+              });
+              if (!deferred) throw notificationClaimChanged();
+              return {
+                deferred: true as const,
+                nextAttemptAt: new Date(nowMs + input.retryDelayMs)
+                  .toISOString(),
+                failureCode: input.failureCode,
+              };
+            },
+          ),
         });
       }
       case "migration.dryRun": {
@@ -1619,6 +1764,11 @@ export class AgentHostService {
         const runtime = this.requiredForgeRuntime();
         const input = forgeActionGetParamsSchema.parse(request.params);
         return runtime.get(input);
+      }
+      case "forge.action.list": {
+        const runtime = this.requiredForgeRuntime();
+        const input = forgeActionListParamsSchema.parse(request.params);
+        return runtime.list(input);
       }
       case "orchestration.command": {
         const input = orchestrationCommandParamsSchema.parse(

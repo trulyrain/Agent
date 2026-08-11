@@ -5,6 +5,10 @@ import type { AssistantScheduleComposition } from "../schedules/assistant-schedu
 export const SCHEDULED_WORK_SPECIALIST_ROLES = [
   "researcher",
   "coder",
+  "tester",
+  "architect",
+  "usage-monitor",
+  "deployer",
   "analyst",
 ] as const;
 

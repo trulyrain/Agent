@@ -92,7 +92,10 @@ export async function probeInstalledWindowsRuntimeBroker(input: {
       frame = Buffer.from(value);
       value.fill(0);
     }
-    return parseReceipt(frame, expectedClientProcessId);
+    return parseWindowsRuntimeBrokerBoundaryReceipt(
+      frame,
+      expectedClientProcessId,
+    );
   } catch (error) {
     if (error instanceof WindowsRuntimeBrokerProbeError) throw error;
     const code =
@@ -115,7 +118,9 @@ interface NativeProbeAddon {
 function loadNativeProbeAddon(): () => Buffer {
   try {
     const { addonPath } = resolveWindowsRuntimeBrokerAddon();
-    const addon = require(addonPath) as Partial<NativeProbeAddon>;
+    const addon = require(
+      /* turbopackIgnore: true */ addonPath,
+    ) as Partial<NativeProbeAddon>;
     if (typeof addon.probeReceipt !== "function") {
       throw new WindowsRuntimeBrokerProbeError("probe_unavailable");
     }
@@ -187,7 +192,7 @@ function exchangeProbe(stream: Duplex, timeoutMs: number): Promise<Buffer> {
   });
 }
 
-function parseReceipt(
+export function parseWindowsRuntimeBrokerBoundaryReceipt(
   frame: Buffer,
   expectedClientProcessId: number,
 ): WindowsRuntimeBrokerBoundaryReceipt {

@@ -78,6 +78,28 @@ describe("Assistant Schedule policy commitment", () => {
     })).not.toBe(composition.policySnapshotHash);
   });
 
+  it("commits the exact v3 sensitivity while excluding display identities", () => {
+    const composition = fixtureV3();
+    composition.policySnapshotHash =
+      assistantSchedulePolicySnapshotHash(composition);
+    expect(assistantSchedulePolicySnapshotMatches(composition)).toBe(true);
+    expect(assistantSchedulePolicySnapshotMatches({
+      ...composition,
+      sensitivity: "public",
+    })).toBe(false);
+    const renamed: AssistantScheduleComposition = {
+      ...composition,
+      publicIdentitySnapshot: {
+        ...composition.publicIdentitySnapshot,
+        assignments: composition.publicIdentitySnapshot.assignments.map(
+          (identity) => ({ ...identity, modelDisplayName: "renamed" }),
+        ),
+      },
+    };
+    expect(assistantSchedulePolicySnapshotHash(renamed))
+      .toBe(composition.policySnapshotHash);
+  });
+
   it("rejects duplicate or mismatched roles and unsafe v2 labels", () => {
     const legacy = fixture();
     expect(assistantScheduleCompositionSchema.safeParse({
@@ -190,5 +212,13 @@ function fixtureV2(): Extract<AssistantScheduleComposition, { schemaVersion: 2 }
         modelDisplayName: `${binding.role} Model`,
       })),
     },
+  };
+}
+
+function fixtureV3(): Extract<AssistantScheduleComposition, { schemaVersion: 3 }> {
+  return {
+    ...fixtureV2(),
+    schemaVersion: 3,
+    sensitivity: "confidential",
   };
 }

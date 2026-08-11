@@ -8,6 +8,25 @@ import {
 
 const projectId = "11111111-1111-4111-8111-111111111111";
 const threadId = "22222222-2222-4222-8222-222222222222";
+const specialistRoleLabels = [
+  "Research",
+  "Coder",
+  "Test",
+  "Architecture",
+  "Usage",
+  "Deployment readiness",
+  "Analyst",
+] as const;
+const specialistRoleIds = [
+  "researcher",
+  "coder",
+  "tester",
+  "architect",
+  "usage-monitor",
+  "deployer",
+  "analyst",
+] as const;
+type SpecialistRoleId = (typeof specialistRoleIds)[number];
 type ProjectRecord = {
   id: string;
   name: string;
@@ -217,10 +236,11 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     .evaluateAll((options) => options.map((option) =>
       (option as HTMLOptionElement).value
     ));
-  expect(eligibleProjectIds).not.toContain(fixture.publicProject.id);
+  expect(eligibleProjectIds).toContain(fixture.publicProject.id);
+  expect(eligibleProjectIds).toContain(fixture.confidentialProject.id);
   expect(eligibleProjectIds).not.toContain(fixture.archivedProject.id);
   await expect(editor.getByLabel("프로젝트", { exact: true }))
-    .not.toHaveValue(fixture.publicProject.id);
+    .toHaveValue(fixture.publicProject.id);
   await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
   await panel.getByRole("button", { name: "Schedules 닫기" }).click();
 
@@ -232,6 +252,13 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   await newSchedule.click();
   editor = page.getByRole("dialog", { name: "새 예약 업무" });
   await expect(editor).toBeVisible();
+  for (const role of specialistRoleLabels) {
+    await expect(editor.getByRole("checkbox", { name: new RegExp(role, "u") }))
+      .toBeVisible();
+  }
+  for (const role of specialistRoleLabels.slice(1)) {
+    await editor.getByRole("checkbox", { name: new RegExp(role, "u") }).check();
+  }
   await expect(editor.getByLabel("프로젝트", { exact: true }))
     .toHaveValue(fixture.project.id);
   await editor.getByLabel("이름").fill("매일 품질 리서치");
@@ -301,7 +328,7 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     projectId: fixture.project.id,
     threadId: fixture.thread.id,
     instruction: exactInstruction,
-    specialistRoles: ["researcher"],
+    specialistRoles: specialistRoleIds,
   });
   expect(mock.requests.create[0]).not.toHaveProperty("requestedAt");
   expect(mock.detailReads).toBeGreaterThanOrEqual(1);
@@ -348,17 +375,25 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
   await expect(editor.getByRole("button", { name: "변경사항 저장" }))
     .toBeDisabled();
   await refreshBinding.press("Enter");
-  const researchRole = editor.getByRole("checkbox", { name: /Research/ });
-  await expect(researchRole).toBeChecked();
-  await researchRole.uncheck();
+  const rebindRoleGroup = editor.getByRole("group", {
+    name: "재고정할 전문 Agent 역할",
+  });
+  for (const role of specialistRoleLabels) {
+    const roleCheckbox = editor.getByRole("checkbox", {
+      name: new RegExp(role, "u"),
+    });
+    await expect(roleCheckbox).toBeChecked();
+    await roleCheckbox.uncheck();
+  }
   await editor.getByRole("button", { name: "변경 및 구성 재고정" }).click();
   await expect(editor.getByText(
     "전문 Agent 역할을 하나 이상 선택하세요.",
     { exact: true },
   )).toBeVisible();
-  await expect(editor.getByRole("group", { name: "재고정할 전문 Agent 역할" }))
-    .toBeFocused();
-  await researchRole.check();
+  await expect(rebindRoleGroup).toBeFocused();
+  for (const role of specialistRoleLabels) {
+    await editor.getByRole("checkbox", { name: new RegExp(role, "u") }).check();
+  }
   await editor.getByRole("button", { name: "변경 및 구성 재고정" }).click();
   await expect(editor).toBeHidden();
   expect(mock.requests.update).toHaveLength(2);
@@ -366,7 +401,7 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     expectedVersion: 2,
     bindingUpdate: {
       mode: "refresh",
-      specialistRoles: ["researcher"],
+      specialistRoles: specialistRoleIds,
     },
   });
   await expect.poll(() => mock.detailReads).toBeGreaterThan(detailReadsBeforeRefresh);
@@ -408,7 +443,7 @@ test("Schedule mutations stay paused-first, version-fenced and recover from edit
     expectedVersion: 5,
     bindingUpdate: {
       mode: "refresh",
-      specialistRoles: ["researcher"],
+      specialistRoles: specialistRoleIds,
     },
   });
   await editor.getByRole("button", { name: "예약 업무 편집기 닫기" }).click();
@@ -639,6 +674,16 @@ async function createWorkFixture(request: APIRequestContext) {
   const publicProject = (await publicProjectResponse.json() as {
     project: ProjectRecord;
   }).project;
+  const confidentialProjectResponse = await request.post("/api/projects", {
+    data: {
+      name: `Schedule confidential ${suffix}`,
+      sensitivity: "confidential",
+    },
+  });
+  expect(confidentialProjectResponse.status()).toBe(201);
+  const confidentialProject = (await confidentialProjectResponse.json() as {
+    project: ProjectRecord;
+  }).project;
   const archivedProjectResponse = await request.post("/api/projects", {
     data: {
       name: `Schedule archived ${suffix}`,
@@ -649,7 +694,13 @@ async function createWorkFixture(request: APIRequestContext) {
   const archivedProject = (await archivedProjectResponse.json() as {
     project: ProjectRecord;
   }).project;
-  return { project, thread, publicProject, archivedProject };
+  return {
+    project,
+    thread,
+    publicProject,
+    confidentialProject,
+    archivedProject,
+  };
 }
 
 async function mockScheduleMutationApi(
@@ -657,6 +708,7 @@ async function mockScheduleMutationApi(
   fixture: {
     project: ProjectRecord;
     thread: ThreadRecord;
+    confidentialProject: ProjectRecord;
     archivedProject: ProjectRecord;
   },
 ) {
@@ -680,6 +732,7 @@ async function mockScheduleMutationApi(
   };
   let schedule: ReturnType<typeof mutationSchedule> | undefined;
   let refreshedComposition = false;
+  let currentSpecialistRoles: SpecialistRoleId[] = ["researcher"];
 
   await page.route(/\/api\/bootstrap(?:\?.*)?$/u, async (route) => {
     const response = await route.fetch();
@@ -734,6 +787,7 @@ async function mockScheduleMutationApi(
               schedule,
               "available",
               refreshedComposition ? "refreshed" : "initial",
+              currentSpecialistRoles,
             ),
           }
         : { error: "예약 업무를 찾을 수 없습니다." });
@@ -752,6 +806,7 @@ async function mockScheduleMutationApi(
     if (method === "POST" && pathname === "/api/assistant/schedules") {
       const body = await json();
       requests.create.push(body);
+      currentSpecialistRoles = readSpecialistRoles(body.specialistRoles);
       schedule = mutationSchedule(fixture, body);
       refreshedComposition = false;
       await respond(200, { schedule });
@@ -795,6 +850,9 @@ async function mockScheduleMutationApi(
         body.bindingUpdate !== null &&
         (body.bindingUpdate as Record<string, unknown>).mode === "refresh"
       ) {
+        currentSpecialistRoles = readSpecialistRoles(
+          (body.bindingUpdate as Record<string, unknown>).specialistRoles,
+        );
         refreshedComposition = true;
       }
       await respond(200, { schedule });
@@ -1074,6 +1132,7 @@ function scheduleDetail<T extends object>(
   schedule: T,
   status: "available" | "legacy" | "missing" = "available",
   identity: "initial" | "refreshed" = "initial",
+  selectedSpecialistRoles: readonly SpecialistRoleId[] = ["researcher"],
 ) {
   if (status !== "available") {
     return {
@@ -1110,17 +1169,17 @@ function scheduleDetail<T extends object>(
             ? "high" as const
             : "medium" as const,
         },
-        {
-          role: "researcher",
-          agentDisplayName: "Official Source Research Agent",
-          agentDefinitionRevision: 5,
+        ...selectedSpecialistRoles.map((role, index) => ({
+          role,
+          agentDisplayName: `${role} Agent`,
+          agentDefinitionRevision: 5 + index,
           ownerKind: "provider" as const,
           ownerDisplayName: "all4land LLM",
           ownerRevision: 2,
           modelDisplayName: "Research Model",
           modelProfileRevision: 8,
           reasoningEffort: "high" as const,
-        },
+        })),
         {
           role: "verifier",
           agentDisplayName: "Quality Verification Agent",
@@ -1135,4 +1194,10 @@ function scheduleDetail<T extends object>(
       ],
     },
   };
+}
+
+function readSpecialistRoles(value: unknown): SpecialistRoleId[] {
+  if (!Array.isArray(value)) return ["researcher"];
+  const selected = specialistRoleIds.filter((role) => value.includes(role));
+  return selected.length > 0 ? [...selected] : ["researcher"];
 }

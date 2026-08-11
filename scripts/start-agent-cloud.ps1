@@ -12,6 +12,9 @@ param(
 
     [switch]$EnableCodexRuntime,
 
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$')]
+    [string]$CodexRuntimeBundleId = "codex-0.146.1-win32-x64",
+
     [switch]$EnableTerminalRuntime,
 
     [switch]$EnableGitRuntime,
@@ -26,13 +29,19 @@ param(
 
     [string]$ManagedMcpCatalogSha256 = "",
 
-    [string]$RemoteHostname = ""
+    [string]$DeploymentHealthWorkspaceRoot = "",
+
+    [string]$RemoteHostname = "",
+
+    [switch]$ExternalDesktopNotification,
+
+    [switch]$ProductionWeb
 )
 
 $ErrorActionPreference = "Stop"
-$expectedHostVersion = "0.4.7-ac10f-s7"
-$expectedProtocolVersion = 6
-$expectedSchemaVersion = 10
+$expectedHostVersion = "0.4.12-ac10g12"
+$expectedProtocolVersion = 9
+$expectedSchemaVersion = 11
 $launcherShutdownPath = "/internal/launcher/shutdown"
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $hostOutput = Join-Path $repositoryRoot ".tmp-agent-host.out.log"
@@ -40,6 +49,8 @@ $hostError = Join-Path $repositoryRoot ".tmp-agent-host.err.log"
 $hostProcess = $null
 $workGuardProcess = $null
 $workGuardStopFile = $null
+$desktopNotificationProcess = $null
+$desktopNotificationStopFile = $null
 $primaryFailure = $null
 $cleanupFailures = [System.Collections.Generic.List[string]]::new()
 
@@ -102,6 +113,71 @@ function Assert-RuntimeBrokerWorkspaceAcl {
     }
     if (-not $verified) {
         throw "The Runtime Broker workspace boundary is not installed. Run scripts\install-windows-runtime-broker-workspace-acl.ps1 from an elevated PowerShell."
+    }
+}
+
+function Assert-RuntimeBrokerDeploymentHealthAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepositoryRoot
+    )
+    $serviceSid = [Security.Principal.NTAccount]::new(
+        "NT SERVICE\AriRuntimeBroker"
+    ).Translate([Security.Principal.SecurityIdentifier])
+    $directoryRights =
+        [Security.AccessControl.FileSystemRights]::Traverse -bor
+        [Security.AccessControl.FileSystemRights]::ReadAttributes -bor
+        [Security.AccessControl.FileSystemRights]::ReadPermissions
+    $fileRights =
+        [Security.AccessControl.FileSystemRights]::ReadData -bor
+        [Security.AccessControl.FileSystemRights]::ReadAttributes -bor
+        [Security.AccessControl.FileSystemRights]::ReadPermissions
+    function Test-MinimalRule {
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(Mandatory = $true)][Security.AccessControl.FileSystemRights]$Rights
+        )
+        if (-not (Test-Path -LiteralPath $Path)) { return $false }
+        return @(
+            (Get-Acl -LiteralPath $Path).Access | Where-Object {
+                $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $serviceSid.Value -and
+                ($_.FileSystemRights -band $Rights) -eq $Rights -and
+                $_.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::None
+            }
+        ).Count -gt 0
+    }
+    $gitDirectory = Join-Path $RepositoryRoot ".git"
+    $headPath = Join-Path $gitDirectory "HEAD"
+    if (
+        -not (Test-MinimalRule -Path $RepositoryRoot -Rights $directoryRights) -or
+        -not (Test-MinimalRule -Path $gitDirectory -Rights $directoryRights) -or
+        -not (Test-MinimalRule -Path $headPath -Rights $fileRights)
+    ) {
+        throw "The Runtime Broker deployment health Git metadata boundary is not installed."
+    }
+    $head = (Get-Content -LiteralPath $headPath -Raw).Trim()
+    if ($head.StartsWith("ref: ", [StringComparison]::Ordinal)) {
+        $reference = $head.Substring(5)
+        if ($reference -notmatch '^refs/[A-Za-z0-9._/-]+$' -or
+            $reference.Contains("..") -or $reference.Contains("\")) {
+            throw "The deployment health Git reference is invalid."
+        }
+        $referencePath = Join-Path $gitDirectory ($reference.Replace('/', [IO.Path]::DirectorySeparatorChar))
+        $cursor = Split-Path -Parent $referencePath
+        while ($cursor.StartsWith($gitDirectory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            if (-not (Test-MinimalRule -Path $cursor -Rights $directoryRights)) {
+                throw "The Runtime Broker deployment health Git reference boundary is incomplete."
+            }
+            if ($cursor -eq $gitDirectory) { break }
+            $cursor = Split-Path -Parent $cursor
+        }
+        $packedRefsPath = Join-Path $gitDirectory "packed-refs"
+        $looseReady = Test-MinimalRule -Path $referencePath -Rights $fileRights
+        $packedReady = Test-MinimalRule -Path $packedRefsPath -Rights $fileRights
+        if (-not $looseReady -and -not $packedReady) {
+            throw "The Runtime Broker deployment health Git reference boundary is incomplete."
+        }
     }
 }
 
@@ -352,6 +428,13 @@ if ($managedMcpStdioLaunchRequested) {
     $ManagedMcpCatalogPath = [System.IO.Path]::GetFullPath($ManagedMcpCatalogPath)
     $ManagedMcpCatalogSha256 = $ManagedMcpCatalogSha256.ToLowerInvariant()
 }
+if (-not [string]::IsNullOrWhiteSpace($DeploymentHealthWorkspaceRoot)) {
+    $DeploymentHealthWorkspaceRoot = Resolve-LaunchPath `
+        -Value $DeploymentHealthWorkspaceRoot `
+        -BasePath $repositoryRoot
+    Assert-RuntimeBrokerDeploymentHealthAcl `
+        -RepositoryRoot $DeploymentHealthWorkspaceRoot
+}
 if ($codexRuntimeLaunchRequested -or $managedMcpStdioLaunchRequested) {
     Assert-RuntimeBrokerWorkspaceAcl -WorkspaceRoot $workspaceRoot
 }
@@ -372,16 +455,30 @@ if ($remoteCanaryRequested) {
         -Label "Ari remote admin"
 }
 
-$tokenBytes = New-Object byte[] 48
-$tokenGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-try {
-    $tokenGenerator.GetBytes($tokenBytes)
+if ($ExternalDesktopNotification) {
+    $sessionToken = $env:ARI_AGENT_HOST_TOKEN
+    if (
+        [string]::IsNullOrWhiteSpace($sessionToken) -or
+        $sessionToken.Length -lt 32 -or
+        $sessionToken.Length -gt 512 -or
+        $sessionToken.Contains("`r") -or
+        $sessionToken.Contains("`n")
+    ) {
+        throw "The user-bound Agent Host authentication bootstrap is invalid."
+    }
 }
-finally {
-    $tokenGenerator.Dispose()
+else {
+    $tokenBytes = New-Object byte[] 48
+    $tokenGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $tokenGenerator.GetBytes($tokenBytes)
+    }
+    finally {
+        $tokenGenerator.Dispose()
+    }
+    $sessionToken = [Convert]::ToBase64String($tokenBytes)
+    [Array]::Clear($tokenBytes, 0, $tokenBytes.Length)
 }
-$sessionToken = [Convert]::ToBase64String($tokenBytes)
-[Array]::Clear($tokenBytes, 0, $tokenBytes.Length)
 
 $managedEnvironment = @(
     "ARI_AGENT_HOST_TOKEN",
@@ -399,7 +496,16 @@ $managedEnvironment = @(
     "ARI_GIT_EXECUTABLE_SHA256",
     "ARI_MANAGED_MCP_STDIO_LAUNCH",
     "ARI_MANAGED_MCP_COMMAND_CATALOG_PATH",
-    "ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256"
+    "ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256",
+    "ARI_DEPLOYMENT_HEALTH_WORKSPACE_ROOT",
+    "ARI_DESKTOP_NOTIFICATION_ENABLED",
+    "ARI_DESKTOP_NOTIFICATION_STATUS_FILE",
+    "ARI_DESKTOP_NOTIFICATION_STATUS_KEY",
+    "ARI_DESKTOP_NOTIFICATION_STOP_FILE",
+    "ARI_DESKTOP_NOTIFICATION_ADAPTER_SCRIPT",
+    "ARI_DESKTOP_NOTIFICATION_PARENT_PID",
+    "ARI_DESKTOP_NOTIFICATION_INDEPENDENT",
+    "ARI_WEB_PARENT_PID"
 )
 $previousEnvironment = @{}
 foreach ($name in $managedEnvironment) {
@@ -459,6 +565,12 @@ try {
     else {
         "0"
     }
+    $env:ARI_CODEX_RUNTIME_BUNDLE_ID = if ($codexRuntimeLaunchRequested) {
+        $CodexRuntimeBundleId
+    }
+    else {
+        ""
+    }
     $env:ARI_WINDOWS_TERMINAL_LAUNCH = if ($terminalRuntimeLaunchRequested) {
         "1"
     }
@@ -473,6 +585,72 @@ try {
     $env:ARI_MANAGED_MCP_STDIO_LAUNCH = if ($managedMcpStdioLaunchRequested) { "1" } else { "0" }
     $env:ARI_MANAGED_MCP_COMMAND_CATALOG_PATH = if ($managedMcpStdioLaunchRequested) { $ManagedMcpCatalogPath } else { "" }
     $env:ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256 = if ($managedMcpStdioLaunchRequested) { $ManagedMcpCatalogSha256 } else { "" }
+    $env:ARI_DEPLOYMENT_HEALTH_WORKSPACE_ROOT = if (
+        $managedMcpStdioLaunchRequested -and
+        -not [string]::IsNullOrWhiteSpace($DeploymentHealthWorkspaceRoot)
+    ) { $DeploymentHealthWorkspaceRoot } else { "" }
+
+    $desktopNotificationDirectory = Join-Path `
+        $repositoryRoot `
+        ".ari-build\desktop-notifications"
+    New-Item `
+        -ItemType Directory `
+        -Path $desktopNotificationDirectory `
+        -Force | Out-Null
+    $desktopNotificationStatusFile = Join-Path `
+        $desktopNotificationDirectory `
+        "consumer-status.json"
+    $desktopNotificationStopName = if ($ExternalDesktopNotification) {
+        "independent-consumer.stop"
+    }
+    else {
+        "$([Guid]::NewGuid().ToString('N')).stop"
+    }
+    $desktopNotificationStopFile = Join-Path `
+        $desktopNotificationDirectory `
+        $desktopNotificationStopName
+    if ($ExternalDesktopNotification) {
+        if (
+            [string]::IsNullOrWhiteSpace($env:ARI_DESKTOP_NOTIFICATION_STATUS_KEY) -or
+            $env:ARI_DESKTOP_NOTIFICATION_STATUS_KEY.Length -lt 32
+        ) {
+            throw "The user-bound desktop notification status bootstrap is invalid."
+        }
+        $env:ARI_DESKTOP_NOTIFICATION_INDEPENDENT = "1"
+    }
+    else {
+        $desktopStatusKeyBytes = New-Object byte[] 32
+        $desktopStatusKeyGenerator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try {
+            $desktopStatusKeyGenerator.GetBytes($desktopStatusKeyBytes)
+            $env:ARI_DESKTOP_NOTIFICATION_STATUS_KEY =
+                [Convert]::ToBase64String($desktopStatusKeyBytes)
+        }
+        finally {
+            $desktopStatusKeyGenerator.Dispose()
+            [Array]::Clear(
+                $desktopStatusKeyBytes,
+                0,
+                $desktopStatusKeyBytes.Length
+            )
+        }
+        $env:ARI_DESKTOP_NOTIFICATION_INDEPENDENT = "0"
+    }
+    $env:ARI_DESKTOP_NOTIFICATION_ENABLED = "1"
+    $env:ARI_DESKTOP_NOTIFICATION_STATUS_FILE =
+        $desktopNotificationStatusFile
+    $env:ARI_DESKTOP_NOTIFICATION_STOP_FILE =
+        $desktopNotificationStopFile
+    $env:ARI_DESKTOP_NOTIFICATION_ADAPTER_SCRIPT = Join-Path `
+        $PSScriptRoot `
+        "show-windows-desktop-notification.ps1"
+    $env:ARI_DESKTOP_NOTIFICATION_PARENT_PID = if ($ExternalDesktopNotification) {
+        ""
+    }
+    else {
+        [string]$PID
+    }
+    $env:ARI_WEB_PARENT_PID = if ($ProductionWeb) { [string]$PID } else { "" }
 
     & npm.cmd run build:agent-host
     if ($LASTEXITCODE -ne 0) {
@@ -483,6 +661,9 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Ari production Web build failed with exit code $LASTEXITCODE."
         }
+    }
+    elseif ($ProductionWeb -and -not (Test-Path -LiteralPath (Join-Path $repositoryRoot ".next\BUILD_ID") -PathType Leaf)) {
+        throw "The Ari production Web build is unavailable. Reinstall the CurrentUser Agent Cloud tasks."
     }
 
     # Build time can be long enough for another local process to claim a port.
@@ -511,7 +692,7 @@ try {
     for ($attempt = 0; $attempt -lt 40; $attempt += 1) {
         $hostProcess.Refresh()
         if ($hostProcess.HasExited) {
-            throw "Agent Host exited before becoming ready. Check the private Agent Host error log. For an existing schema-v9 database, stop Ari and run 'npm run upgrade:agent-host:v10' once. A schema-v8 database must be upgraded to v9 first, then v10."
+            throw "Agent Host exited before becoming ready. Check the private Agent Host error log. For an existing schema-v10 database, stop Ari and run 'npm run upgrade:agent-host:v11' once. Older databases must be upgraded one schema version at a time."
         }
         try {
             $health = Invoke-RestMethod `
@@ -540,11 +721,73 @@ try {
     }
 
     Write-Host "Ari Agent Host is ready on 127.0.0.1:$AgentHostPort (PID $($hostProcess.Id))."
+    if (-not $ExternalDesktopNotification) {
+        Remove-Item `
+            -LiteralPath $desktopNotificationStatusFile `
+            -Force `
+            -ErrorAction SilentlyContinue
+        Remove-Item `
+            -LiteralPath $desktopNotificationStopFile `
+            -Force `
+            -ErrorAction SilentlyContinue
+        $desktopNotificationOutput = Join-Path `
+            $desktopNotificationDirectory `
+            "consumer.out.log"
+        $desktopNotificationError = Join-Path `
+            $desktopNotificationDirectory `
+            "consumer.err.log"
+        $desktopNotificationProcess = Start-Process `
+            -FilePath "node" `
+            -ArgumentList @(
+                ".ari-build/agent-host/schedules/assistant-notification-desktop-main.js"
+            ) `
+            -WorkingDirectory $repositoryRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $desktopNotificationOutput `
+            -RedirectStandardError $desktopNotificationError `
+            -PassThru
+    }
+    $desktopNotificationReady = $false
+    for ($attempt = 0; $attempt -lt 120; $attempt += 1) {
+        if ($null -ne $desktopNotificationProcess) {
+            $desktopNotificationProcess.Refresh()
+            if ($desktopNotificationProcess.HasExited) {
+                throw "The desktop notification consumer exited before becoming ready."
+            }
+        }
+        if (Test-Path -LiteralPath $desktopNotificationStatusFile -PathType Leaf) {
+            $desktopNotificationReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $desktopNotificationReady) {
+        throw "The desktop notification consumer did not publish a readiness heartbeat."
+    }
+    if ($null -ne $desktopNotificationProcess) {
+        Write-Host `
+            "Ari Windows user-session notification consumer is ready (PID $($desktopNotificationProcess.Id))."
+    }
+    else {
+        Write-Host "Ari independent Windows notification consumer heartbeat is ready."
+    }
     Assert-LoopbackPortFree -CandidatePort $Port -Label "Ari Web"
     if ($remoteCanaryRequested) {
         Write-Host "Starting bounded AC-07 remote canary. It will stop at the approved expiry."
         Write-Host "Loopback administration remains available on http://127.0.0.1:$remoteAdminPort"
         & npm.cmd run start:remote-canary -- --hostname $RemoteHostname --port $Port
+    }
+    elseif ($ProductionWeb) {
+        $webOutput = Join-Path $repositoryRoot ".tmp-ari-web.out.log"
+        $webError = Join-Path $repositoryRoot ".tmp-ari-web.err.log"
+        Remove-Item -LiteralPath $webOutput -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $webError -Force -ErrorAction SilentlyContinue
+        Write-Host "Starting Ari production Web Gateway on http://127.0.0.1:$Port"
+        & node scripts/ari-web-server.mjs `
+            --hostname 127.0.0.1 `
+            --port $Port `
+            1>> $webOutput `
+            2>> $webError
     }
     else {
         Write-Host "Starting Ari Web Gateway on http://127.0.0.1:$Port"
@@ -559,6 +802,36 @@ catch {
 }
 finally {
     try {
+        if ($null -ne $desktopNotificationProcess) {
+            try {
+                $desktopNotificationProcess.Refresh()
+                if (-not $desktopNotificationProcess.HasExited) {
+                    [System.IO.File]::WriteAllText(
+                        $desktopNotificationStopFile,
+                        "stop",
+                        [System.Text.Encoding]::UTF8
+                    )
+                    if (-not $desktopNotificationProcess.WaitForExit(10000)) {
+                        [void]$cleanupFailures.Add(
+                            "The desktop notification consumer did not stop within its bounded shutdown window. It was not force-terminated."
+                        )
+                    }
+                }
+            }
+            catch {
+                [void]$cleanupFailures.Add(
+                    "The desktop notification consumer shutdown could not be verified."
+                )
+            }
+            finally {
+                if ($null -ne $desktopNotificationStopFile) {
+                    Remove-Item `
+                        -LiteralPath $desktopNotificationStopFile `
+                        -Force `
+                        -ErrorAction SilentlyContinue
+                }
+            }
+        }
         if ($null -ne $hostProcess) {
             $hostProcess.Refresh()
             if (-not $hostProcess.HasExited) {

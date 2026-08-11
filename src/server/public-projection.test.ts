@@ -93,6 +93,18 @@ describe("public API projection", () => {
         preferredProvider: "provider:user:fixture",
         preferredModel: "fixture-main-model",
         reasoningEffort: "medium",
+        plannerAgentAssignment: {
+          agentDisplayName: "Planning Agent",
+          agentDefinitionId: "agent:planning-public",
+          agentDefinitionRevision: 5,
+          providerId: "provider:user:planner",
+          model: "fixture-planning-model",
+          reasoningEffort: "high",
+          credentialCanary: "private-planner-credential",
+          runtimeExecution: {
+            canonicalWorkspace: "C:\\server\\planner-private",
+          },
+        },
         verificationAssignment: {
           status: "assigned",
           agentDisplayName: "Verification Agent",
@@ -147,6 +159,37 @@ describe("public API projection", () => {
     const publicMessage = toPublicMessage(message);
     const publicRun = toPublicRun({
       ...run,
+      deploymentProposal: {
+        schemaVersion: 1,
+        kind: "deployment-readiness",
+        state: "ready-for-review",
+        generatedAt: TIMESTAMP,
+        mutation: { status: "not-authorized", executable: false },
+        readiness: { status: "ready-for-review", blockers: [] },
+        evidence: {
+          deployerTaskStatus: "completed",
+          verificationStatus: "passed",
+          currentRunArtifacts: 1,
+          verifiedCompletedRuns: 1,
+          projectWorktreeResultTasks: 1,
+          artifactIntegrityStatus: "verified",
+          artifactEvidenceCommitment: "d".repeat(64),
+        },
+        requiredChecks: [
+          { id: "rollback-plan", status: "verified", evidenceCount: 1 },
+          { id: "pre-deploy-health", status: "missing", evidenceCount: 0 },
+          { id: "post-deploy-health", status: "missing", evidenceCount: 0 },
+          { id: "exact-payload-approval", status: "user-action-required", evidenceCount: 0 },
+        ],
+        allowedNextActions: ["review", "prepare-r2-forge"],
+        blockedActions: ["deploy", "merge", "delete"],
+        source: {
+          role: "deployer",
+          agent: "Deployment Agent",
+          provider: "provider:user:fixture",
+          model: "fixture-deployer",
+        },
+      },
       tasks: [
         {
           id: "task-public",
@@ -248,6 +291,11 @@ describe("public API projection", () => {
         },
         notes: ["Review the evidence."],
       },
+      deploymentProposal: {
+        state: "ready-for-review",
+        mutation: { status: "not-authorized", executable: false },
+        blockedActions: ["deploy", "merge", "delete"],
+      },
       mainAgent: {
         displayName: "PM Agent",
         agentDefinitionId: "agent:pm-public",
@@ -255,6 +303,14 @@ describe("public API projection", () => {
         provider: "provider:user:fixture",
         model: "fixture-main-model",
         reasoningEffort: "medium",
+      },
+      planningAgent: {
+        displayName: "Planning Agent",
+        agentDefinitionId: "agent:planning-public",
+        agentDefinitionRevision: 5,
+        provider: "provider:user:planner",
+        model: "fixture-planning-model",
+        reasoningEffort: "high",
       },
       verificationAssignment: {
         status: "assigned",
@@ -317,6 +373,8 @@ describe("public API projection", () => {
     expect(serialized).not.toContain("top-level-thread-workspace");
     expect(serialized).not.toContain("top-level-thread-credential");
     expect(serialized).not.toContain("private-verifier-credential");
+    expect(serialized).not.toContain("private-planner-credential");
+    expect(serialized).not.toContain("planner-private");
     expect(serialized).not.toContain("private-task-credential");
     expect(serialized).not.toContain("private-runtime-policy-hash");
     expect(serialized).not.toContain("private-artifact");

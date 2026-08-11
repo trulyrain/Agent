@@ -3,6 +3,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   writeFile,
@@ -36,9 +37,34 @@ afterEach(async () => {
 });
 
 describe("AgentHostDatabase", () => {
+  it("keeps the request namespace across a DB move and isolates same-path replacement", async () => {
+    const directory = await temporaryDirectory();
+    const firstPath = path.join(directory, "host.db");
+    const movedPath = path.join(directory, "moved.db");
+    const first = new AgentHostDatabase(firstPath);
+    const initial = first.assistantScheduleRequestNamespaceBinding();
+    first.close();
+    await rename(firstPath, movedPath);
+
+    const moved = new AgentHostDatabase(movedPath);
+    const afterMove = moved.assistantScheduleRequestNamespaceBinding();
+    expect(afterMove.namespaceId).toBe(initial.namespaceId);
+    expect(afterMove.databaseId).toBe(initial.databaseId);
+    expect(afterMove.legacyPathNamespaceId).not.toBe(
+      initial.legacyPathNamespaceId,
+    );
+    moved.close();
+
+    const replacement = new AgentHostDatabase(firstPath);
+    const replaced = replacement.assistantScheduleRequestNamespaceBinding();
+    expect(replaced.namespaceId).not.toBe(initial.namespaceId);
+    expect(replaced.databaseId).not.toBe(initial.databaseId);
+    replacement.close();
+  });
+
   it("opens a versioned SQLite database in WAL mode and creates a valid backup", async () => {
     const { database, directory } = await temporaryDatabase();
-    expect(database.schemaVersion).toBe(10);
+    expect(database.schemaVersion).toBe(11);
     expect(database.journalMode().toLowerCase()).toBe("wal");
     expect(() => database.assertIntegrity()).not.toThrow();
 

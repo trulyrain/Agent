@@ -351,6 +351,86 @@ describe("AC-10B/AC-10G assistant schedule request store", () => {
     bytes.fill(0);
   });
 
+  it("copies only referenced blobs from the exact prior path namespace", async () => {
+    const base = await temporaryRoot();
+    const oldOwnerId = "a".repeat(64);
+    const newOwnerId = "b".repeat(64);
+    const oldRoot = path.join(base, "databases", oldOwnerId);
+    const newRoot = path.join(base, "databases", newOwnerId);
+    const oldStore = new AssistantScheduleRequestStore(
+      oldRoot,
+      1_000,
+      2_000,
+      { ownerId: oldOwnerId, legacyRoot: base },
+    );
+    const referenced = Buffer.from("moved DB request", "utf8");
+    const unrelated = Buffer.from("must remain only in old namespace", "utf8");
+    const receipt = await oldStore.put(referenced);
+    const unrelatedReceipt = await oldStore.put(unrelated);
+    const next = new AssistantScheduleRequestStore(
+      newRoot,
+      1_000,
+      2_000,
+      {
+        ownerId: newOwnerId,
+        legacyRoot: base,
+        migrationRoots: [{ root: oldRoot, ownerId: oldOwnerId }],
+      },
+    );
+
+    await next.sweep(Date.now(), () => [receipt.blobRef]);
+    const restored = await next.get(
+      receipt.blobRef,
+      receipt.sha256,
+      receipt.byteCount,
+    );
+    expect(restored.equals(referenced)).toBe(true);
+    restored.fill(0);
+    await expect(access(path.join(
+      newRoot,
+      ...unrelatedReceipt.blobRef.split("/"),
+    ))).rejects.toThrow();
+    await expect(readFile(path.join(
+      oldRoot,
+      ...unrelatedReceipt.blobRef.split("/"),
+    ))).resolves.toEqual(unrelated);
+    referenced.fill(0);
+    unrelated.fill(0);
+  });
+
+  it("rejects a prior namespace whose owner marker changed", async () => {
+    const base = await temporaryRoot();
+    const oldOwnerId = "c".repeat(64);
+    const newOwnerId = "d".repeat(64);
+    const oldRoot = path.join(base, "databases", oldOwnerId);
+    const oldStore = new AssistantScheduleRequestStore(
+      oldRoot,
+      1_000,
+      2_000,
+      { ownerId: oldOwnerId, legacyRoot: base },
+    );
+    const bytes = Buffer.from("owner-bound migration", "utf8");
+    const receipt = await oldStore.put(bytes);
+    await writeFile(path.join(oldRoot, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      ownerId: "e".repeat(64),
+    }), "utf8");
+    const next = new AssistantScheduleRequestStore(
+      path.join(base, "databases", newOwnerId),
+      1_000,
+      2_000,
+      {
+        ownerId: newOwnerId,
+        legacyRoot: base,
+        migrationRoots: [{ root: oldRoot, ownerId: oldOwnerId }],
+      },
+    );
+
+    await expect(next.sweep(Date.now(), () => [receipt.blobRef]))
+      .rejects.toThrow(/another database/iu);
+    bytes.fill(0);
+  });
+
   it("recovers a dead cross-process operation lock without weakening owner binding", async () => {
     const root = await temporaryRoot();
     const store = new AssistantScheduleRequestStore(root);

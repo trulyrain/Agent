@@ -101,6 +101,10 @@ function demoText(request: CompleteRequest): string {
       return `데모 조사 결과: '${taskTitle}'에 필요한 요구사항과 근거 후보를 정리했습니다. 실제 공급자를 연결하면 출처 기반 결과가 여기에 표시됩니다.`;
     case "analyst":
       return `데모 분석 결과: '${taskTitle}'의 실행 선택지와 주요 위험을 검토했습니다. 실제 공급자를 연결하면 상세 분석이 여기에 표시됩니다.`;
+    case "usage-monitor":
+      return "데모 사용량 분석 결과입니다. 서버가 제공한 프로젝트별 측정·미측정 집계만 분석하며, 측정되지 않은 토큰이나 비용은 추정하지 않습니다.";
+    case "deployer":
+      return "데모 배포 준비도 결과입니다. 외부 배포는 실행하지 않았으며, 준비 조건·필수 승인·rollback 증거만 검토했습니다.";
     case "coder":
       return `데모 코딩 전문가는 실제 파일을 변경하지 않았습니다: ${objective.slice(0, 240)}`;
     default:

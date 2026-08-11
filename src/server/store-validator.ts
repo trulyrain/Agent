@@ -1495,6 +1495,10 @@ export function isUsageAgentRole(value: unknown): value is Role {
     value === "planner" ||
     value === "researcher" ||
     value === "coder" ||
+    value === "tester" ||
+    value === "architect" ||
+    value === "usage-monitor" ||
+    value === "deployer" ||
     value === "analyst" ||
     value === "verifier" ||
     value === "synthesizer"

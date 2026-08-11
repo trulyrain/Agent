@@ -54,8 +54,7 @@ export function projectAssistantScheduleEligibility(
       agentTemplateBindingSha256,
       activeWorkspaces,
     }),
-    eligible:
-      project.status === "active" && project.sensitivity === "internal",
+    eligible: project.status === "active",
     storeUpdatedAt: project.updatedAt,
   };
 }

@@ -83,6 +83,10 @@ AC-01A부터 AC-01D까지 구현했고 `AC01-01`~`AC01-11`을 모두 충족했�
 
 Next/Turbopack은 동적 linked-folder filesystem 접근 자체에 대해 NFT 추적 경고를 계속 표시한다. `outputFileTracingExcludes`로 runtime data, workspace, source, test, docs와 환경파일을 standalone bundle에서 제외했고 사후 검사에서 leak candidate가 없음을 확인했다. 경고는 AC-02에서 filesystem adapter를 별도 Agent Host RPC로 옮길 때 제거 대상이다.
 
+후속 AC-10G-12 보강에서는 전체 AriRuntime을 Next instrumentation bundle에 넣지 않고 custom
+server의 loopback startup self-probe로 초기화하도록 전환했다. 이에 따라 browser 요청 0 시작
+의미와 fail-closed startup을 유지하면서 production build의 NFT whole-project 경고를 제거했다.
+
 ## Provider/runtime와 사용량
 
 - E2E는 외부 상태를 변경하지 않는 Demo 모드와 격리 fixture를 사용했다.

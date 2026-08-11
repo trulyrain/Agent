@@ -46,19 +46,46 @@ describe("AC-10D scheduled Work composition", () => {
   it("pins evaluated Agent/model/policy/budget snapshots into one approved durable Run", async () => {
     const { database, schedules, composer } = await fixture();
     const research = publishPackage(database, "ari.research", "agent:research", "b".repeat(64));
+    const tester = publishPackage(database, "ari.test", "agent:test", "f".repeat(64));
+    const architect = publishPackage(database, "ari.architecture", "agent:architecture", "9".repeat(64));
+    const usageMonitor = publishPackage(database, "ari.usage", "agent:usage", "8".repeat(64));
+    const deployer = publishPackage(database, "ari.deployment", "agent:deployment", "7".repeat(64));
     const verifier = publishPackage(database, "ari.verifier", "agent:verifier", "e".repeat(64));
     const main = publishPackage(database, "ari.main", "agent:main", "c".repeat(64));
     const composition = {
-      schemaVersion: 1 as const,
+      schemaVersion: 3 as const,
       snapshotId: "snapshot:scheduled:one",
       policySnapshotHash: "d".repeat(64),
       routingPolicy: "balanced" as const,
+      sensitivity: "confidential" as const,
       budgetLimitMicrousd: 50_000,
       assignments: [
         binding("researcher", research),
+        binding("tester", tester),
+        binding("architect", architect),
+        binding("usage-monitor", usageMonitor),
+        binding("deployer", deployer),
         binding("verifier", verifier),
         binding("main", main),
       ],
+      publicIdentitySnapshot: {
+        schemaVersion: 1 as const,
+        assignments: [
+          "researcher",
+          "tester",
+          "architect",
+          "usage-monitor",
+          "deployer",
+          "verifier",
+          "main",
+        ].map((role) => ({
+          role,
+          agentDisplayName: `${role} Agent`,
+          ownerKind: "provider" as const,
+          ownerDisplayName: "Test Provider",
+          modelDisplayName: "Test Model",
+        })),
+      },
       capturedAt: "2026-08-04T00:30:00.000Z",
     };
     const job = queueOccurrence(database, schedules, composition);
@@ -91,8 +118,8 @@ describe("AC-10D scheduled Work composition", () => {
       state: "queued",
     });
     expect(snapshot?.plans).toHaveLength(1);
-    expect(snapshot?.tasks).toHaveLength(3);
-    expect(snapshot?.dependencies).toHaveLength(2);
+    expect(snapshot?.tasks).toHaveLength(7);
+    expect(snapshot?.dependencies).toHaveLength(6);
     const specialistTaskId = durableTaskId(
       result[0].runId!,
       scheduledWorkPlanTaskId("researcher"),
@@ -106,9 +133,13 @@ describe("AC-10D scheduled Work composition", () => {
       DURABLE_SYNTHESIS_TASK_ID,
     );
     expect(snapshot?.tasks).toEqual(expect.arrayContaining([
-      expect.objectContaining({ task_id: specialistTaskId, role: "researcher" }),
-      expect.objectContaining({ task_id: verificationTaskId, role: "verifier" }),
-      expect.objectContaining({ task_id: synthesisTaskId, role: "synthesizer" }),
+      expect.objectContaining({ task_id: specialistTaskId, role: "researcher", privacy_class: "confidential" }),
+      expect.objectContaining({ role: "tester", privacy_class: "confidential" }),
+      expect.objectContaining({ role: "architect", privacy_class: "confidential" }),
+      expect.objectContaining({ role: "usage-monitor", privacy_class: "confidential" }),
+      expect.objectContaining({ role: "deployer", privacy_class: "confidential" }),
+      expect.objectContaining({ task_id: verificationTaskId, role: "verifier", privacy_class: "confidential" }),
+      expect.objectContaining({ task_id: synthesisTaskId, role: "synthesizer", privacy_class: "confidential" }),
     ]));
     expect(snapshot?.dependencies).toEqual(expect.arrayContaining([
       expect.objectContaining({
@@ -121,7 +152,7 @@ describe("AC-10D scheduled Work composition", () => {
       }),
     ]));
     expect(snapshot?.tasks.map((task) => (task as { state: string }).state).sort())
-      .toEqual(["blocked", "blocked", "ready"]);
+      .toEqual(["blocked", "blocked", "ready", "ready", "ready", "ready", "ready"]);
     const executionJob = database.getJob(result[0].executionJobId!);
     expect(executionJob).toMatchObject({
       jobType: ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,

@@ -134,20 +134,91 @@ describe("AC-09C durable managed Tool invocation", () => {
     await expect(executing).resolves.toMatchObject({ invocation: { state: "cancelled" } });
     expect(fixture.invocations.get(running.invocationId)?.state).toBe("cancelled");
   });
+
+  it("fails closed before persistence when a deployment health adapter has no sanitizer", async () => {
+    const fixture = readyFixture("R2", "always", {
+      toolId: "mcp:deployment-health",
+      commandRef: "server-command:mcp:deployment-health",
+      operation: "deployment.health.run",
+      workspaceAccess: "read",
+    });
+    const adapter: ManagedToolAdapter = {
+      probe: vi.fn(),
+      invoke: vi.fn(async () => ({
+        mediaType: "application/json" as const,
+        output: Buffer.from('{"untrusted":"C:\\\\private\\\\workspace"}'),
+      })),
+    };
+    const engine = new ManagedToolEngine({
+      runtimes: fixture.runtimes,
+      credentials: fixture.credentials,
+      invocations: fixture.invocations,
+      capabilities: fixture.capabilities,
+      adapters: { resolve: () => adapter },
+      artifacts: new ManagedToolArtifactStore(path.join(fixture.directory, "artifacts")),
+    });
+    const args = {
+      schemaVersion: 1,
+      profileId: "profile:node:release-check",
+      phase: "pre-deploy",
+      expectedCommitSha: "a".repeat(40),
+    };
+    const prepared = engine.prepare(prepareInput(fixture, args));
+    const approved = engine.approve({
+      idempotencyKey: "tool-invocation:health-approve",
+      invocationId: prepared.invocation.invocationId,
+      expectedVersion: prepared.invocation.version,
+      approvalId: "approval:health",
+      approvalPayloadHashSha256: prepared.invocation.approvalPayloadHashSha256!,
+      timestamp: NOW,
+    });
+    const failed = await engine.execute({
+      idempotencyKey: "tool-invocation:health-execute",
+      invocationId: approved.invocation.invocationId,
+      expectedVersion: approved.invocation.version,
+      arguments: args,
+      timestamp: NOW,
+    });
+    expect(failed.invocation).toMatchObject({
+      state: "failed",
+      failureCode: "invalid_output",
+    });
+    expect(failed.invocation).not.toHaveProperty("resultHashSha256");
+    await expect(engine.result(failed.invocation.invocationId, "0".repeat(64)))
+      .rejects.toThrow(/unavailable/iu);
+    expect(JSON.stringify(fixture.database.aggregateState(
+      "managed-tool-invocation",
+      failed.invocation.invocationId,
+    ))).not.toContain("private");
+  });
 });
 
-function readyFixture(risk: "R1" | "R2", approvalPolicy: "always" | "risk-gated") {
+function readyFixture(
+  risk: "R1" | "R2",
+  approvalPolicy: "always" | "risk-gated",
+  options: {
+    toolId?: string;
+    commandRef?: string;
+    operation?: string;
+    workspaceAccess?: "none" | "read";
+  } = {},
+) {
+  const toolId = options.toolId ?? "mcp:docs";
+  const commandRef = options.commandRef ?? "server-command:mcp:docs";
+  const operation = options.operation ?? "docs.search";
   const directory = path.join(os.tmpdir(), `ari-tool-invocation-${randomUUID()}`);
   directories.push(directory);
   const database = new AgentHostDatabase(path.join(directory, "host.db"));
   databases.push(database);
   const capabilities = new AgentCapabilityRegistryJournal(database);
-  capabilities.upsertTool({ idempotencyKey: `capability:tool:${risk.toLowerCase()}:0001`, expectedRevision: 0, tool: { toolId: "mcp:docs", displayName: "Docs MCP", kind: "mcp", commandRef: "server-command:mcp:docs", networkOrigins: [], risk, enabled: true, createdAt: NOW, updatedAt: NOW } });
+  capabilities.upsertTool({ idempotencyKey: `capability:tool:${risk.toLowerCase()}:0001`, expectedRevision: 0, tool: { toolId, displayName: "Managed MCP", kind: "mcp", commandRef, networkOrigins: [], risk, enabled: true, createdAt: NOW, updatedAt: NOW } });
   const runtimes = new ManagedToolRuntimeJournal(database);
-  runtimes.upsert({ idempotencyKey: `tool-runtime:${risk.toLowerCase()}:0001`, expectedRevision: 0, profile: { toolId: "mcp:docs", capabilityRegistryRevision: 1, adapterKind: "mcp-stdio", commandRef: "server-command:mcp:docs", credentialSlotIds: [], operationAllowlist: ["docs.search"], workspaceAccess: "none", approvalPolicy, enabled: true }, updatedAt: NOW }, capabilities.get());
-  runtimes.recordProbe({ idempotencyKey: `tool-probe:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 1, expectedRuntimeRevision: 1, timestamp: NOW }, { ok: true, stateCode: "probe_succeeded" });
-  runtimes.activate({ idempotencyKey: `tool-activate:${risk.toLowerCase()}:0001`, toolId: "mcp:docs", expectedRegistryRevision: 2, expectedRuntimeRevision: 2, timestamp: NOW });
-  return { directory, database, capabilities, runtimes, credentials: new ManagedToolCredentialJournal(database), invocations: new ManagedToolInvocationJournal(database) };
+  const configured = runtimes.upsert({ idempotencyKey: `tool-runtime:${risk.toLowerCase()}:0001`, expectedRevision: 0, profile: { toolId, capabilityRegistryRevision: 1, adapterKind: "mcp-stdio", commandRef, credentialSlotIds: [], operationAllowlist: [operation], workspaceAccess: options.workspaceAccess ?? "none", approvalPolicy, enabled: true }, updatedAt: NOW }, capabilities.get());
+  const configuredRuntime = configured.registry.runtimes.find((item) => item.toolId === toolId)!;
+  const probed = runtimes.recordProbe({ idempotencyKey: `tool-probe:${risk.toLowerCase()}:0001`, toolId, expectedRegistryRevision: configured.registry.revision, expectedRuntimeRevision: configuredRuntime.runtimeRevision, timestamp: NOW }, { ok: true, stateCode: "probe_succeeded" });
+  const probedRuntime = probed.registry.runtimes.find((item) => item.toolId === toolId)!;
+  runtimes.activate({ idempotencyKey: `tool-activate:${risk.toLowerCase()}:0001`, toolId, expectedRegistryRevision: probed.registry.revision, expectedRuntimeRevision: probedRuntime.runtimeRevision, timestamp: NOW });
+  return { directory, database, capabilities, runtimes, credentials: new ManagedToolCredentialJournal(database), invocations: new ManagedToolInvocationJournal(database), operation };
 }
 
 function prepareInput(fixture: ReturnType<typeof readyFixture>, args: Record<string, unknown>) {
@@ -171,7 +242,7 @@ function prepareInput(fixture: ReturnType<typeof readyFixture>, args: Record<str
       packageDigestSha256: "a".repeat(64),
       policyHashSha256: "b".repeat(64),
     },
-    operation: "docs.search",
+    operation: fixture.operation,
     inputHashSha256: managedToolInputHash(args),
     inputByteCount: Buffer.byteLength(serialized, "utf8"),
     timestamp: NOW,

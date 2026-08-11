@@ -26,6 +26,13 @@ export interface ManagedToolAdapter {
     credentials: ReadonlyMap<string, Uint8Array>;
     signal: AbortSignal;
   }): Promise<ManagedToolInvocationResult>;
+  sanitizeResult?(input: {
+    runtime: ManagedToolRuntime;
+    invocation: ManagedToolInvocation;
+    operation: string;
+    arguments: Readonly<Record<string, unknown>>;
+    result: ManagedToolInvocationResult;
+  }): Promise<ManagedToolInvocationResult> | ManagedToolInvocationResult;
 }
 
 export interface ManagedToolAdapterRegistry {

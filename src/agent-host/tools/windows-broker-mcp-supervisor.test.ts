@@ -32,6 +32,35 @@ describe("AC-09 Windows Broker MCP supervisor", () => {
     await expect(supervisor.open({ command: fixture.command, runtime: { ...fixture.runtime, workspaceAccess: "read" }, purpose: "invoke", invocation: fixture.invocation, credentials: new Map(), signal: new AbortController().signal })).rejects.toThrow(/workspace resolver/iu);
     expect(transport.open).not.toHaveBeenCalled();
   });
+
+  it("binds workspace resolution to the exact tool operation and project", async () => {
+    const fixture = values();
+    const resolveWorkspace = vi.fn(async () => "E:\\Ari\\deployment");
+    const transport = {
+      open: vi.fn(async (input) => {
+        expect(input.binding.workspaceAccess).toBe("read");
+        return emptySession();
+      }),
+    };
+    const supervisor = new WindowsBrokerMcpSupervisor({
+      catalog: fixture.catalog,
+      transport,
+      resolveWorkspace,
+    });
+    await supervisor.open({
+      command: fixture.command,
+      runtime: { ...fixture.runtime, workspaceAccess: "read" },
+      purpose: "invoke",
+      invocation: fixture.invocation,
+      credentials: new Map(),
+      signal: new AbortController().signal,
+    });
+    expect(resolveWorkspace).toHaveBeenCalledWith({
+      projectId: "project:1",
+      toolId: "mcp:docs",
+      operation: "docs.search",
+    });
+  });
 });
 
 function emptySession(): ManagedMcpStdioSession { return { write: async () => undefined, read: async () => undefined, close: async () => undefined }; }

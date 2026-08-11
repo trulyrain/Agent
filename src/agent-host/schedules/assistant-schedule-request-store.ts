@@ -86,12 +86,21 @@ export interface AssistantScheduleRequestStoreOptions {
   ownerId?: string;
   /** Pre-namespace AC-10F root, read only for referenced-blob migration. */
   legacyRoot?: string;
+  /** Prior owned namespaces, read only and never merged or deleted. */
+  migrationRoots?: readonly {
+    root: string;
+    ownerId: string;
+  }[];
 }
 
 export class AssistantScheduleRequestStore {
   private tail: Promise<void> = Promise.resolve();
   private readonly ownerId: string;
   private readonly legacyRoot?: string;
+  private readonly migrationRoots: readonly {
+    root: string;
+    ownerId?: string;
+  }[];
 
   constructor(
     private readonly root: string,
@@ -123,6 +132,22 @@ export class AssistantScheduleRequestStore {
       }
       this.legacyRoot = legacy;
     }
+    const migrationRoots: Array<{ root: string; ownerId?: string }> = [];
+    if (this.legacyRoot) migrationRoots.push({ root: this.legacyRoot });
+    for (const source of options.migrationRoots ?? []) {
+      const sourceRoot = path.resolve(source.root);
+      if (
+        !this.legacyRoot ||
+        sourceRoot === path.resolve(root) ||
+        !sourceRoot.startsWith(`${this.legacyRoot}${path.sep}`) ||
+        !/^[a-f0-9]{64}$/u.test(source.ownerId) ||
+        migrationRoots.some((entry) => entry.root === sourceRoot)
+      ) {
+        throw new Error("Assistant schedule migration namespace is invalid.");
+      }
+      migrationRoots.push({ root: sourceRoot, ownerId: source.ownerId });
+    }
+    this.migrationRoots = Object.freeze(migrationRoots);
   }
 
   async put(bytes: Uint8Array) {
@@ -390,7 +415,7 @@ export class AssistantScheduleRequestStore {
   private async migrateLegacyReferencesUnlocked(
     references: ReadonlySet<string>,
   ): Promise<void> {
-    if (!this.legacyRoot) return;
+    if (this.migrationRoots.length === 0) return;
     for (const blobRef of [...references].sort()) {
       const current = this.resolveContained(blobRef);
       const currentMetadata = await lstat(current).catch(
@@ -423,27 +448,51 @@ export class AssistantScheduleRequestStore {
   }
 
   private async readLegacyBlobUnlocked(blobRef: string): Promise<Buffer | undefined> {
-    if (!this.legacyRoot || !BLOB_REFERENCE.test(blobRef)) return undefined;
-    const rootMetadata = await lstat(this.legacyRoot).catch(
+    if (!BLOB_REFERENCE.test(blobRef)) return undefined;
+    for (const source of this.migrationRoots) {
+      const bytes = await this.readMigrationBlobUnlocked(source, blobRef);
+      if (bytes) return bytes;
+    }
+    return undefined;
+  }
+
+  private async readMigrationBlobUnlocked(
+    source: { root: string; ownerId?: string },
+    blobRef: string,
+  ): Promise<Buffer | undefined> {
+    const rootMetadata = await lstat(source.root).catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined;
         throw error;
       },
     );
     if (!rootMetadata) return undefined;
-    const actualRoot = await realpath(this.legacyRoot);
+    const actualRoot = await realpath(source.root);
     if (
       !rootMetadata.isDirectory() ||
       rootMetadata.isSymbolicLink() ||
-      path.resolve(actualRoot) !== this.legacyRoot
+      path.resolve(actualRoot) !== source.root
     ) {
       throw new Error("Assistant schedule legacy request storage is unsafe.");
     }
-    const target = path.resolve(this.legacyRoot, ...blobRef.split("/"));
-    if (!target.startsWith(`${this.legacyRoot}${path.sep}`)) {
+    if (source.ownerId) {
+      const ownerBytes = await readFile(path.join(source.root, "owner.json"));
+      try {
+        const owner = ownerSchema.parse(JSON.parse(ownerBytes.toString("utf8")));
+        if (owner.ownerId !== source.ownerId) {
+          throw new Error(
+            "Assistant schedule migration namespace belongs to another database.",
+          );
+        }
+      } finally {
+        ownerBytes.fill(0);
+      }
+    }
+    const target = path.resolve(source.root, ...blobRef.split("/"));
+    if (!target.startsWith(`${source.root}${path.sep}`)) {
       throw new Error("Assistant schedule legacy request escaped its root.");
     }
-    let current = this.legacyRoot;
+    let current = source.root;
     for (const segment of blobRef.split("/")) {
       current = path.join(current, segment);
       const metadata = await lstat(current).catch(

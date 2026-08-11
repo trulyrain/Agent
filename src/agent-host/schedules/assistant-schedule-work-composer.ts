@@ -13,6 +13,7 @@ import {
 import {
   ASSISTANT_SCHEDULE_EXECUTION_JOB_TYPE,
   assistantScheduleDispatchJobSchema,
+  assistantScheduleSensitivity,
   type AssistantScheduleComposition,
   type AssistantScheduleExecutionJob,
 } from "./assistant-schedule-protocol";
@@ -112,7 +113,7 @@ export class AssistantScheduleWorkComposer {
           tasks: durableWorkTaskGraph({
             runId,
             plan,
-            sensitivity: "internal",
+            sensitivity: assistantScheduleSensitivity(dispatch.composition),
           }),
         },
         timestamp,

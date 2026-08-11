@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[a-fA-F0-9]{64}$')]
     [string]$ExpectedManifestHash,
-    [string]$BundleId = "codex-0.144.4-win32-x64",
+    [string]$BundleId = "codex-0.146.1-win32-x64",
     [string]$SourceRoot,
     [string]$InstallRoot = "$env:ProgramFiles\Ari Runtime Broker\bundles",
     [string]$ResultPath

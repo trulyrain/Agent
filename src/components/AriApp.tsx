@@ -60,6 +60,12 @@ import type {
 } from "@/core/types";
 import type { PublicRegistrySnapshot } from "@/server/registry/public";
 import type { PublicAssistantNotification } from "@/server/assistant-notifications/public";
+import type { DeploymentProposal } from "@/server/deployment-proposal";
+import type {
+  DeploymentForgeHistory,
+  DeploymentForgeHistoryAction,
+} from "@/server/deployment-forge-history";
+import type { DeploymentHealthHistory } from "@/server/deployment-health-history";
 import { AccessibleDialog } from "./AccessibleDialog";
 import {
   assistantInboxAttentionCount,
@@ -88,6 +94,8 @@ import { PageOpenBrowserNotificationConsumer } from "./PageOpenBrowserNotificati
 import { AssistantSchedulesPanel } from "./AssistantSchedulesPanel";
 import {
   RunReviewPanel,
+  deploymentProposalBlockerLabel,
+  type DeploymentHealthApproval,
   type ReviewArtifact,
   type RunReviewSummary,
 } from "./RunReviewPanel";
@@ -105,6 +113,7 @@ import {
   type TerminalCapability,
   type TerminalWorkspaceOption,
 } from "./TerminalPanel";
+import { agentRoleLabel, taskAgentLabel } from "./agent-role-labels";
 
 type Mode = "chat" | "work";
 type RunStatus =
@@ -221,7 +230,16 @@ interface RunView {
   status: RunStatus;
   planOrigin?: WorkPlanOrigin;
   completion?: WorkCompletionAssessment;
+  deploymentProposal?: DeploymentProposal;
   mainAgent?: {
+    displayName: string;
+    agentDefinitionId?: string;
+    agentDefinitionRevision?: number;
+    provider?: string;
+    model?: string;
+    reasoningEffort?: ReasoningEffort;
+  };
+  planningAgent?: {
     displayName: string;
     agentDefinitionId?: string;
     agentDefinitionRevision?: number;
@@ -308,6 +326,7 @@ interface OrchestrationView {
 
 interface ForgeDraftChangeRequest {
   run: RunView;
+  deploymentProposal?: DeploymentProposal;
   connectionId: string;
   repositoryExternalId: string;
   sourceBranch: string;
@@ -346,6 +365,7 @@ interface ForgeDraftChangeRequest {
           targetProtected: boolean;
         };
     payloadHash: string;
+    evidenceCommitment: string;
     riskLevel: "R2" | "R3";
     executable: boolean;
   };
@@ -448,7 +468,7 @@ const emptyState: BootstrapState = {
   modelCatalog: [],
 };
 
-const terminalRunStatuses = new Set<RunStatus>([
+const terminalRunStatuses = new Set<string>([
   "completed",
   "failed",
   "cancelled",
@@ -674,6 +694,10 @@ function buildRunReviewSummary(
   run: RunView | undefined,
   orchestration: OrchestrationView | undefined,
   registry: PublicRegistrySnapshot | undefined,
+  forgeHistory?: {
+    status: "loading" | "ready" | "unavailable";
+    actions: DeploymentForgeHistoryAction[];
+  },
 ): RunReviewSummary | undefined {
   if (!run) return undefined;
   const tasks = runTasks(run);
@@ -711,6 +735,8 @@ function buildRunReviewSummary(
       run.completion?.verification.agent ??
       run.verificationAssignment?.agent,
     verificationNotes: run.completion?.verification.notes ?? [],
+    deploymentProposal: run.deploymentProposal,
+    forgeHistory,
     artifacts,
     attempts:
       orchestration?.attempts.map((attempt) => {
@@ -1049,6 +1075,20 @@ export function AriApp() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [orchestration, setOrchestration] = useState<OrchestrationView>();
+  const [deploymentForgeHistory, setDeploymentForgeHistory] = useState<{
+    runId: string;
+    status: "loading" | "ready" | "unavailable";
+    actions: DeploymentForgeHistoryAction[];
+  }>();
+  const [deploymentHealthHistory, setDeploymentHealthHistory] = useState<{
+    runId: string;
+    status: "loading" | "ready" | "unavailable";
+    history?: DeploymentHealthHistory;
+  }>();
+  const [deploymentHealthApproval, setDeploymentHealthApproval] =
+    useState<DeploymentHealthApproval>();
+  const [deploymentHealthBusy, setDeploymentHealthBusy] = useState(false);
+  const [deploymentHealthError, setDeploymentHealthError] = useState<string>();
   const [inspectorView, setInspectorView] =
     useState<WorkbenchSurfaceKind>("run");
   const [inspectedRunId, setInspectedRunId] = useState<string>();
@@ -1125,6 +1165,7 @@ export function AriApp() {
   const activeThreadIdRef = useRef<string | undefined>(undefined);
   const modelSelectionGenerationRef = useRef(0);
   const pendingModelSelectionRef = useRef<ModelSelectionDraft | undefined>(undefined);
+  const statePollInFlightRef = useRef(false);
   const lifecycleOperationsRef = useRef(new LifecycleMutationLedger());
   const notificationRequestGenerationRef = useRef<
     Record<NotificationLedgerState, number>
@@ -1217,6 +1258,56 @@ export function AriApp() {
     }
   }, []);
 
+  const loadDeploymentForgeHistory = useCallback(async (runId: string) => {
+    setDeploymentForgeHistory((current) => ({
+      runId,
+      status: "loading",
+      actions: current?.runId === runId ? current.actions : [],
+    }));
+    try {
+      const history = await requestJson<DeploymentForgeHistory>(
+        `/api/runs/${encodeURIComponent(runId)}/forge-actions`,
+        { cache: "no-store" },
+      );
+      if (history.runId !== runId) throw new Error("Forge history Run mismatch.");
+      setDeploymentForgeHistory({
+        runId,
+        status: "ready",
+        actions: history.actions,
+      });
+    } catch {
+      setDeploymentForgeHistory((current) =>
+        current?.runId === runId
+          ? { ...current, status: "unavailable" }
+          : { runId, status: "unavailable", actions: [] },
+      );
+    }
+  }, []);
+
+  const loadDeploymentHealthHistory = useCallback(async (runId: string) => {
+    setDeploymentHealthHistory((current) => ({
+      runId,
+      status: "loading",
+      ...(current?.runId === runId && current.history
+        ? { history: current.history }
+        : {}),
+    }));
+    try {
+      const history = await requestJson<DeploymentHealthHistory>(
+        `/api/runs/${encodeURIComponent(runId)}/deployment-health`,
+        { cache: "no-store" },
+      );
+      if (history.runId !== runId) throw new Error("Health history Run mismatch.");
+      setDeploymentHealthHistory({ runId, status: "ready", history });
+    } catch {
+      setDeploymentHealthHistory((current) =>
+        current?.runId === runId
+          ? { ...current, status: "unavailable" }
+          : { runId, status: "unavailable" },
+      );
+    }
+  }, []);
+
   useEffect(() => { activeProjectIdRef.current = activeProjectId; }, [activeProjectId]);
   useEffect(() => { activeThreadIdRef.current = activeThreadId; }, [activeThreadId]);
   useEffect(() => {
@@ -1272,6 +1363,9 @@ export function AriApp() {
   const activeRunStatus = activeRun?.status;
   const workbenchRunId = workbenchRun?.id;
   const workbenchRunStatus = workbenchRun?.status;
+  const workbenchHasDeploymentProposal = Boolean(
+    workbenchRun?.deploymentProposal,
+  );
   const activeChatToolRunId = [...messages]
     .reverse()
     .map((message) => metadataText(message, "managedToolRunId"))
@@ -1300,6 +1394,14 @@ export function AriApp() {
       ? orchestration
       : undefined,
     state.registry,
+    deploymentForgeHistory &&
+    workbenchRun &&
+    deploymentForgeHistory.runId === workbenchRun.id
+      ? {
+          status: deploymentForgeHistory.status,
+          actions: deploymentForgeHistory.actions,
+        }
+      : undefined,
   );
   const fleetEntries = buildFleetEntries(
     state.registry,
@@ -1469,9 +1571,18 @@ export function AriApp() {
   useEffect(() => {
     const workActive = activeRun && !terminalRunStatuses.has(activeRun.status) && activeRun.status !== "awaiting_approval";
     if (!workActive && !sending && !hasPendingChat) return;
+    const pollState = async () => {
+      if (statePollInFlightRef.current) return;
+      statePollInFlightRef.current = true;
+      try {
+        setClock(Date.now());
+        await loadState(true);
+      } finally {
+        statePollInFlightRef.current = false;
+      }
+    };
     const timer = window.setInterval(() => {
-      setClock(Date.now());
-      void loadState(true);
+      void pollState();
     }, 1000);
     return () => window.clearInterval(timer);
   }, [activeRun, hasPendingChat, loadState, sending]);
@@ -1484,7 +1595,10 @@ export function AriApp() {
       (inspectorView !== "run" && inspectorView !== "review")
     ) return;
     let disposed = false;
+    let requestInFlight = false;
     const loadOrchestration = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
       try {
         const response = await requestJson<{
           orchestration: OrchestrationView;
@@ -1496,10 +1610,16 @@ export function AriApp() {
         }
       } catch {
         if (!disposed) setOrchestration(undefined);
+      } finally {
+        requestInFlight = false;
       }
     };
     void loadOrchestration();
-    const active = !terminalRunStatuses.has(workbenchRunStatus);
+    const orchestrationProjectionActive =
+      orchestration?.run.runId === workbenchRunId &&
+      !terminalRunStatuses.has(orchestration.run.state);
+    const active =
+      !terminalRunStatuses.has(workbenchRunStatus) || orchestrationProjectionActive;
     const timer = active
       ? window.setInterval(() => void loadOrchestration(), 1_000)
       : undefined;
@@ -1507,7 +1627,42 @@ export function AriApp() {
       disposed = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [inspectorOpen, inspectorView, workbenchRunId, workbenchRunStatus]);
+  }, [
+    inspectorOpen,
+    inspectorView,
+    orchestration?.run.runId,
+    orchestration?.run.state,
+    workbenchRunId,
+    workbenchRunStatus,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workbenchRunId ||
+      !workbenchHasDeploymentProposal ||
+      !inspectorOpen ||
+      inspectorView !== "review"
+    ) return;
+    void loadDeploymentForgeHistory(workbenchRunId);
+    void loadDeploymentHealthHistory(workbenchRunId);
+  }, [
+    inspectorOpen,
+    inspectorView,
+    loadDeploymentForgeHistory,
+    loadDeploymentHealthHistory,
+    workbenchHasDeploymentProposal,
+    workbenchRunId,
+  ]);
+
+  useEffect(() => {
+    if (
+      deploymentHealthApproval &&
+      deploymentHealthApproval.runId !== workbenchRunId
+    ) {
+      setDeploymentHealthApproval(undefined);
+      setDeploymentHealthError(undefined);
+    }
+  }, [deploymentHealthApproval, workbenchRunId]);
 
   useEffect(() => {
     const compact = window.matchMedia("(max-width: 850px)");
@@ -2224,6 +2379,7 @@ export function AriApp() {
     }
     setForgeDraft({
       run,
+      deploymentProposal: run.deploymentProposal,
       connectionId: connection.id,
       repositoryExternalId: "",
       sourceBranch: "",
@@ -2237,6 +2393,62 @@ export function AriApp() {
       sourceSha: "",
       expectedRemoteSha: "",
     });
+  }
+
+  async function prepareDeploymentHealth(
+    phase: "pre-deploy" | "post-deploy",
+  ) {
+    if (!workbenchRun || deploymentHealthBusy) return;
+    setDeploymentHealthBusy(true);
+    setDeploymentHealthError(undefined);
+    try {
+      const approval = await requestJson<DeploymentHealthApproval>(
+        `/api/runs/${encodeURIComponent(workbenchRun.id)}/deployment-health/prepare`,
+        {
+          method: "POST",
+          body: JSON.stringify({ phase }),
+        },
+      );
+      if (approval.runId !== workbenchRun.id || approval.phase !== phase) {
+        throw new Error("Health approval Run binding mismatch.");
+      }
+      setDeploymentHealthApproval(approval);
+      await loadDeploymentHealthHistory(workbenchRun.id);
+    } catch (healthError) {
+      setDeploymentHealthApproval(undefined);
+      setDeploymentHealthError(cleanError(healthError));
+    } finally {
+      setDeploymentHealthBusy(false);
+    }
+  }
+
+  async function executeDeploymentHealth() {
+    const approval = deploymentHealthApproval;
+    if (!approval || deploymentHealthBusy) return;
+    setDeploymentHealthBusy(true);
+    setDeploymentHealthError(undefined);
+    try {
+      await requestJson(
+        `/api/runs/${encodeURIComponent(approval.runId)}/deployment-health/execute`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            phase: approval.phase,
+            invocationId: approval.invocation.invocationId,
+            expectedVersion: approval.invocation.version,
+            approvedPayloadHash: approval.approval.payloadHash,
+            confirmation: approval.approval.confirmation,
+          }),
+        },
+      );
+      setDeploymentHealthApproval(undefined);
+      await loadDeploymentHealthHistory(approval.runId);
+    } catch (healthError) {
+      setDeploymentHealthError(cleanError(healthError));
+      await loadDeploymentHealthHistory(approval.runId);
+    } finally {
+      setDeploymentHealthBusy(false);
+    }
   }
 
   function updateForgeDraft(
@@ -2271,6 +2483,15 @@ export function AriApp() {
   async function prepareForgeDraft(event: FormEvent) {
     event.preventDefault();
     if (!forgeDraft) return;
+    if (forgeDraft.deploymentProposal?.state === "blocked") {
+      setForgeDraft((current) => current
+        ? {
+            ...current,
+            error: "Deployment Readiness 조건을 먼저 충족하세요. 이 제안은 Forge 실행 승인이 아닙니다.",
+          }
+        : current);
+      return;
+    }
     setForgeBusy(true);
     try {
       const preparingPush =
@@ -2386,6 +2607,8 @@ export function AriApp() {
             action: forgeDraft.preview.action,
             approvedPayloadHash:
               forgeDraft.preview.payloadHash,
+            approvedEvidenceCommitment:
+              forgeDraft.preview.evidenceCommitment,
             confirmation: "approve-exact-r2",
             idempotencyKey: `${forgeDraft.run.id}:forge:${forgeDraft.preview.action.kind}:${actionId}`,
             ...(push && workspace
@@ -2413,6 +2636,7 @@ export function AriApp() {
             }
           : current,
       );
+      await loadDeploymentForgeHistory(forgeDraft.run.id);
     } catch (forgeError) {
       setForgeDraft((current) =>
         current
@@ -3402,6 +3626,24 @@ export function AriApp() {
                   onPrepareForge={() => {
                     if (workbenchRun) openForgeDraft(workbenchRun);
                   }}
+                  deploymentHealth={
+                    deploymentHealthHistory?.runId === workbenchRun?.id
+                      ? deploymentHealthHistory
+                      : undefined
+                  }
+                  deploymentHealthApproval={
+                    deploymentHealthApproval?.runId === workbenchRun?.id
+                      ? deploymentHealthApproval
+                      : undefined
+                  }
+                  deploymentHealthBusy={deploymentHealthBusy}
+                  deploymentHealthError={deploymentHealthError}
+                  onPrepareDeploymentHealth={(phase) =>
+                    void prepareDeploymentHealth(phase)
+                  }
+                  onExecuteDeploymentHealth={() =>
+                    void executeDeploymentHealth()
+                  }
                   onClose={() => setInspectorOpen(false)}
                 />
               );
@@ -3654,6 +3896,34 @@ export function AriApp() {
               Draft PR/MR을 만들 수 있습니다. Push와 변경 요청은 각각
               별도의 exact R2 payload 승인을 요구합니다.
             </p>
+            {forgeDraft.deploymentProposal && (
+              <section
+                className={`deployment-proposal-modal ${forgeDraft.deploymentProposal.state}`}
+                aria-labelledby="deployment-proposal-modal-heading"
+              >
+                <div>
+                  <strong id="deployment-proposal-modal-heading">
+                    Deployment Readiness
+                  </strong>
+                  <span>
+                    {forgeDraft.deploymentProposal.state === "ready-for-review"
+                      ? "검토 준비"
+                      : "조건 미충족"}
+                  </span>
+                </div>
+                <p>
+                  이 서버 제안은 실행 승인이 아닙니다. rollback과 배포 전·후 health check,
+                  exact payload 승인은 각각 별도로 확인해야 합니다.
+                </p>
+                {forgeDraft.deploymentProposal.readiness.blockers.length > 0 && (
+                  <ul>
+                    {forgeDraft.deploymentProposal.readiness.blockers.map((blocker) => (
+                      <li key={blocker}>{deploymentProposalBlockerLabel(blocker)}</li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
             <fieldset className="forge-branch-source">
               <legend>Source branch 준비 방식</legend>
               <label>
@@ -3900,6 +4170,9 @@ export function AriApp() {
                   </strong>
                   <code>{forgeDraft.preview.payloadHash}</code>
                 </div>
+                <p>
+                  배포 증거 봉인 <code>{forgeDraft.preview.evidenceCommitment}</code>
+                </p>
                 <pre>
                   {JSON.stringify(
                     forgeDraft.preview.action,
@@ -3908,8 +4181,8 @@ export function AriApp() {
                   )}
                 </pre>
                 <p>
-                  아래 승인 버튼은 이 hash와 connection revision에만
-                  유효합니다. 입력을 바꾸면 승인이 즉시 무효화됩니다.
+                  아래 승인 버튼은 이 payload hash, 배포 증거 봉인과 connection revision에만
+                  유효합니다. 입력이나 증거가 바뀌면 승인이 즉시 무효화됩니다.
                 </p>
               </section>
             )}
@@ -3946,7 +4219,10 @@ export function AriApp() {
                 <button
                   className="primary"
                   type="submit"
-                  disabled={forgeBusy}
+                  disabled={
+                    forgeBusy ||
+                    forgeDraft.deploymentProposal?.state === "blocked"
+                  }
                 >
                   {forgeBusy ? (
                     <LoaderCircle className="spin" size={16} />
@@ -4436,7 +4712,7 @@ function WorkRunCard({
         {tasks.map((task, index) => (
           <div className={`task-item ${task.status}`} key={task.id}>
             <div className="task-index">{task.status === "completed" ? <Check size={14} /> : index + 1}</div>
-            <div><strong>{task.title}</strong><p>{task.description}</p><span>{task.agent ?? task.role ?? "specialist"}</span></div>
+            <div><strong>{task.title}</strong><p>{task.description}</p><span>{taskAgentLabel(task)}</span></div>
             <StatusIcon status={task.status} />
           </div>
         ))}
@@ -4501,6 +4777,7 @@ function RunInspector({
   const tasks = runTasks(run);
   const completedTasks = tasks.filter((task) => task.status === "completed").length;
   const mainAgent = run.mainAgent;
+  const planningAgent = run.planningAgent;
   const verification = run.completion?.verification;
   const verificationAssignment = run.verificationAssignment;
   const [copied, setCopied] = useState(false);
@@ -4540,7 +4817,7 @@ function RunInspector({
             <span className="agent-avatar"><Bot size={16} /></span>
             <div>
               <strong>{mainAgent?.displayName ?? "Ari Main Agent"}</strong>
-              <small>계획 · 지휘 · 최종 응답</small>
+              <small>{planningAgent ? "지휘 · 최종 응답" : "계획 · 지휘 · 최종 응답"}</small>
             </div>
           </div>
           <div className="agent-provenance">
@@ -4551,6 +4828,27 @@ function RunInspector({
           </div>
         </div>
       </section>
+
+      {planningAgent && (
+        <section className="inspector-section" aria-labelledby="planning-agent-heading">
+          <div className="panel-heading"><span id="planning-agent-heading">Planning Agent</span><Bot size={14} /></div>
+          <div className="agent-main-card">
+            <div className="agent-card-heading">
+              <span className="agent-avatar"><Bot size={16} /></span>
+              <div>
+                <strong>{planningAgent.displayName}</strong>
+                <small>요청 분석 · 실행 계획</small>
+              </div>
+            </div>
+            <div className="agent-provenance">
+              <span>{planningAgent.provider ?? "공급자 정보 없음"}</span>
+              <span>{planningAgent.model ?? "모델 정보 없음"}</span>
+              {planningAgent.reasoningEffort && <span>추론 {reasoningEffortLabels[planningAgent.reasoningEffort]}</span>}
+              {planningAgent.agentDefinitionRevision !== undefined && <span>rev {planningAgent.agentDefinitionRevision}</span>}
+            </div>
+          </div>
+        </section>
+      )}
 
       {tasks.length > 0 && <TaskDag tasks={tasks} />}
 
@@ -4565,7 +4863,7 @@ function RunInspector({
                   <span className="agent-task-status"><StatusIcon status={task.status} /></span>
                   <span className="agent-task-copy">
                     <strong>{task.agent ?? task.role ?? "Specialist Agent"}</strong>
-                    <small>{task.title}</small>
+                    <small>{task.title} · 역할 {agentRoleLabel(task.role)}</small>
                   </span>
                   <span className="agent-task-state">{taskStatusLabel(task.status)}</span>
                   <ChevronDown className="agent-expand-icon" size={14} />
@@ -4573,6 +4871,7 @@ function RunInspector({
                 <div className="agent-execution-detail">
                   {task.description && <p>{task.description}</p>}
                   <div className="agent-provenance">
+                    {task.role && <span>역할 {agentRoleLabel(task.role)}</span>}
                     {task.provider && <span>{task.provider}</span>}
                     {task.model && <span>{task.model}</span>}
                     {task.reasoningEffort && <span>추론 {reasoningEffortLabels[task.reasoningEffort]}</span>}
@@ -4719,7 +5018,7 @@ function TaskDag({ tasks }: { tasks: TaskView[] }) {
                   </span>
                   <div>
                     <strong>{task.title}</strong>
-                    <small>{task.agent ?? task.role ?? "Agent"}</small>
+                    <small>{taskAgentLabel(task)}</small>
                     <span>{taskStatusLabel(task.status)}</span>
                     {dependencies && (
                       <em title={dependencies}>선행: {dependencies}</em>
@@ -4838,7 +5137,7 @@ function HostOrchestrationLedger({
                 <span className="agent-task-copy">
                   <strong>{agent?.displayName ?? attempt.agentDefinitionId}</strong>
                   <small>
-                    {task?.role ?? "Agent"} · attempt {attempt.attemptNumber}
+                    역할 {agentRoleLabel(task?.role)} · attempt {attempt.attemptNumber}
                     {" · "}
                     {provider?.displayName ?? attempt.providerConnectionId}
                     {" · "}

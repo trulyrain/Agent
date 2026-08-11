@@ -123,7 +123,7 @@ describe("AC-10G-2 private Schedule scope commitments", () => {
     expect(projectAssistantScheduleEligibility(
       { ...project, sensitivity: "confidential" },
       [workspace("workspace:a", "E:\\private\\alpha")],
-    )).toMatchObject({ eligible: false });
+    )).toMatchObject({ eligible: true });
   });
 
   it("hashes only execution-relevant Thread state", () => {

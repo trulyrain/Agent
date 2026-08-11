@@ -44,6 +44,7 @@ function publicDeliveryState(
 
 export function publicAssistantNotificationPolicy(
   policy: AssistantNotificationPolicy,
+  desktopCapability: "user-session" | "unavailable" = "unavailable",
 ) {
   return {
     schemaVersion: policy.schemaVersion,
@@ -54,7 +55,7 @@ export function publicAssistantNotificationPolicy(
     updatedAt: policy.updatedAt,
     capabilities: {
       browser: "page-open" as const,
-      desktop: "unavailable" as const,
+      desktop: desktopCapability,
     },
   };
 }

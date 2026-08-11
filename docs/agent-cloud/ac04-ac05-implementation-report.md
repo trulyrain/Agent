@@ -208,7 +208,9 @@ credential 원문은 source, PR body, browser-safe receipt와 이 보고서에 �
 연결했다. workspace binding identity와 relative path는 Gateway가 다시
 검증하고 canonical repository는 1회용 private stage로만 전달한다. Agent
 process, browser response, 일반 Forge execute RPC, DB와 audit projection에는
-credential 또는 absolute repository path가 없다.
+credential 또는 absolute repository path가 없다. 같은 synthetic boundary에서 credential을
+회수한 뒤 새 action/stage를 제출하면 remote push 전에 차단되고 remote create call은 1회로
+유지되는 것도 확인했다. 이것은 실제 GitHub/GitLab credential 폐기를 대신하지 않는다.
 
 격리 synthetic remote를 사용한 process failure injection은 실제 Agent Host가
 push를 마친 직후 DB `applied` 반영 전에 exit code 86으로 종료되도록 했다.
@@ -226,6 +228,23 @@ push를 마친 직후 DB `applied` 반영 전에 exit code 86으로 종료되도
 이 결과는 AC04-09의 process/restart failure injection 증거다. 테스트 remote와
 credential은 synthetic이므로 실제 GitHub/GitLab credential·원격 branch canary를
 대체하지 않으며 `productionReady`는 false다.
+
+실제 disaster canary 전에 현재 npm에서는 `npm run preflight:forge:disaster-canary -- --` 뒤에 forge kind,
+HTTPS base URL, `owner/repository`, source SHA, `main`, 전용 `ari/canary/*` branch를 정확히
+전달한다. 이 preflight는 network/credential read/write 0이며 draft review, synthetic
+crash/revoke 기준선과 사용자 직접 credential revoke→replace 복구계획이 모두 있을 때만
+path/credential을 포함하지 않는 deterministic `planHash`를 발급한다. 7-case 부정 테스트에서
+HTTP origin, URL credential, main branch, ready review와 revoke 기준선 누락을 모두 차단했다.
+
+2026-08-09 plan hash `11b368...3057`로 실제 GitHub canary를 수행했다. 격리된 임시 Host DB와
+clone, 메모리→child IPC credential을 사용해 `trulyrain/Agent`의 전용
+`ari/canary/host-crash-revoke-20260809` branch에 exact source
+`2770e78d4f322e3fedd92998b7dc19d49c97da2e`를 push한 직후 Host를 exit 86으로 종료했다.
+재시작 Host는 remote를 reconcile해 `applied`로 수렴했고 동일 execute replay의 remote push는
+0건이었다. Ari resolver에서 credential을 제거한 상태의 별도 `-revoked` branch write는 차단되어
+원격 ref가 생기지 않았고, 복원 뒤 [Draft PR #3](https://github.com/trulyrain/Agent/pull/3)을 만들었다.
+primary GitHub OAuth token 자체를 provider에서 폐기하지는 않았다. 그 단계는 운영 인증을 끊지 않는
+disposable canary token이 별도로 제공될 때만 수행한다.
 
 ## AC05-06 실제 first Run preflight
 
@@ -512,6 +531,28 @@ AC04-06/AC05-06 원격 evidence다. GitLab HTTPS 전환과 실제 외부 mutatio
 타이밍의 Host-crash 결합 canary는 별도 미검증으로 유지한다.
 
 ## 자동 evidence
+
+### 2026-08-09 실제 Research→Verifier→Main 회귀
+
+실제 Registry에 등록된 Antigravity Research Agent와 Codex 품질·Main Agent를
+사용한 Web Work Run `98e9eba9-3151-46f9-8873-033863d1910b`이
+`completed / passed`로 수렴했다.
+
+- Research: Antigravity `gemini-3.6-flash-high`
+- independent Verifier: Codex `gpt-5.6-luna`
+- Main synthesis: Codex `gpt-5.6-sol`
+- Antigravity stream에서 완료된 `search_web`와 `read_url_content`만 web evidence로
+  인정하고, 모델 본문에 실제 http(s) 출처가 없으면 evidence를 만들지 않는다.
+- planner prompt와 서버 검증이 전체 Run의 최종 종합을 별도 specialist Task로
+  중복 생성하지 않도록 했으며, 독립 품질 점검과 Main 최종 답변은 기존
+  오케스트레이터 단계가 소유한다.
+- Host 원장의 terminal 상태를 기준으로 polling을 종료하고 중첩 bootstrap/
+  orchestration 요청을 직렬화했다. Agent 표시도 이름과 역할을 분리한다.
+
+같은 코드에서 `npm run check`의 1,718 tests와 Web IDE/모델 선택 집중 E2E
+31건, 역할 provenance desktop E2E 7건이 통과했다. 이 회귀는 외부 Forge
+mutation이나 AC-10 예약 Provider 실행을 포함하지 않으며 해당 보류 판정을
+변경하지 않는다.
 
 - 최종 `npm run check` 통과: secret scan, app typecheck, Agent Host build,
   lint, 전체 Vitest, Next.js production build, Gateway/Host restart

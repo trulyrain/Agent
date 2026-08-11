@@ -7,6 +7,11 @@ import {
   forgeWriteActionSchema,
 } from "@/agent-host/forge/forge-write-contract";
 import { apiError } from "@/server/http";
+import { hasVerifiedCompletionAssessment } from "@/server/deployment-proposal";
+import {
+  hasVerifiedR2ForgeEvidence,
+  summarizeDeploymentEvidence,
+} from "@/server/deployment-evidence";
 import { assertLoopbackSameOrigin } from "@/server/request-security";
 import { ariRuntime } from "@/server/runtime";
 import {
@@ -37,10 +42,20 @@ export async function POST(
     ]);
     const run = await ariRuntime.store.getRun(runId);
     if (!run) throw new StoreNotFoundError("Run", runId);
-    if (run.status !== "completed") {
+    if (!hasVerifiedCompletionAssessment(run)) {
       throw new StoreConflictError(
-        "검증을 마친 완료 Run만 Forge 변경을 준비할 수 있습니다.",
+        "서버 품질 검증을 통과한 완료 Run만 Forge 변경을 준비할 수 있습니다.",
       );
+    }
+    const tasks = await ariRuntime.store.listRunTasks(runId);
+    if (!hasVerifiedR2ForgeEvidence(tasks)) {
+      throw new StoreConflictError(
+        "무결성과 구조 검증을 통과한 rollback 및 pre-deploy health 증거가 필요합니다.",
+      );
+    }
+    const deploymentEvidence = summarizeDeploymentEvidence(tasks);
+    if (!deploymentEvidence.commitment) {
+      throw new StoreConflictError("배포 증거 commitment를 생성할 수 없습니다.");
     }
     const registry =
       await ariRuntime.store.registrySnapshot();
@@ -72,6 +87,7 @@ export async function POST(
         },
         action: input.action,
         payloadHash: forgePayloadHash(input.action),
+        evidenceCommitment: deploymentEvidence.commitment,
         riskLevel,
         executable:
           riskLevel === "R2" &&

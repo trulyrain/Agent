@@ -32,6 +32,7 @@ import {
 import {
   forgeActionExecuteParamsSchema,
   forgeActionGetParamsSchema,
+  forgeActionListParamsSchema,
 } from "./forge/forge-host-protocol";
 import {
   remoteAuthenticationBeginParamsSchema,
@@ -98,6 +99,8 @@ import {
   assistantScheduleScopeCommitRpcParamsSchema,
   assistantScheduleScopePendingParamsSchema,
   assistantScheduleScopePrepareRpcParamsSchema,
+  assistantScheduleScopeRecoveryBeginParamsSchema,
+  assistantScheduleScopeRecoveryFenceParamsSchema,
   assistantScheduleScopeStatusParamsSchema,
 } from "./schedules/assistant-schedule-scope-protocol";
 import {
@@ -109,6 +112,7 @@ import {
   assistantNotificationListParamsSchema,
   assistantNotificationPolicyGetParamsSchema,
   assistantNotificationPolicyUpdateParamsSchema,
+  assistantNotificationRecordApprovalParamsSchema,
   assistantNotificationTransitionParamsSchema,
 } from "./schedules/assistant-notification-protocol";
 import {
@@ -250,11 +254,11 @@ export {
   remoteSessionRotateResultSchema,
 } from "./remote/remote-auth-protocol";
 
-export const AGENT_HOST_PROTOCOL_VERSION = 6 as const;
-export const AGENT_HOST_SCHEMA_VERSION = 10 as const;
+export const AGENT_HOST_PROTOCOL_VERSION = 9 as const;
+export const AGENT_HOST_SCHEMA_VERSION = 11 as const;
 // Exact Host version participates in health negotiation. Bump it when an
 // existing RPC result shape changes so stale Host/Web pairs fail before use.
-export const AGENT_HOST_VERSION = "0.4.7-ac10f-s7";
+export const AGENT_HOST_VERSION = "0.4.12-ac10g12";
 export const RUNTIME_TERMINAL_CONSUMER_PROTOCOL_VERSION = 1 as const;
 
 const MAX_RUNTIME_PROMPT_BYTES = 50 * 1024 * 1024;
@@ -1213,6 +1217,7 @@ export const rpcMethodSchema = z.enum([
   "git.artifact.capture",
   "forge.action.execute",
   "forge.action.get",
+  "forge.action.list",
   "orchestration.command",
   "orchestration.snapshot",
   "orchestration.threadHistory",
@@ -1272,12 +1277,16 @@ export const rpcMethodSchema = z.enum([
   "assistant.schedule.scope.abort",
   "assistant.schedule.scope.status",
   "assistant.schedule.scope.pending",
+  "assistant.schedule.scope.recovery.begin",
+  "assistant.schedule.scope.recovery.renew",
+  "assistant.schedule.scope.recovery.end",
   "assistant.schedule.execution.claim",
   "assistant.schedule.execution.renew",
   "assistant.schedule.execution.ack",
   "assistant.schedule.execution.defer",
   "assistant.notification.policy.get",
   "assistant.notification.policy.update",
+  "assistant.notification.recordApprovalRequired",
   "assistant.notification.get",
   "assistant.notification.list",
   "assistant.notification.markRead",
@@ -1578,6 +1587,11 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantScheduleScopeStatusParamsSchema;
     case "assistant.schedule.scope.pending":
       return assistantScheduleScopePendingParamsSchema;
+    case "assistant.schedule.scope.recovery.begin":
+      return assistantScheduleScopeRecoveryBeginParamsSchema;
+    case "assistant.schedule.scope.recovery.renew":
+    case "assistant.schedule.scope.recovery.end":
+      return assistantScheduleScopeRecoveryFenceParamsSchema;
     case "assistant.schedule.execution.claim":
       return assistantScheduleExecutionClaimParamsSchema;
     case "assistant.schedule.execution.renew":
@@ -1590,6 +1604,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return assistantNotificationPolicyGetParamsSchema;
     case "assistant.notification.policy.update":
       return assistantNotificationPolicyUpdateParamsSchema;
+    case "assistant.notification.recordApprovalRequired":
+      return assistantNotificationRecordApprovalParamsSchema;
     case "assistant.notification.get":
       return assistantNotificationGetParamsSchema;
     case "assistant.notification.list":
@@ -1661,6 +1677,8 @@ function runtimeParamsSchemaFor(method: RpcMethod): z.ZodType | undefined {
       return forgeActionExecuteParamsSchema;
     case "forge.action.get":
       return forgeActionGetParamsSchema;
+    case "forge.action.list":
+      return forgeActionListParamsSchema;
     case "orchestration.command":
       return orchestrationCommandParamsSchema;
     case "orchestration.snapshot":
@@ -1716,6 +1734,7 @@ function packageMutationMethod(method: RpcMethod): boolean {
 
 function notificationMutationMethod(method: RpcMethod): boolean {
   return method === "assistant.notification.policy.update" ||
+    method === "assistant.notification.recordApprovalRequired" ||
     method === "assistant.notification.markRead" ||
     method === "assistant.notification.archive";
 }
@@ -1730,7 +1749,10 @@ function scheduleMutationMethod(method: RpcMethod): boolean {
     method === "assistant.schedule.replay" ||
     method === "assistant.schedule.scope.prepare" ||
     method === "assistant.schedule.scope.commit" ||
-    method === "assistant.schedule.scope.abort";
+    method === "assistant.schedule.scope.abort" ||
+    method === "assistant.schedule.scope.recovery.begin" ||
+    method === "assistant.schedule.scope.recovery.renew" ||
+    method === "assistant.schedule.scope.recovery.end";
 }
 
 function terminalMutationMethod(method: RpcMethod): boolean {

@@ -434,7 +434,13 @@ timezone과 재시작 경계에서 중복 없이 실행하고 상태·알림·�
 8. AC-10G-2 durable Project/Thread lifecycle fence와 startup recovery
 9. AC-10G-3 schema v10 bounded history query와 exact offline upgrade/rollback
 10. AC-10F-S7 archived Schedule의 paused-only 복원과 durable/public provenance
-11. 나머지 AC-10G restart/DST/clock/budget/secret/accessibility 운영 canary
+11. AC-10G-4 schema v11 notification list index와 delivery ACK/defer durable replay
+12. AC-10G-5 Work 승인 알림 producer와 stale maintenance lock 강제 종료 복구
+13. 나머지 AC-10G restart/DST/clock/budget/secret/accessibility 운영 canary
+14. AC-10G-9 90일 가속 clock/restart/takeover/long-offline, exact budget stop,
+    request secret surface와 3-viewport accessibility 결합 gate
+15. AC-10G-10 DB 내부 lineage UUID 기반 machine-local live lease와 복제 DB 동시 실행 차단
+16. AC-10G-11 빈 Schedule pre-G8 candidate의 explicit offline lineage adoption
 
 ### AC-10A~G-3 history query·S7 restore slice 현재 판정
 
@@ -470,7 +476,8 @@ Agent/package/owner/model/runtime/reasoning/permission을 첫 Provider 호출 �
 Web Store의 Message/Run/Task/Event atomic projection, specialist → verifier → Main synthesis
 Demo Provider 실행과 terminal replay Provider 재호출 0을 검증했다. lease·종료로 실행
 소유권을 잃으면 `interrupted`로 닫고 자동 재실행하지 않으며 사용자 취소는 `cancelled`다.
-Node startup hook이 첫 API 요청 전에 worker를 시작한다. exact binding의 일시 readiness
+custom Web server의 loopback health self-probe가 ready 로그보다 먼저 AriRuntime과 worker를
+시작하며 첫 browser 요청에 의존하지 않는다. exact binding의 일시 readiness
 장애는 Host terminal로 오판하지 않고 defer하며, Web terminal Run/assistant/Event를 한
 mutation으로 먼저 봉인한 뒤 Host를 정산한다. Host 정산 retry와 Web/Host 상태 mismatch에서
 Provider 재호출 0 및 잘못된 ack 0을 검증했다.
@@ -478,10 +485,10 @@ terminal commitment는 남은 Task 상태 hash까지 포함하며 ACK-loss repla
 assistant, Event와 Task 변조를 모두 거절한다. 사용자 취소 의도는 Host 호출 전에
 Store에 기록하고 scheduled terminal/Task를 원자적으로 닫는다.
 
-남은 AC-10D 운영 gate는 Host due dispatch부터 Web claim/renew, immutable package instruction
-load, 실제 Provider 실행과 exact ack까지의 결합 canary다. v1은 `internal` Project만 허용한다.
-이 gate와 AC-10E~G가 완료되기 전에는 Scheduled control을 활성화하거나 운영 예약 Work가
-검증됐다고 표시하지 않는다. 세부 계약은
+AC-10G-8C에서 Host due dispatch부터 Web claim/renew, immutable package instruction load,
+실제 Provider 실행과 exact ACK까지의 결합 canary를 통과했다. G-9는 clock/restart/takeover,
+long-offline, budget, secret과 accessibility 운영 gate를 닫았다. v1은 계속 `internal`
+Project만 허용하며 지원 범위 밖은 fail closed한다. 세부 계약은
 [AC-10 Scheduled Assistant 실행 규격](./ac10-scheduled-assistant-spec.md)을 따른다.
 
 AC-10E의 Host core는 deterministic execution/Run ID, sealed source dispatch와 완료·실패
@@ -628,8 +635,8 @@ concurrent completion을 exact result로 수렴시킨다.
 Host는 `restored`를 durable event로 기록하고 public history에 안전하게 투영한다. 복원 뒤
 활성화는 history schema v3와 activation provenance v2 `archive-restore`로 archive/restore 및
 activated-from version을 표시한다. 전체 aggregate version, 모든 archive/restored pair와 interval을
-누적 검증해 page 밖 누락·중복·역전·손상도 fail closed한다. 현재 계약은 protocol v6, Host
-`0.4.7-ac10f-s7`, DB schema v10이다. AC-10G-3의 protocol v5/Host `0.4.6-ac10g3`은 당시
+누적 검증해 page 밖 누락·중복·역전·손상도 fail closed한다. S7 당시 계약은 protocol v6, Host
+`0.4.7-ac10f-s7`, DB schema v10이었다. AC-10G-3의 protocol v5/Host `0.4.6-ac10g3`은 당시
 migration evidence로 보존한다.
 
 focused API/server 6 files / 67 tests, Host/runtime 4 files / 98 tests(실제 임시 DB
@@ -640,15 +647,259 @@ AgentHostServer restore client round-trip 포함), UI state 9 tests와 Schedule 
 tests 중 234 files·1,709 tests 통과(1 file·3 tests 의도된 skip), production build와 exact Host
 `0.4.7-ac10f-s7`/protocol v6/schema v10 restart recovery까지 통과했다.
 
-approval gate 알림 producer, native desktop toast와 closed-page push는 아직 없다.
-cross-process stale lock은 PID 재사용 때 live process로 오인되어 가용성을 막을 수 있다. 실제
-process hard-kill 뒤 maintenance lock과 link 교체 중단을 자동 복구하는 절차, DB 이동·동일 경로
-교체 시 sidecar namespace 이관/복원 절차도 남는다.
-둘 이상의 Web process를 지원하려면 startup recovery와 lifecycle prepare의 process 외부
-직렬화도 추가해야 한다.
-따라서 AC10-07/08/09는 각각 부분 충족이며, 위 hard-kill 복구 후속과 나머지
-AC-10G 및 AC-10D 실제 Provider 운영 결합 canary 전에는 Scheduled 기능 전체를 완료로 표시하지
-않는다.
+AC-10G-4는 notification created/state/project/project+state 목록을 네 partial expression
+index로 분리하고 필터 조합별 SQL을 exact index에 고정했다. unrelated aggregate 100,000건의
+query-plan canary에서 네 조합 모두 전용 index를 사용하고 임시 정렬이 0이었다. schema v11은
+명시적 offline v10→v11 transaction과 데이터 보존 v11→v10 schema rollback을 제공하며
+sidecar·hard-link·DDL failure를 fail closed한다. browser ACK/defer는 operation UUID 기반 Host
+durable command와 동일 body 1회 재시도로 응답 유실 뒤 중복 전이 0에 수렴한다. 현재 계약은
+protocol v7, Host `0.4.8-ac10g4`, DB schema v11이다. 전체 gate는 Vitest 238 files /
+1,729 tests 중 237 files·1,726 tests 통과(1 file·3 tests 의도된 skip), production build와
+exact Host restart recovery를 통과했고 notification/Schedule Playwright 12/12도 세 viewport에서
+통과했다.
+
+AC-10G-5는 일반 Work plan이 durable `awaiting-approval`에 진입한 뒤 Host가 exact
+Project/Thread/Run과 plan revision을 확인하고 content-free `approval-required` aggregate,
+outbox와 channel job을 한 transaction으로 기록한다. 동일 operation response와 새 operation replay는
+notification 1건으로 수렴하며 알림 Host 장애가 Work를 실패시키거나 승인 gate를 우회하지 않는다.
+또한 exact metadata/file identity와 PID 부재를 두 번 검증한 stale maintenance lock만 다음 획득에서
+자동 회수한다. 실제 child process 생존 중 거절→강제 종료→자동 회수와 원본 보존, malformed evidence
+보존을 검증했다. 현재 계약은 protocol v8, Host `0.4.9-ac10g5`, DB schema v11이며 전체 gate는
+Vitest 238 files / 1,733 tests 중 237 files·1,730 tests 통과(1 file·3 tests 의도된 skip),
+production build·exact Host restart recovery와 notification/Schedule Playwright 12/12를 통과했다.
+
+AC-10G-6는 startup pending-scope recovery를 Host SQLite의 fixed-name durable lease로 감싸고,
+다른 Web process의 신규 scope prepare가 동일 immediate transaction에서 active lease를 확인하도록
+했다. begin lost-response replay는 expiry를 연장하지 않고 같은 epoch/expiry를 반환하며, renew/end는
+exact owner+epoch로 fenced된다. recovery는 각 page와 최종 반환 전에 lease를 재검증하여 만료·takeover
+뒤 성공을 보고하지 않는다. 집중 Host/client/coordinator/DB 회귀 9 files / 160 tests가 통과했다.
+현재 계약은 protocol v9, Host `0.4.12-ac10g12`, DB schema v11이다.
+같은 최종 트리의 `npm run check`는 Vitest 238 files / 1,737 tests 중 237 files·1,734
+tests 통과(1 file·3 tests 의도된 skip), production build와 exact Host restart recovery를
+통과했고 notification/Schedule Playwright 12/12도 세 viewport에서 통과했다.
+
+Windows 사용자 세션 desktop adapter/consumer는 연결되어 격리 실표시 canary를 통과했다. Ari 서버 종료
+뒤에도 독립 실행되는 OS service와 원격 Web Push는 없다. trusted addon을 사용할 수 없는 Web writer의
+schema v1 marker, pre-G8 cross-volume DB move와 동시 DB clone 운영 fence도 남는다.
+
+AC-10G-7A는 현재 지원하는 v10→v9 image rollback의 canonical unlink/link gap을 제거했다.
+검증된 displaced 원본이 존재하는 동안 restore image를 canonical 경로 위로 atomic rename하며,
+post-replacement 실패도 displaced 원본의 atomic rename으로 되돌린다. 교체 전·후 injected failure와
+maintenance-lock 집중 회귀 40/40이 통과했다. crash-left alias/PID reuse와 DB lineage namespace는
+뒤이은 G-7B/C 및 G-8A에서 각각 닫았다.
+같은 최종 트리의 `npm run check`는 Vitest 238 files / 1,739 tests 중 237 files·1,736
+tests 통과(1 file·3 tests 의도된 skip), production build와 exact Host
+`0.4.10-ac10g6`/protocol v9/schema v11 restart recovery를 통과했다.
+
+AC-10G-7B는 hard-link 전에 lock owner/PID, canonical/candidate/alias basename과 두 file
+identity를 single-link durable marker로 fsync한다. dead owner를 두 번 확인하고 exact 교체 전/후
+조합만 descriptor/path identity로 정리한다. 교체 전/후 process-death와 marker 변조를 포함한 집중
+회귀 43/43이 통과했다. G-7C는 새 Windows marker에 Broker-authenticated process creation
+FILETIME을 기록하고 설치된 검증 addon의 exact PID+creation 비교로 재사용 PID를 구별한다.
+focused G7C 회귀 57/57과 설치 canary의 exact=true/reused=false를 통과했으며 PowerShell/PATH
+probe는 보안 경계에 추가하지 않았다.
+같은 최종 트리의 `npm run check`는 Vitest 238 files / 1,742 tests 중 237 files·1,739
+tests 통과(1 file·3 tests 의도된 skip), production build와 exact Host restart recovery를
+통과했다.
+
+AC-10G-8A는 DB 내부 UUID lineage에서 request namespace를 파생한다. DB 이동은 같은 namespace를,
+같은 경로의 독립 DB 교체는 새 namespace를 사용한다. 기존 path-hash namespace는 exact owner를
+검증한 read-only source이며 DB-referenced blob만 새 namespace에 복사하고 원본은 보존한다.
+DB/request store/server 집중 회귀 4 files / 67 tests가 통과했다. 당시에는 pre-G8 cross-volume
+move와 동시 DB clone을 자동 판정하지 않았다.
+
+AC-10G-8B는 page-independent desktop delivery consumer 계약을 추가했다. content-free fixed copy와
+hashed replacement ID만 native adapter에 전달하고 exact display receipt 뒤 ACK, 실패 시 defer한다.
+launcher-owned 사용자 세션 consumer, HMAC heartbeat/PID capability와 고정 Windows balloon adapter를
+연결했다. 격리 DB 실표시 canary는 desktop `delivered`, browser `disabled`, Provider call 0으로 통과했다.
+
+AC-10G-8C는 실제 Provider Scheduled Work의 fail-closed preflight를 추가했다. 격리 root,
+Provider/model 선택, 명시적 최대 3-call 확인, durable settlement와 usage telemetry 요구를 모두
+검사하며 preflight 자체의 실제 Provider 호출은 0이다. 수정 후 승인 재실행은 Researcher, Verifier,
+Main Agent final synthesis에 정확히 3회 Codex `gpt-5.6-terra/low`를 호출했다. Provider role은
+`researcher`, `verifier`, `synthesizer`였고 schedule ACK, defer 0, completed projection과 `cli_reported`
+input 41,711 / output 141 / total 41,852가 모두 통과했다.
+
+AC-10G-9는 실제 Provider 호출 없이 반복 가능한 운영 canary를 추가했다. 90개 daily occurrence,
+5회 DB close/reopen, 매 회 scheduler epoch takeover와 backward pre-due probe, 7일 long-offline jump에서
+dispatch 90건·중복 0을 확인했다. 100 microusd exact 정산 뒤 다음 Agent attempt는
+`budget_exhausted`로 차단됐고 request canary는 sidecar에만 존재해 SQLite/public projection 누출이
+0이었다. 집중 Vitest 6 files / 77 tests와 notification/Schedule Playwright 12/12가 통과했다.
+현재 전체 gate는 Vitest 243 files / 1,759 tests 중 241 files·1,755 tests 통과, 2 files·4 tests
+의도된 skip, production build와 exact Host restart recovery까지 green이다.
+AC-10G-10은 DB 내부 lineage UUID에서 path-independent machine-local execution lease를 파생한다.
+Host는 Runtime/Schedule recovery 전에 lease를 획득하고 안전한 drain 뒤에만 해제한다. 서로 다른
+path root의 동일 DB 복제본은 두 번째 Host가 `database_lineage_in_use` 503으로 차단되고, 첫 Host
+정상 종료 또는 exact stale-owner hard kill 뒤 인계된다. 집중 2 files / 20 tests가 통과했다.
+lineage 발급 전에 이미 각각 초기화되어 서로 다른 UUID가 된 pre-G8 복제본은 자동 상관하지 않는다.
+같은 최종 트리의 `npm run check`는 Vitest 244 files / 1,763 tests 중 242 files·1,759 tests 통과
+(2 files·4 tests 의도된 skip), production build와 exact Host `0.4.11-ac10g10`/protocol v9/
+schema v11 restart recovery까지 green이다.
+AC-10G-11은 자동 상관 대신 운영자가 canonical/candidate를 명시하는 offline preflight/apply를
+추가했다. current schema·single-link·sidecar 0, candidate Schedule 0건과 빈 request namespace를 모두
+검증한 뒤에만 path-free confirmation token을 발급한다. exact apply는 lineage와 durable audit를 한
+transaction으로 변경하며 same-token replay가 같은 receipt로 수렴한다. G-10/G-11 집중 2 files /
+10 tests가 통과했다. 예약 데이터/request bytes가 있는 divergent clone은 계속 fail closed한다.
+같은 최종 트리의 `npm run check`는 Vitest 245 files / 1,769 tests 중 243 files·1,765 tests 통과
+(2 files·4 tests 의도된 skip), production build와 exact Host `0.4.11-ac10g10`/protocol v9/
+schema v11 Gateway restart recovery까지 green이다.
+둘 이상의 Web process에서 startup recovery와 lifecycle prepare의 process 외부 상호배제는
+AC-10G-6에서 Host lease와 transaction guard로 추가했다. 다른 process의 prepare를 자동 대기열로
+전환하지는 않으며 recovery 중에는 retry 가능한 503으로 fail closed한다.
+AC-10G-12는 Schedule/request bytes 보유 divergent candidate의 content-free inventory, explicit
+offline quarantine와 Host-start 503 fence를 추가했다. 자동 병합이나 원본 삭제는 하지 않는다.
+AC-10G-13은 composition v3에 Project 민감도를 policy-hash로 고정하고 모델 선택, scope commitment,
+Host durable task privacy class와 실행 시점 Project 대조까지 동일 값을 전달한다. legacy v1/v2는
+`internal`로 유지하고 public/confidential은 해당 등급을 허용하는 exact Provider/Runtime이 없으면
+생성 전에 fail closed한다. G12/G13 집중 검증 8 files / 62 tests와 synthetic Forge Host-crash+
+credential-revoke canary가 통과했다. 전체 gate는 247 files / 1,784 tests 중 245 files·1,780 tests
+통과, 2 files·4 tests 의도된 skip이며 production build, exact Host restart와 notification/Schedule
+Playwright 12/12도 green이다. 현재 exact Host는 `0.4.12-ac10g12`/protocol v9/schema v11이다.
+
+따라서 AC10-01~09는 loopback 지원 범위에서 충족한다. 브라우저와 launcher child에서 분리된
+알림 실행은 CurrentUser DPAPI bootstrap과 `\Ari\AgentCloud`/`\Ari\NotificationConsumer`
+Interactive/Limited 로그온 작업으로 설치했다. machine service와 로그오프 뒤 실행, AC-07 실제
+원격 canary는 별도 후속이며 현재 UI/API에서 지원 범위로 표시하지 않는다.
+
+운영 준비로 독립 notification/Web Push read-only preflight와 Forge disaster canary deterministic
+plan preflight를 추가했다. 전자는 설치된 두 로그온 task와 DPAPI/DACL을 secret projection 없이
+검증해 desktop `ready:true`를 반환한다. 후자는 exact HTTPS origin/repository/SHA/canary branch/
+draft/revoke-recovery 계획을 hash로 고정한다. 같은 plan으로 실제 GitHub branch push 직후 Host를
+1회 종료하고 restart reconciliation/replay 중복 push 0, Ari credential 제거 뒤 별도 branch 0,
+복원 뒤 Draft PR #3을 확인했다. provider-side token 폐기는 disposable canary token 부재로 수행하지
+않았다. AC-07 loopback/remote 정책 집중 11/11도 재통과했으나 OpenVPN `10.8.0.12`로 해석되는
+사용자 통제 private FQDN이 없어 listener는 열지 않았다.
+
+AC-10G-12 후속 startup 보강은 AriRuntime 전체를 Next instrumentation bundle에서 제거하고
+custom Web server가 listener 직후 loopback `/api/health`를 self-probe하도록 전환했다. probe가
+`storage: ready`와 `ok|degraded`를 확인하기 전에는 ready를 출력하지 않으며, 실패 body는 로그에
+투영하지 않고 listener를 닫는다. 격리 Demo production-server canary가 `ready/ok/storage ready`로
+통과했고 production build의 whole-project NFT 경고가 제거됐다. 최종 분리 gate는 secret scan,
+typecheck, Host build, full lint, Vitest 247 files / 1,784 tests 중 245 files·1,780 tests 통과
+(2 files·4 tests 의도된 skip), 경고 없는 production build와 exact Host
+`0.4.12-ac10g12`/protocol v9/schema v11 restart recovery까지 green이다.
+
+CurrentUser 작업 활성화 전환은 별도 read-only cutover preflight로 고정했다. preflight는
+3100/3210 listener, safe Host health, writer marker 개수와 정지 상태의 DB schema만 확인한다.
+활성 Host의 live DB는 열지 않고 legacy Host면 명시적 정상 종료를 요구하며, 정지 뒤 marker
+recovery와 v10→v11 offline migration은 사용자가 각각 공식 명령으로 실행해야 한다.
+`start:agent-cloud:user-tasks`도 같은 preflight를 선행해 구형 Web/Host나 schema에서 작업을
+시작하지 않는다.
+
+실제 v10 전환에서 구형 Host 강제 종료 뒤 nonempty WAL/SHM이 남아 v11 migration이
+`active_sidecar`로 fail closed하는 경로를 확인했다. 전용 stopped-WAL-v10 recovery는 offline
+maintenance lock, regular single-link source/sidecar, exact schema 10을 확인하고 logical backup을
+먼저 만든 뒤 SQLite TRUNCATE checkpoint와 DELETE journal 전환을 수행한다. backup/schema/data
+보존 및 sidecar 0 검증 전에는 성공하지 않는다. CurrentUser AgentCloud 작업은 dev/HMR 대신
+설치 시 생성한 production build를 실행하며, 활성화 명령은 exact Host와 Web `/api/health`
+둘 다 준비될 때만 성공한다. exact Host만 남은 상태도 `partial_host_activation`으로 차단한다.
+
+2026-08-10에는 CurrentUser 운영용 authenticated stop/restart 계약을 추가했다. stop은 먼저
+현재 listener가 exact Host인지 확인한 뒤에만 메모리의 DPAPI credential로 shutdown을 요청하고,
+notification stop-file과 두 Scheduled Task를 정리한다. 3100/3210 listener와 writer marker가 모두
+0이 아니면 성공하지 않는다. production Web child는 launcher parent PID를 감시해 parent 종료 시
+자체 listener를 닫으므로 Task Scheduler parent만 끝나고 Web가 남는 orphan 경로도 제거했다.
+실제 사용자 설치에서 연속 두 번의 restart canary가 `stopped:true`와 exact Host/Web 재활성화로
+수렴했으며 credential projection은 0이었다.
+
+같은 날 실제 Web UI를 read-only로 점검해 등록 Provider 3개, ready 모델 경로 4개와 current Agent
+4개가 Host state에서 복구되는 것을 확인했다. Antigravity `gemini-3.6-flash-high` Research Agent는
+tools capability와 `web-search` grant를 보유했다. 설정 UI의 오래된 R4C 미래 안내를 제거하고,
+manual/auto binding의 실제 Runtime·tools 준비 상태와 “출처 evidence가 없으면 완료 판정하지 않음”을
+동적으로 표시한다. 상단 Coder/workspace/Forge 3개 카드는 전체 Research/Chat readiness가 아니라
+Git 기반 코드 변경 Work 준비 조건임을 명시한다.
+
+이 보강 뒤 secret scan, typecheck, Agent Host build, full lint, Vitest 248 files / 1,788 tests 중
+246 files·1,784 tests 통과(2 files·4 tests 의도된 skip), production build와 격리 Gateway restart
+recovery를 재검증했다. 승인된 정상 중지→build→CurrentUser 재활성화가 listener/marker orphan 0,
+exact Host/Web health로 수렴했다. 실제 Web 설정에서 새 코드 Work/Research readiness 문구가 보이고
+오래된 R4C 문구와 console 오류가 0임을 확인했다.
+
+2026-08-10 후속 역할 라우팅 보강에서는 사용자가 설정에서 만든 단일 역할 Planning Agent를
+초기 plan, clarification 재계획과 승인 전 plan revision에 실제로 연결했다. exact Planning
+Agent revision/provider/model/reasoning은 `plannerAgentAssignment`로 Run metadata에 고정되고,
+Web 우측 실행 패널은 Main Agent와 Planning Agent를 별도 카드로 투영한다. 최종 synthesis는
+계속 대화창에서 선택한 Main Agent가 담당한다. 전용 Planning Agent가 없으면 기존 Main
+fallback을 유지하지만, 등록된 Planning Agent가 실행 불가능하면 조용히 fallback하지 않고
+conflict로 차단한다. 현재 DAG가 실행하지 않는 Tester/Architect/Deployer/Usage Monitor/
+Synthesizer/custom 역할은 기본 Settings editor에서 실행 준비 중으로 명시하고 선택을 막았다.
+
+같은 변경을 CurrentUser production build로 정상 배포했다. stop 단계는 3100/3210 listener와
+writer marker 0, credential projection 0으로 수렴했고, 재활성화는 Host
+`0.4.12-ac10g12`/protocol 9/schema 11과 Web `ok/ready`를 확인했다. 실제 Web에서
+Planning Agent 기본 템플릿 1개, 새 Agent 기본 역할 Main, Tester 비활성, Planning 편집기의
+Research 전용 안내 미표시와 browser console warning/error 0을 확인했다.
+
+2026-08-10 다음 specialist 역할 slice에서는 interactive Work DAG를
+`tester`와 `architect`까지 확장했다. Architecture Agent는 구조·경계·확장성·보안·운영 위험을
+검토하고, Test Agent는 테스트 계획과 제공된 실행 증거를 검증한다. Test Agent가 명령을 실제
+실행했다고 주장하려면 runtime 결과에 직접 실행 증거가 있어야 한다. 두 역할은 독립 task일 때
+기존 concurrency gate 안에서 병렬 실행되며 exact Agent revision/provider/model/reasoning과 결과가
+Run task/event/usage 이력에 남는다. Settings에는 복제 가능한 system template을 추가했고 등록
+모델과 Runtime의 server-owned supported role도 동일하게 갱신했다. Deployer/Usage Monitor/
+Synthesizer/custom은 별도 권한·telemetry 계약 전까지 계속 실행 준비 중으로 유지한다. 집중 검증은
+9 files / 91 tests와 typecheck를 통과했으며 실제 Provider 호출과 사용자 Registry mutation은
+수행하지 않았다.
+
+승인된 production 전환은 정상 stop에서 listener/marker 0과 secret projection 0을 확인한 뒤
+production build와 CurrentUser task start로 완료했다. 재활성화 결과는 Host
+`0.4.12-ac10g12`/protocol 9/schema 11, Web `ok`/storage `ready`다. 실제 Settings에서
+Planning/Test/Architecture template, Test/Architecture 선택 가능 상태, Deployer/Usage Monitor
+비활성 상태를 확인했으며 편집 내용을 저장하지 않아 사용자 Registry는 변경되지 않았다.
+
+2026-08-10 예약 Work 역할 parity slice에서는 생성·명시적 재고정의 전문 역할을
+Research/Coder/Test/Architecture/Analyst로 확장했다. Web editor와 strict mutation schema,
+Host composition allowlist, Web projection/usage validator가 같은 canonical 역할 계약을 사용한다.
+Test/Architecture는 각각 별도 durable specialist Task로 기록되고 모든 specialist 이후 기존
+Verifier→Main synthesis 경계를 유지한다. exact Agent/package/provider/model/runtime/reasoning/
+permission 고정과 평가·publish preflight를 우회하지 않으며 구성 불가는 저장 전에 fail closed한다.
+기존 composition/DB schema는 generic versioned role ID를 사용하므로 migration과 protocol bump는
+없다. 집중 검증은 9 files / 99 tests와 typecheck를 통과했으며 실제 사용자 예약, Registry 변경,
+Provider 호출은 수행하지 않았다.
+
+후속 production UI gate에서 Schedule panel과 editor의 오래된 `internal` 전용 Project 필터를
+함께 제거했다. 격리 production Playwright 9/9는 desktop/768px/360px에서 public/internal/
+confidential Project 선택, 5개 전문 역할, paused-first CRUD/rebind/conflict, overflow 0과
+serious/critical axe violation 0을 확인했다. 정상 stop→build→CurrentUser 재활성화는
+listener/marker 0과 secret projection 0을 유지했고 exact Host
+`0.4.12-ac10g12`/protocol 9/schema 11, Web `ok`/storage `ready`로 수렴했다. 실제 production
+dialog도 5개 역할, footer viewport 안, body/dialog overflow 0, console warning/error 0을
+확인한 뒤 저장 없이 닫았다.
+
+2026-08-11 Usage Monitoring specialist slice에서는 기존 UsageEntry와 `summarizeUsage` 계약 위에
+Project 범위의 bounded read-only snapshot을 추가했다. `threadId`/`runId`/`taskId` 소유권으로
+귀속되는 attempt만 선택하고 전역 probe, 다른 Project와 unscoped entry는 제외한다. 실제 측정
+source가 없는 token/cost 총계는 생략하며 unavailable count를 0으로 바꾸지 않는다. provider/model/
+Agent breakdown은 각각 최대 50행이고 생략 행 수를 함께 보존한다.
+
+interactive planner와 clarification schema, Registry Runtime, Provider router 및 Settings template은
+`usage-monitor`를 실제 역할로 인식한다. Agent에는 snapshot과 고정 분석 지시만 전달하며 대화 이력,
+원래 objective, 승인 피드백, dependency 결과, 경로와 내부 ID를 주입하지 않는다. snapshot loader가
+실패하면 Provider 호출 전에 task를 fail closed한다. schema/DB/protocol/version 변화, 실제 Provider
+호출, 사용자 Registry mutation은 없다. 이 시점에는 Scheduled Work parity를 다음 gate로 남겼다.
+집중 8 files / 84 tests와 전체 Vitest 249 files 중 247 passed / 2 skipped,
+1,798 tests 중 1,794 passed / 4 skipped, typecheck, Host build, full lint와 secret scan이 통과했다.
+
+승인된 production 전환은 정상 stop에서 3100/3210 listener와 writer marker 0, secret projection 0을
+확인한 뒤 Next production build와 CurrentUser task 재활성화로 완료했다. exact Host
+`0.4.12-ac10g12`/protocol 9/schema 11과 Web `ok`/storage `ready`가 복구됐다. 실제 Settings에서
+Usage Monitoring template, 선택 가능한 `usage-monitor`, 실행 연결 설명과 활성 등록 버튼을
+확인했으며 저장하지 않아 사용자 Registry mutation은 0이다. 1280×720에서 dialog/page 가로
+overflow와 console warning/error도 0이었다. 남은 역할 후속은 Scheduled Work parity다.
+
+이어진 Scheduled Work parity에서는 canonical specialist 순서를 Research/Coder/Test/Architecture/
+Usage Monitoring/Analyst 6개로 확장했다. Web editor와 strict mutation schema, Host composer,
+Store projection 및 Runtime execution이 같은 역할 집합을 사용한다. frozen exact Agent/package/
+provider/model/runtime/reasoning/permission binding을 유지하고, Usage task에는 Project aggregate
+snapshot과 고정 분석 지시만 전달하며 예약 원문은 주입하지 않는다. 모든 specialist 뒤 기존
+Verifier→Main synthesis와 replay no-recall 계약을 유지한다.
+
+집중 9 files / 91 tests, 전체 Vitest 249 files 중 247 passed / 2 skipped와 1,798 tests 중
+1,794 passed / 4 skipped, typecheck, Agent Host build, changed-file lint와 secret scan이 통과했다.
+정상 stop→production build→CurrentUser start는 listener/marker/secret projection 0과 exact Host
+`0.4.12-ac10g12`/protocol 9/schema 11, Web `ok`/storage `ready`로 수렴했다. 격리 production
+Playwright 9/9는 desktop/768px/360px의 6-role editor, CRUD/rebind/conflict, accessibility와
+overflow gate를 통과했다. 실제 사용자 Schedule, Registry mutation과 Provider 호출은 0이다.
 
 ## 첫 구현 묶음
 
@@ -676,3 +927,106 @@ Phase 1이 닫힌 직후에는 다음 순서만 수행한다.
 - self-managed GitLab Linux VM 구축
 
 각 작업은 해당 단계에서 필요성과 영향, rollback을 제시하고 승인받는다.
+
+## Deployment Readiness Agent 장기 작업 묶음
+
+2026-08-11 기준 `deployer`를 Interactive Work와 Scheduled Work의 실제 specialist로 연결한다.
+서버는 Project 활성 상태, workspace/Forge 준비도와 검증된 완료 Work 수만 집계한 content-free
+snapshot을 제공한다. Agent package에 tool 또는 workspace grant가 있어도 실행 요청에서는 모두
+제거하며 snapshot 부재는 Provider 호출 전에 실패한다.
+
+Scheduled Work canonical 순서는 Research/Coder/Test/Architecture/Usage Monitoring/Deployment
+Readiness/Analyst 7개다. Host graph는 선택된 specialist 뒤 Verifier→Main synthesis를 유지한다.
+외부 `deploy`/`merge`/`delete`는 R3 review-only로 남고 R2 exact approval endpoint로 실행할 수
+없다. schema/protocol/version, credential 및 외부 상태 변경은 없다. 코드 집중 회귀 이후 남은
+최종 gate는 집중 11 files/114 tests, 전체 Vitest 248 passed/2 skipped files 및
+1,800 passed/4 skipped tests, typecheck, Host build, full lint, secret scan과 Schedule
+desktop/768px/360px production Playwright 9/9가 통과했다. 정상 CurrentUser stop→start는
+listener/writer/secret projection 0에서 Host `0.4.12-ac10g12`/protocol 9/schema 11,
+Web `ok`/storage `ready`로 복구됐고 public Registry의 enabled Deployer seed 1개를 확인했다.
+
+후속 긴 작업 묶음은 서버 증거에서 strict `DeploymentProposal`을 만들고 public projection,
+Review 패널과 Forge modal에 연결한다. 제안은 항상 non-executable이며 rollback/배포 전·후 health와
+exact payload 승인을 필수 확인으로 표시한다. Forge prepare/execute는 서버 completion assessment의
+`completed/passed`를 추가로 요구한다. R2 push/Draft PR·MR의 기존 exact hash·connection revision·
+idempotency 경계와 R3 차단은 유지한다. 세부 계약은
+`docs/agent-cloud/deployment-proposal-approval-spec.md`를 따른다.
+
+이 후속 묶음은 2026-08-11 전체 `npm run check`에서 250 passed/2 skipped files,
+1,808 passed/4 skipped tests, production build와 Host restart canary를 통과했다. focused production
+Playwright는 Review 증거, ready CTA, Forge modal non-authorization, Run 3-stage DAG와 axe를 3/3으로
+검증했다. 실제 외부 호출과 mutation은 수행하지 않았다.
+
+다음 묶음은 verified worktree artifact의 bounded relative-path 명명 규칙으로 rollback,
+pre-deploy-health, post-deploy-health 근거 존재 개수만 분류한다. exact payload는 항상 사용자 승인
+필요 상태다. 기존 Host `forge_write_actions` journal에 read-only Run 목록 RPC를 추가하고 Web은
+repository/connection/correlation/idempotency/credential을 제거한 승인 payload hash와 외부 receipt
+hash만 Review에 표시한다. DB/global Host protocol version 변경은 없으며 실제 외부 mutation 없이
+desktop/768px/360px production E2E 3/3을 통과했다.
+
+이어지는 증거 강화 묶음은 기존 managed workspace post-materialization readback을 durable Task
+metadata의 content-free receipt로 연결한다. receipt는 commit과 모든 artifact path/hash/byte를
+canonical SHA-256 commitment로 봉인하되 본문을 저장하지 않는다. rollback과 pre/post health는
+strict JSON 구조와 passed check를 요구하며 이름만 맞는 파일은 `unverified`다. Forge prepare와
+execute는 payload hash와 aggregate evidence commitment를 함께 반복 검증하여 승인 뒤 artifact,
+receipt 또는 commit drift를 Host 호출 전에 차단한다. 실제 deploy/merge/delete와 원격 mutation은
+계속 범위 밖이다. R2 push/Draft PR·MR은 rollback과 pre-health를 선행 조건으로 사용하고,
+post-health는 실제 배포 뒤 충족할 후속 항목으로 표시하여 배포 전 검토가 순환 차단되지 않게 한다.
+
+실제 CurrentUser production 수동 점검에서는 Settings의 사용자 Agent 4개와 Workbench의 Ari 기본
+구성을 합산한 값이 모두 `등록`으로 보이는 의미 충돌을 확인했다. Workbench 요약을 `구성`으로
+정정하고 각 카드에 `Ari 기본 제공` 또는 `사용자 등록` 출처를 표시했다. Deployment Readiness는
+사용자 Registry를 자동 변경하지 않고 Settings의 복제 가능한 템플릿으로 제공된다. 최신 production
+교체 뒤 desktop/768px/360px Web IDE Playwright는 18 passed/6 intentional skipped, 실패 0이었고,
+실제 열린 페이지에서도 새 용어·출처와 console warning/error 0을 확인했다.
+후속 axe 점검에서 스크롤 가능한 Agent fleet의 키보드 진입점 누락을 발견해 focusable list와
+focus-visible outline을 추가했고 desktop/768px/360px accessibility·overflow 집중 회귀 3/3으로
+serious/critical violation 0을 확인했다.
+기존 Inbox 키보드 테스트는 화면 제목 중복으로 잘못 통과할 수 있던 조건을 제거하고 Inbox pane
+전환 자체를 먼저 확인하도록 결정론화했다. 최종 Web IDE·Schedule·notification 결합 production
+Playwright는 30 passed/6 intentional skipped, 실패 0으로 통과했다.
+
+Trusted Deployment Health Runner 후속 묶음은 서버가 완료·검증된 Run, Deployer Task,
+rollback evidence와 현재 Git commit으로만 exact pre/post invocation을 구성한다. 브라우저는 path,
+commit, provenance를 지정하지 못하며 R2 `always` 승인 뒤에만 immutable stdio bundle이 실행된다.
+Runtime Broker에는 저장소 소스 트리 RX 대신 root/`.git` traverse와 `HEAD`/현재 ref의 비상속 read만
+부여한다. Review는 artifact byte/SHA-256과 strict attestation을 재검증한 content-free 이력만 표시한다.
+2026-08-11 최종 `npm run check`는 254 passed/2 skipped files, 1,829 passed/4 skipped tests와
+secret scan, typecheck, Agent Host build, full lint, Next production build, Host restart canary를
+통과했다. desktop/768px/360px Review production E2E 3/3, 최신 CurrentUser production 재배포,
+실제 설치 Broker check 3개와 root/descendant orphan 0, 격리 임시 DB exact R2·journal restart
+readback canary도 통과했다. 외부 Provider 호출과 Forge mutation은 각각 0이며 usage telemetry는
+`unavailable`이다. 이 slice의 전체 gate와 production 기준선은 완료 상태다.
+
+AC10-08 후속 감사에서는 7개 Scheduled specialist가 화면에 보이는 것만 검증되고 실제 create와
+rebind payload는 Research 1개만 확인하던 coverage 공백을 발견했다. production E2E를
+Research/Coder/Test/Architecture/Usage Monitoring/Deployment Readiness/Analyst 전부 선택하는
+시나리오로 강화했다. mock Host도 create/rebind 요청의 canonical 역할 집합을 authoritative detail
+readback에 반영하게 고쳐 생성→조회→빈 집합 차단→재고정의 동일성을 검증한다. 집중 production
+Playwright는 desktop/768px/360px 3/3으로 통과했다.
+
+다음 증거 강화 slice는 모델/Deployer가 작성한 health JSON을 독립 실행 증거로 오인하지 않도록
+Trusted Deployment Health Runner 경계를 도입한다. exact `mcp:deployment-health` R2 invocation은
+항상 사용자 승인을 요구하며 immutable Windows stdio bundle, Runtime Broker read-only workspace,
+Host journal provenance와 결합된다. MCP 원본은 strict 검증 뒤 content-free attestation으로 교체하고
+원본 buffer를 0으로 덮어쓴다. sanitizer가 없는 adapter와 request/result/runtime/catalog drift는
+artifact 저장 전에 차단한다.
+
+native `deployment-health-1.0.1-win32-x64` build는 `/W4 /WX`로 통과했고 현재 workspace commit과
+고정 loopback Web/Host check가 passed였다. commit drift와 미등록 profile은 failed/error로
+거절했으며 manifest/catalog/executable hash preflight도 green이다. Agent Studio는 R0~R3 Tool
+risk를 보존하고 R2 신규 runtime을 `always` 승인으로 기본 구성하도록 보강했다. production bundle
+Playwright는 5 passed/4 intentional skipped다. 이후 exact hash가 고정된 Program Files bundle과
+catalog를 설치하고 capability/runtime을 R2/always/read로 실제 등록·probe·활성화했다. Broker actual
+launch에서 세 check passed와 root/descendant orphan 0을 확인했다. 소스 트리 전체 RX 대신
+저장소/.git traverse와 HEAD/current-ref만 비상속 read하는 최소 ACL로 축소했다.
+
+전용 Run API는 서버가 현재 commit, 완료·검증된 Run, completed Deployer task와 verified rollback
+evidence에서 invocation/provenance를 구성한다. Review는 pre/post 준비 뒤 exact commit/payload hash를
+보여주고 별도 승인 시에만 실행한다. 임시 DB Agent Host canary는 durable prepare→approve→Broker
+execute→artifact→DB reopen readback을 통과했으며 raw arguments, path와 원본 result는 journal/public
+response에 남지 않았다. responsive production E2E는 desktop/768px/360px 3/3이다. runner usage는
+실측 telemetry가 없어 `unavailable`이다. 최종 전체 gate와 최신 production 재배포, 설치 Broker 및
+durable journal canary까지 통과했다.
+세부 규격은
+`docs/agent-cloud/trusted-deployment-health-runner-spec.md`를 따른다.

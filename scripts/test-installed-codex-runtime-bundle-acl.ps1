@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$BundleId = "codex-0.144.4-win32-x64",
+    [string]$BundleId = "codex-0.146.1-win32-x64",
     [string]$InstallRoot = "$env:ProgramFiles\Ari Runtime Broker\bundles"
 )
 

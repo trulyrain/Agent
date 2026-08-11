@@ -47,6 +47,9 @@ interface ForgeActionRow {
   external_receipt_hash: string | null;
   external_object_id: string | null;
   failure_code: string | null;
+  created_at: string;
+  updated_at: string;
+  terminal_at: string | null;
 }
 
 export interface ReserveForgeActionInput {
@@ -78,6 +81,24 @@ export interface ForgeActionRecord {
   version: number;
   externalObjectId?: string;
   failureCode?: string;
+}
+
+export interface ForgeActionAuditRecord {
+  actionId: string;
+  runId: string;
+  connectionId: string;
+  forgeKind: "gitlab" | "github";
+  actionKind: ForgeWriteAction["kind"];
+  riskLevel: "R2" | "R3";
+  payloadHash: string;
+  state: ForgeActionRow["state"];
+  version: number;
+  externalReceiptHash?: string;
+  externalObjectId?: string;
+  failureCode?: string;
+  createdAt: string;
+  updatedAt: string;
+  terminalAt?: string;
 }
 
 export class DurableForgeJournalV8 {
@@ -307,6 +328,23 @@ export class DurableForgeJournalV8 {
     return row ? mapRow(row) : undefined;
   }
 
+  byRun(runId: string, limit: number): ForgeActionAuditRecord[] {
+    assertId(runId);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new AgentHostIntegrityError("Invalid Forge audit history limit.");
+    }
+    return (
+      this.database
+        .prepare(
+          `SELECT * FROM forge_write_actions
+           WHERE run_id = ?
+           ORDER BY created_at DESC, action_id DESC
+           LIMIT ?`,
+        )
+        .all(runId, limit) as ForgeActionRow[]
+    ).map(mapAuditRow);
+  }
+
   webhookReceived(input: {
     deliveryIdHash: string;
     connectionId: string;
@@ -448,6 +486,30 @@ function mapRow(row: ForgeActionRow): ForgeActionRecord {
       ? { externalObjectId: row.external_object_id }
       : {}),
     ...(row.failure_code ? { failureCode: row.failure_code } : {}),
+  };
+}
+
+function mapAuditRow(row: ForgeActionRow): ForgeActionAuditRecord {
+  return {
+    actionId: row.action_id,
+    runId: row.run_id,
+    connectionId: row.connection_id,
+    forgeKind: row.forge_kind,
+    actionKind: row.action_kind,
+    riskLevel: row.risk_level,
+    payloadHash: row.payload_hash,
+    state: row.state,
+    version: row.action_version,
+    ...(row.external_receipt_hash
+      ? { externalReceiptHash: row.external_receipt_hash }
+      : {}),
+    ...(row.external_object_id
+      ? { externalObjectId: row.external_object_id }
+      : {}),
+    ...(row.failure_code ? { failureCode: row.failure_code } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ...(row.terminal_at ? { terminalAt: row.terminal_at } : {}),
   };
 }
 

@@ -4,7 +4,10 @@ import type { AssistantScheduleComposition } from "./assistant-schedule-protocol
 type SchedulePolicySnapshot = Pick<
   AssistantScheduleComposition,
   "schemaVersion" | "routingPolicy" | "budgetLimitMicrousd" | "assignments"
->;
+> & Partial<Pick<
+  Extract<AssistantScheduleComposition, { schemaVersion: 3 }>,
+  "sensitivity"
+>>;
 
 /**
  * Canonical commitment for the non-secret policy and exact Registry bindings
@@ -17,8 +20,13 @@ export function assistantSchedulePolicySnapshotHash(
   return payloadHash({
     domain: composition.schemaVersion === 1
       ? "ari-assistant-schedule-policy-v1"
-      : "ari-assistant-schedule-policy-v2",
+      : composition.schemaVersion === 2
+        ? "ari-assistant-schedule-policy-v2"
+        : "ari-assistant-schedule-policy-v3",
     schemaVersion: composition.schemaVersion,
+    ...(composition.schemaVersion === 3
+      ? { sensitivity: composition.sensitivity }
+      : {}),
     routingPolicy: composition.routingPolicy,
     budgetLimitMicrousd: composition.budgetLimitMicrousd ?? null,
     assignments: [...composition.assignments]

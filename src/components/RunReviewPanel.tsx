@@ -14,6 +14,26 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import type { DeploymentProposal } from "@/server/deployment-proposal";
+import type { DeploymentForgeHistoryAction } from "@/server/deployment-forge-history";
+import type { DeploymentHealthHistory } from "@/server/deployment-health-history";
+
+export type DeploymentHealthApproval = {
+  runId: string;
+  phase: "pre-deploy" | "post-deploy";
+  expectedCommitSha: string;
+  invocation: {
+    invocationId: string;
+    version: number;
+    state: "awaiting-approval";
+  };
+  approval: {
+    risk: "R2";
+    required: true;
+    payloadHash: string;
+    confirmation: "approve-exact-r2-health";
+  };
+};
 
 export type ReviewArtifact = {
   attemptId: string;
@@ -51,6 +71,11 @@ export type RunReviewSummary = {
   verificationStatus?: string;
   verificationAgent?: string;
   verificationNotes: string[];
+  deploymentProposal?: DeploymentProposal;
+  forgeHistory?: {
+    status: "loading" | "ready" | "unavailable";
+    actions: DeploymentForgeHistoryAction[];
+  };
   artifacts: ReviewArtifact[];
   attempts: ReviewAttempt[];
 };
@@ -61,6 +86,12 @@ export function RunReviewPanel({
   onOpenRun,
   onOpenArtifact,
   onPrepareForge,
+  deploymentHealth,
+  deploymentHealthApproval,
+  deploymentHealthBusy,
+  deploymentHealthError,
+  onPrepareDeploymentHealth,
+  onExecuteDeploymentHealth,
   onClose,
 }: {
   run?: RunReviewSummary;
@@ -68,6 +99,17 @@ export function RunReviewPanel({
   onOpenRun: () => void;
   onOpenArtifact: (artifact: ReviewArtifact) => void;
   onPrepareForge: () => void;
+  deploymentHealth?: {
+    status: "loading" | "ready" | "unavailable";
+    history?: DeploymentHealthHistory;
+  };
+  deploymentHealthApproval?: DeploymentHealthApproval;
+  deploymentHealthBusy: boolean;
+  deploymentHealthError?: string;
+  onPrepareDeploymentHealth: (
+    phase: "pre-deploy" | "post-deploy",
+  ) => void;
+  onExecuteDeploymentHealth: () => void;
   onClose: () => void;
 }) {
   if (!run) {
@@ -85,6 +127,7 @@ export function RunReviewPanel({
 
   const complete = run.status === "completed";
   const needsReview = run.outcome === "needs_review";
+  const deploymentBlocked = run.deploymentProposal?.state === "blocked";
   return (
     <div className="review-panel">
       <ReviewHeader onClose={onClose} />
@@ -121,10 +164,12 @@ export function RunReviewPanel({
               className="primary"
               type="button"
               onClick={onPrepareForge}
-              disabled={!complete || !forgeAvailable}
+              disabled={!complete || !forgeAvailable || deploymentBlocked}
               title={
                 !complete
                   ? "완료된 Work만 Forge 검토를 준비할 수 있습니다."
+                  : deploymentBlocked
+                    ? "Deployment Readiness 조건을 먼저 충족하세요."
                   : !forgeAvailable
                     ? "Settings에서 GitHub 또는 GitLab 연결이 필요합니다."
                     : "승인할 exact payload를 먼저 검토합니다."
@@ -135,6 +180,222 @@ export function RunReviewPanel({
             </button>
           </div>
         </section>
+
+        {run.deploymentProposal && (
+          <section className="review-section" aria-labelledby="review-deployment-readiness">
+            <header>
+              <span id="review-deployment-readiness">
+                <ShieldCheck size={14} /> Deployment Readiness
+              </span>
+              <b className={`deployment-proposal-state ${run.deploymentProposal.state}`}>
+                {run.deploymentProposal.state === "ready-for-review"
+                  ? "검토 준비"
+                  : "조건 미충족"}
+              </b>
+            </header>
+            <div className="deployment-proposal-summary">
+              <p>
+                외부 변경은 아직 승인되지 않았습니다. 이 제안은 검증 증거와 필수 확인 항목만
+                보여주며 deploy·merge·delete를 실행하지 않습니다.
+              </p>
+              <dl>
+                <div><dt>Deployer</dt><dd>{run.deploymentProposal.evidence.deployerTaskStatus}</dd></div>
+                <div><dt>검증</dt><dd>{verificationLabel(run.deploymentProposal.evidence.verificationStatus)}</dd></div>
+                <div><dt>현재 산출물</dt><dd>{run.deploymentProposal.evidence.currentRunArtifacts}</dd></div>
+                <div><dt>검증 완료 Run</dt><dd>{run.deploymentProposal.evidence.verifiedCompletedRuns}</dd></div>
+                <div><dt>파일 무결성</dt><dd>{run.deploymentProposal.evidence.artifactIntegrityStatus === "verified" ? "검증됨" : "검증 필요"}</dd></div>
+                <div><dt>증거 봉인</dt><dd>{run.deploymentProposal.evidence.artifactEvidenceCommitment?.slice(0, 12) ?? "없음"}</dd></div>
+              </dl>
+              <div className="deployment-required-checks">
+                {run.deploymentProposal.requiredChecks.map((check) => (
+                  <span className={check.status} key={check.id}>
+                    {check.status === "verified" ? <CheckCircle2 size={13} /> : <CircleDashed size={13} />}
+                    {deploymentCheckLabel(check.id)} · {deploymentCheckStatusLabel(check)}
+                  </span>
+                ))}
+              </div>
+              <details className="deployment-evidence-contract">
+                <summary>검증 가능한 증거 파일 형식</summary>
+                <div>
+                  <p><code>ops/rollback-plan.json</code> · owner, triggers[], steps[], verification[]</p>
+                  <p><code>ops/pre-deploy-health.json</code> · status=passed, checkedAt, checks[] 전부 passed</p>
+                  <p><code>ops/post-deploy-health.json</code> · 실제 배포 뒤 같은 health 계약으로 생성</p>
+                  <small>모두 schemaVersion 1의 strict JSON이어야 합니다. Markdown이나 이름만 맞는 파일은 승인 근거가 아닙니다.</small>
+                </div>
+              </details>
+              {run.deploymentProposal.readiness.blockers.length > 0 && (
+                <ul className="deployment-blockers">
+                  {run.deploymentProposal.readiness.blockers.map((blocker) => (
+                    <li key={blocker}>{deploymentProposalBlockerLabel(blocker)}</li>
+                  ))}
+                </ul>
+              )}
+              <small>
+                {run.deploymentProposal.source.agent ?? "Deployment Readiness Agent"}
+                {run.deploymentProposal.source.provider
+                  ? ` · ${run.deploymentProposal.source.provider}/${run.deploymentProposal.source.model ?? "model"}`
+                  : ""}
+              </small>
+            </div>
+          </section>
+        )}
+
+        {run.deploymentProposal && (
+          <section className="review-section" aria-labelledby="review-deployment-health">
+            <header>
+              <span id="review-deployment-health">
+                <ShieldCheck size={14} /> Trusted Health Runner
+              </span>
+              <b>R2 · 매번 승인</b>
+            </header>
+            <div className="deployment-health-controls">
+              <p>
+                서버가 Ari 배포 commit과 loopback Web·Agent Host 상태를 직접 확인합니다.
+                경로와 원문 응답은 브라우저에 공개하지 않습니다.
+              </p>
+              <div className="deployment-health-actions">
+                <button
+                  type="button"
+                  disabled={!complete || deploymentHealthBusy}
+                  onClick={() => onPrepareDeploymentHealth("pre-deploy")}
+                >
+                  배포 전 검사 준비
+                </button>
+                <button
+                  type="button"
+                  disabled={!complete || deploymentHealthBusy}
+                  onClick={() => onPrepareDeploymentHealth("post-deploy")}
+                >
+                  배포 후 검사 준비
+                </button>
+              </div>
+              {deploymentHealthApproval && (
+                <div className="deployment-health-approval" role="group" aria-label="Exact R2 health 승인">
+                  <strong>
+                    {deploymentHealthApproval.phase === "pre-deploy"
+                      ? "배포 전 검사"
+                      : "배포 후 검사"} 승인 대기
+                  </strong>
+                  <dl>
+                    <div><dt>Commit</dt><dd><code title={deploymentHealthApproval.expectedCommitSha}>{deploymentHealthApproval.expectedCommitSha.slice(0, 12)}</code></dd></div>
+                    <div><dt>Payload</dt><dd><code title={deploymentHealthApproval.approval.payloadHash}>{deploymentHealthApproval.approval.payloadHash.slice(0, 12)}</code></dd></div>
+                  </dl>
+                  <button
+                    className="primary"
+                    type="button"
+                    disabled={deploymentHealthBusy}
+                    onClick={onExecuteDeploymentHealth}
+                  >
+                    <ShieldCheck size={14} /> 승인 후 실행
+                  </button>
+                </div>
+              )}
+              {deploymentHealthError && (
+                <p className="error" role="alert">{deploymentHealthError}</p>
+              )}
+              <div className="deployment-health-history">
+                {deploymentHealth?.history?.executions.map((execution) => (
+                  <article key={execution.invocationId}>
+                    <div>
+                      <strong>
+                        {execution.phase === "pre-deploy"
+                          ? "배포 전"
+                          : execution.phase === "post-deploy"
+                            ? "배포 후"
+                            : "Health 검사"}
+                      </strong>
+                      <b className={`attempt-state ${execution.status ?? execution.state}`}>
+                        {execution.status === "passed"
+                          ? "통과"
+                          : execution.status === "invalid"
+                            ? "증거 오류"
+                            : reviewStatusLabel(execution.status ?? execution.state)}
+                      </b>
+                    </div>
+                    <p>
+                      {execution.commitSha
+                        ? `commit ${execution.commitSha.slice(0, 12)}`
+                        : "결과 attestation 대기"}
+                      {execution.bundleId ? ` · ${execution.bundleId}` : ""}
+                    </p>
+                    {execution.commitment && (
+                      <code title={execution.commitment}>
+                        attestation {execution.commitment.slice(0, 12)}
+                      </code>
+                    )}
+                  </article>
+                ))}
+                {deploymentHealth?.status === "loading" && (
+                  <div className="review-inline-empty" role="status">Health 이력을 불러오는 중입니다.</div>
+                )}
+                {deploymentHealth?.status === "unavailable" && (
+                  <div className="review-inline-empty error" role="status">Health 이력을 불러올 수 없습니다.</div>
+                )}
+                {deploymentHealth?.status === "ready" &&
+                  deploymentHealth.history?.executions.length === 0 && (
+                    <div className="review-inline-empty">이 Run의 health 실행 이력이 없습니다.</div>
+                  )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {run.deploymentProposal && (
+          <section className="review-section" aria-labelledby="review-forge-history">
+            <header>
+              <span id="review-forge-history">
+                <GitPullRequest size={14} /> Forge 승인 이력
+              </span>
+              <b>{run.forgeHistory?.actions.length ?? 0}</b>
+            </header>
+            <div className="deployment-forge-history">
+              {run.forgeHistory?.actions.map((action) => (
+                <article key={action.actionId}>
+                  <div>
+                    <strong>{forgeActionLabel(action.actionKind)}</strong>
+                    <b className={`attempt-state ${action.state}`}>
+                      {reviewStatusLabel(action.state)}
+                    </b>
+                  </div>
+                  <p>
+                    {action.forge.displayName} · {action.riskLevel} · rev {action.version}
+                    <time dateTime={action.createdAt}>{formatTimestamp(action.createdAt)}</time>
+                  </p>
+                  <dl>
+                    <div>
+                      <dt>승인 payload</dt>
+                      <dd><code title={action.approval.payloadHash}>{action.approval.payloadHash.slice(0, 12)}</code></dd>
+                    </div>
+                    <div>
+                      <dt>외부 receipt</dt>
+                      <dd>
+                        {action.receipt
+                          ? <code title={action.receipt.hash}>{action.receipt.hash.slice(0, 12)}</code>
+                          : "미생성"}
+                      </dd>
+                    </div>
+                  </dl>
+                  {action.receipt?.externalObjectId && (
+                    <small>외부 객체 {action.receipt.externalObjectId}</small>
+                  )}
+                  {action.failureCode && <small className="error">실패 코드 {action.failureCode}</small>}
+                </article>
+              ))}
+              {run.forgeHistory?.status === "loading" && (
+                <div className="review-inline-empty" role="status">승인 이력을 불러오는 중입니다.</div>
+              )}
+              {run.forgeHistory?.status === "unavailable" && (
+                <div className="review-inline-empty error" role="status">Host 승인 이력을 불러올 수 없습니다.</div>
+              )}
+              {run.forgeHistory?.status === "ready" && run.forgeHistory.actions.length === 0 && (
+                <div className="review-inline-empty">이 Run에서 실행된 Forge 승인이 없습니다.</div>
+              )}
+              {!run.forgeHistory && (
+                <div className="review-inline-empty">승인 이력을 준비하고 있습니다.</div>
+              )}
+            </div>
+          </section>
+        )}
 
         <section className="review-section" aria-labelledby="review-verification">
           <header>
@@ -324,6 +585,63 @@ function verificationLabel(status?: string) {
       skipped: "생략",
     }[status ?? ""] ?? "대기"
   );
+}
+
+function deploymentCheckLabel(id: string) {
+  return ({
+    "rollback-plan": "Rollback 계획",
+    "pre-deploy-health": "배포 전 Health check",
+    "post-deploy-health": "배포 후 Health check",
+    "exact-payload-approval": "Exact payload 승인",
+  } as Record<string, string>)[id] ?? id;
+}
+
+function deploymentCheckStatusLabel(
+  check: DeploymentProposal["requiredChecks"][number],
+) {
+  if (check.status === "verified") return `검증 근거 ${check.evidenceCount}`;
+  if (check.status === "unverified") return "형식 또는 무결성 검증 필요";
+  if (check.status === "missing") {
+    return check.id === "post-deploy-health" ? "배포 후 확인" : "근거 필요";
+  }
+  return "사용자 승인 필요";
+}
+
+function forgeActionLabel(kind: DeploymentForgeHistoryAction["actionKind"]) {
+  return ({
+    push: "Branch push",
+    "draft-change-request": "Draft PR/MR",
+    comment: "Comment",
+    "pipeline-trigger": "Pipeline 실행",
+    "pipeline-retry": "Pipeline 재시도",
+    merge: "Merge",
+    deploy: "Deploy",
+    delete: "Delete",
+  } as Record<DeploymentForgeHistoryAction["actionKind"], string>)[kind];
+}
+
+function formatTimestamp(value: string) {
+  return new Intl.DateTimeFormat("ko-KR", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+
+export function deploymentProposalBlockerLabel(id: string) {
+  return ({
+    deployer_task_unavailable: "Deployment Readiness task가 없습니다.",
+    deployer_task_not_completed: "Deployment Readiness task가 완료되지 않았습니다.",
+    current_run_not_completed: "현재 Work가 완료되지 않았습니다.",
+    current_run_not_verified: "현재 Work 품질 검증이 통과되지 않았습니다.",
+    current_run_artifact_unavailable: "현재 Work에 검증된 파일 산출물이 없습니다.",
+    project_not_active: "프로젝트가 활성 상태가 아닙니다.",
+    workspace_not_ready: "사용 가능한 프로젝트 workspace가 없습니다.",
+    forge_connection_not_ready: "사용 가능한 Forge 연결이 없습니다.",
+    completed_work_unavailable: "검증 완료된 Work 증거가 없습니다.",
+    deployment_evidence_incomplete: "R2 Forge 검토에는 구조 검증된 rollback 및 배포 전 Health 증거가 필요합니다.",
+  } as Record<string, string>)[id] ?? id;
 }
 
 function shortId(value: string) {

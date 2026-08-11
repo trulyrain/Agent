@@ -561,8 +561,7 @@ export function AssistantSchedulesPanel({
   );
   const displayedDetail = detail ?? selectedSummary;
   const creatableProjects = projects.filter((project) =>
-    project.status === "active" &&
-    (project.sensitivity ?? "internal") === "internal"
+    project.status === "active"
   );
 
   return (
@@ -1165,6 +1164,9 @@ function ScheduleCompositionSummary({
         <div className="schedule-composition-meta">
           <span>고정 시각 {formatDateTime(summary.capturedAt, locale ?? "ko-KR", timeZone)}</span>
           <span>라우팅 {routingPolicyLabel(summary.routingPolicy)}</span>
+          {summary.sensitivity && (
+            <span>민감도 {sensitivityLabel(summary.sensitivity)}</span>
+          )}
         </div>
         <ol className="schedule-composition-list">
           {[...summary.assignments]
@@ -1277,6 +1279,12 @@ const scheduleRoutingPolicyLabels: Record<string, string> = {
 
 function routingPolicyLabel(value: string) {
   return scheduleRoutingPolicyLabels[value] ?? value;
+}
+
+function sensitivityLabel(value: "public" | "internal" | "confidential") {
+  if (value === "public") return "공개";
+  if (value === "confidential") return "기밀";
+  return "내부";
 }
 
 function ScheduleStateIcon({

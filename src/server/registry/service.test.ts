@@ -337,6 +337,88 @@ describe("RegistryService", () => {
       .toHaveLength(2);
   });
 
+  it("preserves an Antigravity Agent binding when a legacy display model becomes a canonical CLI id", async () => {
+    const { store, service } = await fixture();
+    const runtimeId = "runtime:user:antigravity-alias";
+    const legacyId = "Gemini 3.5 Flash (High)";
+    const model = (await service.syncConnectionModels({
+      ownerType: "runtime",
+      ownerId: runtimeId,
+      discoveredModels: [{
+        modelId: legacyId,
+        displayName: legacyId,
+        reasoningEfforts: [],
+        capabilities: ["chat", "tools"],
+        reasoningSource: "provider-default",
+      }],
+      selectedModelIds: [legacyId],
+      manualModelIds: [],
+      enabled: true,
+      runtimeCommit: {
+        createIfMissing: true,
+        displayName: "Antigravity",
+        kind: "antigravity-cli",
+        maxSensitivity: "internal",
+      },
+    }).then(() => store.registrySnapshot())).modelProfiles.find((item) => item.runtimeProfileId === runtimeId)!;
+    await service.createAgent({
+      displayName: "Research Agent",
+      roles: ["researcher"],
+      enabled: true,
+      selectionMode: "manual",
+      allowedRuntimeIds: [runtimeId],
+      allowedModelIds: [model.id],
+      requiredCapabilities: ["chat", "tools"],
+      fallbackPolicy: "none",
+      defaultReasoning: "auto",
+      toolAllowlist: ["web-search"],
+      permissionPolicyId: "policy:default:ask",
+      workspaceAccess: "read",
+      concurrency: 1,
+      timeoutMs: 60_000,
+      retryLimit: 0,
+    });
+
+    await service.syncConnectionModels({
+      ownerType: "runtime",
+      ownerId: runtimeId,
+      discoveredModels: [
+        {
+          modelId: "gemini-3.5-flash-high",
+          displayName: "Gemini 3.5 Flash High",
+          reasoningEfforts: [],
+          capabilities: ["chat", "tools"],
+          reasoningSource: "provider-default",
+        },
+        {
+          modelId: "gemini-3.6-flash-high",
+          displayName: "Gemini 3.6 Flash High",
+          reasoningEfforts: [],
+          capabilities: ["chat", "tools"],
+          reasoningSource: "provider-default",
+        },
+      ],
+      selectedModelIds: ["gemini-3.5-flash-high", "gemini-3.6-flash-high"],
+      manualModelIds: [],
+      enabled: true,
+    });
+
+    const snapshot = await store.registrySnapshot();
+    expect(snapshot.modelProfiles.find((item) => item.id === model.id)).toMatchObject({
+      modelId: "gemini-3.5-flash-high",
+      availability: "verified",
+      enabled: true,
+    });
+    expect(snapshot.modelProfiles).toContainEqual(expect.objectContaining({
+      runtimeProfileId: runtimeId,
+      modelId: "gemini-3.6-flash-high",
+      availability: "verified",
+      enabled: true,
+    }));
+    expect(snapshot.agentDefinitions.find((item) => item.isCurrent && item.displayName === "Research Agent" && item.managedBy === "user")
+      ?.modelSelector.allowedModelIds).toContain(model.id);
+  });
+
   it("migrates legacy user and environment sensitivity once and keeps the result after restart", async () => {
     const { directory, store, service } = await fixture();
     const provider = await service.createProvider({
@@ -550,7 +632,7 @@ describe("RegistryService", () => {
       outputProtocol: "jsonl",
     });
     expect(runtime).toMatchObject({
-      supportedRoles: ["main", "planner", "researcher", "coder", "analyst", "verifier", "synthesizer"],
+      supportedRoles: ["main", "planner", "researcher", "coder", "tester", "architect", "usage-monitor", "deployer", "analyst", "verifier", "synthesizer"],
       capabilities: ["chat", "json", "tools", "workspace-read"],
       workspaceMode: "scoped-folder",
       inputProtocol: "argv",

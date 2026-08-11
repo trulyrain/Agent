@@ -62,6 +62,14 @@ export interface RecordScheduledNotificationInput {
     | "before-claim-complete";
 }
 
+export interface RecordApprovalRequiredNotificationInput {
+  nowMs: number;
+  projectId: string;
+  threadId: string;
+  runId: string;
+  planRevision: number;
+}
+
 export class AssistantNotificationJournal {
   constructor(private readonly database: AgentHostDatabase) {}
 
@@ -280,6 +288,107 @@ export class AssistantNotificationJournal {
         attemptCount: input.executionAttemptCount,
       },
       ...(input.failPoint ? { failPoint: input.failPoint } : {}),
+    });
+    return {
+      notification: this.get(notificationId)!,
+      replayed: result.transition.replayed,
+    };
+  }
+
+  recordApprovalRequired(input: RecordApprovalRequiredNotificationInput) {
+    const timestamp = new Date(input.nowMs).toISOString();
+    const notificationId = workApprovalNotificationId(
+      input.runId,
+      input.planRevision,
+    );
+    const source = {
+      sourceKind: "work-run" as const,
+      runRef: opaqueReference(input.runId),
+      planRevision: input.planRevision,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      runId: input.runId,
+    };
+    const existing = this.get(notificationId);
+    if (existing) {
+      const expectedSource = canonicalJson(source);
+      if (
+        existing.kind !== "approval-required" ||
+        existing.outcomeCode !== "approval-required" ||
+        canonicalJson(existing.source) !== expectedSource
+      ) {
+        throw new AgentHostIntegrityError(
+          "An approval notification does not match its Work source.",
+        );
+      }
+      return { notification: existing, replayed: true };
+    }
+
+    const policy = this.getPolicy();
+    const channels = enabledChannels(policy);
+    const availableAt = assistantNotificationDeliveryAvailableAt(
+      policy,
+      timestamp,
+    );
+    const notification = assistantNotificationSchema.parse({
+      schemaVersion: 1,
+      notificationId,
+      version: 1,
+      source,
+      kind: "approval-required",
+      outcomeCode: "approval-required",
+      state: "unread",
+      deliveries: {
+        browser: policy.channels.browser
+          ? { state: "pending", availableAt }
+          : { state: "disabled" },
+        desktop: policy.channels.desktop
+          ? { state: "pending", availableAt }
+          : { state: "disabled" },
+      },
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    const deliveries = channels.map((channel) =>
+      assistantNotificationDeliveryJobSchema.parse({
+        schemaVersion: 1,
+        notificationId,
+        source,
+        kind: "approval-required",
+        outcomeCode: "approval-required",
+        channel,
+        availableAt,
+        createdAt: timestamp,
+      }));
+    const result = this.database.transitionStateWithQueueJobs({
+      transition: {
+        aggregateType: NOTIFICATION_TYPE,
+        aggregateId: notificationId,
+        expectedVersion: 0,
+        nextState: notification.state,
+        statePayload: notification,
+        eventType: "assistant.notification.approval-required",
+        eventPayload: {
+          kind: "approval-required",
+          outcomeCode: "approval-required",
+          projectId: source.projectId,
+          threadId: source.threadId,
+          runId: source.runId,
+          planRevision: source.planRevision,
+          channels,
+          deliveryAvailableAt: availableAt,
+        },
+        idempotencyKey:
+          `assistant-notification:approval:${sha256(notificationId).slice(0, 32)}`,
+        commandPayload: { action: "record-approval-required", notification },
+      },
+      queueJobs: deliveries.map((delivery) => ({
+        jobId: notificationDeliveryJobId(notificationId, delivery.channel),
+        jobType: notificationDeliveryJobType(delivery.channel),
+        payload: delivery,
+        recoveryPolicy: "retry" as const,
+        availableAtMs: Date.parse(delivery.availableAt),
+      })),
     });
     return {
       notification: this.get(notificationId)!,
@@ -516,6 +625,15 @@ export function scheduledNotificationId(
   runId: string,
 ): string {
   return `assistant-notification:${sha256(`${executionJobId}\0${runId}`)}`;
+}
+
+export function workApprovalNotificationId(
+  runId: string,
+  planRevision: number,
+): string {
+  return `assistant-notification:work-approval:${sha256(
+    `${runId}\0${planRevision}`,
+  )}`;
 }
 
 export function notificationDeliveryJobId(

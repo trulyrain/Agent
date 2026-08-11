@@ -14,6 +14,7 @@ describe("AC-09 configured managed MCP stdio adapter", () => {
     const catalog = fixtureCatalog();
     const loadCatalog = vi.fn(() => catalog);
     const probeBroker = vi.fn(async () => ({ brokerProcessId: 1 }) as never);
+    const resolveRealPath = vi.fn(async (candidate) => candidate.toString());
     const adapter = await createConfiguredManagedMcpStdioAdapter({
       platform: "win32",
       environment: {
@@ -22,12 +23,13 @@ describe("AC-09 configured managed MCP stdio adapter", () => {
         ARI_MANAGED_MCP_COMMAND_CATALOG_PATH: "C:\\Program Files\\Ari Runtime Broker\\tool-catalogs\\catalog.json",
         ARI_MANAGED_MCP_COMMAND_CATALOG_SHA256: "a".repeat(64),
         ARI_WORKSPACE_ROOT: "E:\\Ari\\workspaces",
+        ARI_DEPLOYMENT_HEALTH_WORKSPACE_ROOT: "E:\\Ari\\deployment",
         ProgramFiles: "C:\\Program Files",
       },
       loadCatalog,
       verifyBundles: vi.fn(),
       probeBroker,
-      resolveRealPath: vi.fn(async (candidate) => candidate.toString()),
+      resolveRealPath,
       transport: { open: async () => { throw new Error("not used"); } },
     });
     expect(adapter).toBeDefined();
@@ -37,6 +39,8 @@ describe("AC-09 configured managed MCP stdio adapter", () => {
       allowedRoot: "C:\\Program Files\\Ari Runtime Broker\\tool-catalogs",
     });
     expect(probeBroker).toHaveBeenCalledOnce();
+    expect(resolveRealPath).toHaveBeenCalledWith("E:\\Ari\\workspaces");
+    expect(resolveRealPath).toHaveBeenCalledWith("E:\\Ari\\deployment");
   });
 
   it("fails closed when an enabled configuration is incomplete", async () => {

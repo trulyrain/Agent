@@ -62,6 +62,10 @@ const specialistRoles: Array<{
 }> = [
   { id: "researcher", label: "Research", description: "공식 출처 조사와 근거 정리" },
   { id: "coder", label: "Coder", description: "승인된 workspace의 구현 작업" },
+  { id: "tester", label: "Test", description: "테스트 계획과 제공된 실행 증거 검증" },
+  { id: "architect", label: "Architecture", description: "구조·경계·확장성과 운영 위험 검토" },
+  { id: "usage-monitor", label: "Usage", description: "프로젝트 모델 사용량과 측정 불가 항목 분석" },
+  { id: "deployer", label: "Deployment readiness", description: "배포 조건·health check·rollback 증거 검토" },
   { id: "analyst", label: "Analyst", description: "자료 분석과 결과 구조화" },
 ];
 const SCHEDULE_PREVIEW_TIMEOUT_MS = 15_000;
@@ -88,8 +92,7 @@ export function AssistantScheduleEditorDialog({
   onClose: () => void;
 }) {
   const creatableProjects = projects.filter((project) =>
-    project.status === "active" &&
-    (project.sensitivity ?? "internal") === "internal"
+    project.status === "active"
   );
   const [initialDraft] = useState<AssistantScheduleDraft>(() =>
     createAssistantScheduleDraft({

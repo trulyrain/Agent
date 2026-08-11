@@ -1881,7 +1881,9 @@ describe("AC-10A assistant schedule journal", () => {
       const raw = new RawDatabase(fixture.databasePath);
       corruption.apply(raw, fixture);
       raw.close();
-      const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+      const restartedDatabase = new AgentHostDatabase(fixture.databasePath, {
+        testTargetSchemaVersion: 10,
+      });
       const restarted = new AssistantScheduleJournal(restartedDatabase);
       expect(() => restarted.historyPage({
         scheduleId: fixture.scheduleId,
@@ -2066,7 +2068,9 @@ describe("AC-10A assistant schedule journal", () => {
     ).run(fixture.scheduleId, fixture.updateVersion);
     raw.close();
 
-    const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+    const restartedDatabase = new AgentHostDatabase(fixture.databasePath, {
+      testTargetSchemaVersion: 10,
+    });
     try {
       const restarted = new AssistantScheduleJournal(restartedDatabase);
       expect(() => restarted.historyPage({
@@ -2096,7 +2100,9 @@ describe("AC-10A assistant schedule journal", () => {
     );
     raw.close();
 
-    const restartedDatabase = new AgentHostDatabase(fixture.databasePath);
+    const restartedDatabase = new AgentHostDatabase(fixture.databasePath, {
+      testTargetSchemaVersion: 10,
+    });
     try {
       const restarted = new AssistantScheduleJournal(restartedDatabase);
       expect(() => restarted.historyPage({

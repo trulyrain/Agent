@@ -27,7 +27,10 @@ import type {
   RegistryCollections,
   RuntimeProfile,
 } from "@/core/registry";
-import type { AssistantScheduleComposition } from "@/agent-host/schedules/assistant-schedule-protocol";
+import {
+  assistantScheduleSensitivity,
+  type AssistantScheduleComposition,
+} from "@/agent-host/schedules/assistant-schedule-protocol";
 import {
   assistantSchedulePolicySnapshotMatches,
 } from "@/agent-host/schedules/assistant-schedule-policy";
@@ -73,6 +76,15 @@ import {
   type OrchestratorOptions,
   WORK_EXECUTION_INTERRUPTED_ABORT_REASON,
 } from "./orchestrator";
+import {
+  createUsageMonitoringSnapshot,
+  projectUsageEntries,
+} from "./usage-monitoring";
+import { createDeploymentReadinessSnapshot } from "./deployment-readiness";
+import {
+  createDeploymentProposal,
+  type DeploymentProposal,
+} from "./deployment-proposal";
 import { createProviderGateway, type ProviderGateway } from "./providers";
 import { createRegistryHttpProviders } from "./providers/registry-factory";
 import { secretStore, type SecretStore } from "./secrets/store";
@@ -97,6 +109,7 @@ import { createAgentPackageBundleStore } from "./agent-studio/bundle-store";
 export interface EnrichedRun extends WorkRun {
   tasks: RunTask[];
   events: RunEvent[];
+  deploymentProposal?: DeploymentProposal;
 }
 
 interface ActiveChatResponse {
@@ -293,8 +306,34 @@ export class AriRuntime {
           selection.agentDefinitionId,
           selection.agentDefinitionRevision,
         )),
+      loadUsageMonitoringSnapshot: async (projectId) => {
+        const data = await this.store.snapshot();
+        return createUsageMonitoringSnapshot(
+          summarizeUsage(projectUsageEntries(data, projectId)),
+          new Date().toISOString(),
+        );
+      },
+      loadDeploymentReadinessSnapshot: async (projectId) => {
+        const data = await this.store.snapshot();
+        return createDeploymentReadinessSnapshot(
+          data,
+          projectId,
+          new Date().toISOString(),
+        );
+      },
       finalizeScheduledWorkProjection: (input) =>
         this.store.finalizeScheduledWorkProjection(input),
+      ...(configuredHost
+        ? {
+            recordApprovalRequiredNotification: (run: WorkRun) =>
+              configuredHost.recordApprovalRequiredNotification({
+                operationId: randomUUID(),
+                projectId: run.projectId,
+                threadId: run.threadId,
+                runId: run.id,
+              }).then(() => undefined),
+          }
+        : {}),
       durableWorkCoordinator,
     });
     if (configuredHost && durableWorkCoordinator?.validatePrecomposedRun) {
@@ -609,6 +648,46 @@ export class AriRuntime {
     return this.resolveAgentModelSelectionInternal(role, context);
   }
 
+  /**
+   * Resolves an explicitly configured, single-role user Agent without letting
+   * a broad system fallback (for example Ari Main's planner role) impersonate
+   * that specialist. Callers may safely fall back to their existing Agent when
+   * no dedicated user definition is configured.
+   */
+  async resolveDedicatedAgentModelSelection(
+    role: Role,
+    context: DispatchSelectionContext = {},
+  ): Promise<ResolvedAgentModelSelection | undefined> {
+    const registry = await this.store.registrySnapshot();
+    const agent = registry.agentDefinitions
+      .filter((item) =>
+        item.managedBy === "user" &&
+        item.enabled &&
+        !item.userDisabled &&
+        item.isCurrent &&
+        item.roles.length === 1 &&
+        item.roles[0] === role)
+      .sort((left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt) ||
+        right.revision - left.revision ||
+        left.id.localeCompare(right.id))[0];
+    if (!agent) return undefined;
+    const selection = await this.resolveAgentModelSelectionInternal(
+      role,
+      context,
+      undefined,
+      undefined,
+      undefined,
+      { id: agent.id, revision: agent.revision },
+    );
+    if (!selection) {
+      throw new StoreConflictError(
+        `The configured dedicated '${role}' Agent has no eligible model or Runtime.`,
+      );
+    }
+    return selection;
+  }
+
   async resolveAgentForModelSelection(
     role: Role,
     selection: {
@@ -715,6 +794,7 @@ export class AriRuntime {
     },
     candidatePackageDigest?: string,
     frozenBinding?: ScheduledAgentBinding,
+    exactAgent?: { id: string; revision: number },
   ): Promise<ResolvedAgentModelSelection | undefined> {
     const [registry, catalog, project] = await Promise.all([
       this.store.registrySnapshot(),
@@ -728,7 +808,10 @@ export class AriRuntime {
     );
     const candidatesByRole = registry.agentDefinitions
       .filter((item) =>
-        item.roles.includes(role) &&
+        item.roles.some((candidateRole) => candidateRole === role) &&
+        (!exactAgent || (
+          item.id === exactAgent.id && item.revision === exactAgent.revision
+        )) &&
         (!frozenBinding || (
           item.id === frozenBinding.agentDefinitionId &&
           item.revision === frozenBinding.agentDefinitionRevision &&
@@ -1218,12 +1301,38 @@ export class AriRuntime {
 
   async enrichedRuns(runs?: readonly WorkRun[]): Promise<EnrichedRun[]> {
     const source = runs ? [...runs] : await this.store.listRuns();
+    const data = await this.store.snapshot();
+    const capturedAt = new Date().toISOString();
+    const readinessByProject = new Map<string, ReturnType<
+      typeof createDeploymentReadinessSnapshot
+    >>();
     return Promise.all(
-      source.map(async (run) => ({
-        ...run,
-        tasks: await this.store.listRunTasks(run.id),
-        events: await this.store.listRunEvents(run.id),
-      })),
+      source.map(async (run) => {
+        const [tasks, events] = await Promise.all([
+          this.store.listRunTasks(run.id),
+          this.store.listRunEvents(run.id),
+        ]);
+        if (!readinessByProject.has(run.projectId)) {
+          readinessByProject.set(
+            run.projectId,
+            createDeploymentReadinessSnapshot(
+              data,
+              run.projectId,
+              capturedAt,
+            ),
+          );
+        }
+        const readiness = readinessByProject.get(run.projectId);
+        const deploymentProposal = readiness
+          ? createDeploymentProposal(readiness, run, tasks)
+          : undefined;
+        return {
+          ...run,
+          tasks,
+          events,
+          ...(deploymentProposal ? { deploymentProposal } : {}),
+        };
+      }),
     );
   }
 
@@ -1522,6 +1631,12 @@ export class AriRuntime {
         "The revision cannot freeze an eligible Main Agent model.",
       );
     }
+    const plannerAgentSelection =
+      await this.resolveDedicatedAgentModelSelection("planner", {
+        mode: "work",
+        sensitivity: current.sensitivity,
+        projectId: current.projectId,
+      });
     const result = await this.orchestrator.planWork({
       projectId: current.projectId,
       threadId: current.threadId,
@@ -1536,6 +1651,7 @@ export class AriRuntime {
       agentDefinitionRevision: mainAgentSelection.agentDefinitionRevision,
       agentDisplayName: mainAgentSelection.agentDisplayName,
       mainAgentSelection,
+      plannerAgentSelection,
       parentRunId: current.id,
       revisionNumber,
       revisionFeedback: feedback,
@@ -1697,6 +1813,16 @@ export class AriRuntime {
       await coordinator.failRun(
         execution.runId,
         new Error("Scheduled Work project or thread is unavailable."),
+      );
+      return;
+    }
+    const scheduledSensitivity = assistantScheduleSensitivity(
+      execution.composition,
+    );
+    if (project.sensitivity !== scheduledSensitivity) {
+      await coordinator.failRun(
+        execution.runId,
+        new Error("Scheduled Work project sensitivity changed after capture."),
       );
       return;
     }
@@ -2535,6 +2661,10 @@ function workRuntimeSelection(input: {
   }
   try {
     const policy = createReadOnlyWorkRuntimePolicy(input.agent);
+    const resolvedReasoning = resolveAutomaticRuntimeReasoning(
+      input.reasoningEffort,
+      input.modelProfile.reasoningEfforts,
+    );
     return {
       runtimeKind: "codex-cli",
       runtimeProfileId: runtime.id,
@@ -2551,7 +2681,7 @@ function workRuntimeSelection(input: {
       requestedModel: input.modelId,
       resolvedModel: input.modelId,
       requestedReasoning: input.reasoningEffort,
-      resolvedReasoning: input.reasoningEffort,
+      resolvedReasoning,
       toolGrant: [...policy.snapshot.toolAllowlist],
       ...(sourceRepositoryWorkspace
         ? {
@@ -2571,6 +2701,17 @@ function workRuntimeSelection(input: {
   }
 }
 
+function resolveAutomaticRuntimeReasoning(
+  requested: ReasoningEffort,
+  supported: readonly ReasoningEffort[],
+): ReasoningEffort {
+  if (requested !== "auto") return requested;
+  for (const effort of ["medium", "low", "minimal", "high", "xhigh", "max", "ultra"] as const) {
+    if (supported.includes(effort)) return effort;
+  }
+  return "auto";
+}
+
 function isUsageTokenCount(value: number | undefined): value is number {
   return (
     typeof value === "number" &&
@@ -2582,13 +2723,17 @@ function isUsageTokenCount(value: number | undefined): value is number {
 
 function isRuntimeRole(value: string): value is Role {
   return value === "main" || value === "planner" || value === "researcher" ||
-    value === "coder" || value === "analyst" || value === "verifier" ||
+    value === "coder" || value === "tester" || value === "architect" ||
+    value === "usage-monitor" || value === "deployer" ||
+    value === "analyst" || value === "verifier" ||
     value === "synthesizer";
 }
 
 function scheduledExecutionRole(value: string): Role | undefined {
   return value === "main" || value === "researcher" || value === "coder" ||
-      value === "analyst" || value === "verifier"
+      value === "tester" || value === "architect" ||
+      value === "usage-monitor" || value === "deployer" || value === "analyst" ||
+      value === "verifier"
     ? value
     : undefined;
 }
@@ -2777,6 +2922,10 @@ function isUsageAgentRole(value: unknown): value is Role {
     value === "planner" ||
     value === "researcher" ||
     value === "coder" ||
+    value === "tester" ||
+    value === "architect" ||
+    value === "usage-monitor" ||
+    value === "deployer" ||
     value === "analyst" ||
     value === "verifier" ||
     value === "synthesizer"

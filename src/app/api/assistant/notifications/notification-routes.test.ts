@@ -12,12 +12,16 @@ const host = vi.hoisted(() => ({
   deferAssistantNotificationDelivery: vi.fn(),
 }));
 const runtime = vi.hoisted(() => ({ initialize: vi.fn() }));
+const capability = vi.hoisted(() => ({ desktop: vi.fn() }));
 
 vi.mock("@/server/agent-host/client", () => ({
   requireAgentHostClient: () => host,
 }));
 vi.mock("@/server/runtime", () => ({
   ariRuntime: { initialize: runtime.initialize },
+}));
+vi.mock("@/server/assistant-notifications/desktop-consumer-status", () => ({
+  resolveAssistantDesktopNotificationCapability: capability.desktop,
 }));
 
 import { GET as listNotifications } from "./route";
@@ -34,6 +38,7 @@ import { POST as browserDelivery } from "./deliveries/browser/route";
 describe("AC-10F assistant notification same-origin routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    capability.desktop.mockResolvedValue("unavailable");
     host.listAssistantNotifications.mockResolvedValue({
       notifications: [notification()],
     });
@@ -97,7 +102,7 @@ describe("AC-10F assistant notification same-origin routes", () => {
         operationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         requestedAt: "2026-08-05T00:30:00.000Z",
         expectedVersion: 1,
-        channels: { browser: true },
+        channels: { browser: true, desktop: false },
         quietHours: policy().quietHours,
       },
     ));
@@ -124,9 +129,30 @@ describe("AC-10F assistant notification same-origin routes", () => {
         quietHours: policy().quietHours,
       },
     ));
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(409);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(host.updateAssistantNotificationPolicy).not.toHaveBeenCalled();
+  });
+
+  it("persists the desktop channel only while the user-session consumer is live", async () => {
+    capability.desktop.mockResolvedValue("user-session");
+    const response = await updatePolicy(request(
+      "/api/assistant/notifications/policy",
+      "PATCH",
+      {
+        operationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        requestedAt: "2026-08-05T00:31:00.000Z",
+        expectedVersion: 1,
+        channels: { browser: false, desktop: true },
+        quietHours: policy().quietHours,
+      },
+    ));
+    expect(response.status).toBe(200);
+    expect(host.updateAssistantNotificationPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channels: { browser: false, desktop: true },
+      }),
+    );
   });
 
   it("returns the authoritative current policy after a replay", async () => {
@@ -148,7 +174,7 @@ describe("AC-10F assistant notification same-origin routes", () => {
         operationId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
         requestedAt: "2026-08-05T00:30:00.000Z",
         expectedVersion: 1,
-        channels: { browser: true },
+        channels: { browser: true, desktop: false },
         quietHours: policy().quietHours,
       },
     ));
@@ -202,9 +228,16 @@ describe("AC-10F assistant notification same-origin routes", () => {
     await browserDelivery(request(
       "/api/assistant/notifications/deliveries/browser",
       "POST",
-      { action: "ack", jobId: "assistant-notification-delivery:browser:abc", attemptCount: 1 },
+      {
+        action: "ack",
+        operationId: "11111111-1111-4111-8111-111111111111",
+        jobId: "assistant-notification-delivery:browser:abc",
+        attemptCount: 1,
+      },
     ));
     expect(host.acknowledgeAssistantNotificationDelivery).toHaveBeenCalledWith({
+      idempotencyKey:
+        "assistant-notification-delivery-ack:web:11111111-1111-4111-8111-111111111111",
       consumerId: "ari-web-notification-browser-v1",
       channel: "browser",
       jobId: "assistant-notification-delivery:browser:abc",
@@ -215,12 +248,15 @@ describe("AC-10F assistant notification same-origin routes", () => {
       "POST",
       {
         action: "defer",
+        operationId: "22222222-2222-4222-8222-222222222222",
         jobId: "assistant-notification-delivery:browser:abc",
         attemptCount: 2,
         reason: "display-failed",
       },
     ));
     expect(host.deferAssistantNotificationDelivery).toHaveBeenCalledWith({
+      idempotencyKey:
+        "assistant-notification-delivery-defer:web:22222222-2222-4222-8222-222222222222",
       consumerId: "ari-web-notification-browser-v1",
       channel: "browser",
       jobId: "assistant-notification-delivery:browser:abc",

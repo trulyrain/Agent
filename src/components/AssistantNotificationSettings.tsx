@@ -38,7 +38,7 @@ type AssistantNotificationPolicy = {
   updatedAt: string;
   capabilities: {
     browser: "page-open";
-    desktop: "unavailable";
+    desktop: "user-session" | "unavailable";
   };
 };
 
@@ -84,7 +84,7 @@ function editablePolicy(policy: AssistantNotificationPolicy): EditableNotificati
     version: policy.version,
     channels: {
       browser: policy.channels.browser,
-      desktop: false,
+      desktop: policy.channels.desktop,
     },
     quietHours: { ...policy.quietHours },
   };
@@ -92,7 +92,7 @@ function editablePolicy(policy: AssistantNotificationPolicy): EditableNotificati
 
 function fingerprint(policy: EditableNotificationPolicy) {
   return JSON.stringify({
-    channels: { browser: policy.channels.browser },
+    channels: policy.channels,
     quietHours: policy.quietHours,
   });
 }
@@ -251,7 +251,7 @@ export const AssistantNotificationSettings = forwardRef<
             operationId: operation.operationId,
             requestedAt: operation.requestedAt,
             expectedVersion: policy.version,
-            channels: { browser: policy.channels.browser },
+            channels: policy.channels,
             quietHours: policy.quietHours,
           }),
         },
@@ -304,7 +304,16 @@ export const AssistantNotificationSettings = forwardRef<
     setError(undefined);
     updatePolicy({
       ...policy,
-      channels: { browser: checked, desktop: false },
+      channels: { ...policy.channels, browser: checked },
+    });
+  }
+
+  function changeDesktopChannel(checked: boolean) {
+    if (!policy || (checked && capabilities.desktop !== "user-session")) return;
+    setError(undefined);
+    updatePolicy({
+      ...policy,
+      channels: { ...policy.channels, desktop: checked },
     });
   }
 
@@ -321,6 +330,8 @@ export const AssistantNotificationSettings = forwardRef<
         ? "확인 필요"
         : "지원되지 않음";
   const browserEnabled = Boolean(policy?.channels.browser);
+  const desktopAvailable = capabilities.desktop === "user-session";
+  const desktopEnabled = Boolean(policy?.channels.desktop);
   const validationErrors = policy
     ? notificationPolicyValidationErrors(policy)
     : { quietHours: undefined, timeZone: undefined };
@@ -338,7 +349,7 @@ export const AssistantNotificationSettings = forwardRef<
         <span className="notification-settings-mark"><BellRing aria-hidden="true" /></span>
         <div>
           <h3>업무 알림</h3>
-          <p>예약 업무의 완료·실패·승인 필요 상태를 현재 열려 있는 Ari 페이지에서 알려드립니다.</p>
+          <p>예약 업무의 완료·실패·승인 필요 상태를 브라우저 또는 Windows 사용자 세션에서 알려드립니다.</p>
         </div>
         <span className={`notification-permission ${permission === "granted" ? "ready" : ""}`} aria-live="polite">
           {permission === "granted" && <Check aria-hidden="true" />}
@@ -404,17 +415,23 @@ export const AssistantNotificationSettings = forwardRef<
                 </label>
               </div>
             </div>
-            <div className="settings-row notification-channel-row unavailable">
+            <div className={`settings-row notification-channel-row ${desktopAvailable ? "" : "unavailable"}`}>
               <div>
                 <strong>데스크톱 백그라운드 알림</strong>
-                <p id="desktop-notification-description">Native desktop consumer가 아직 구현되지 않아 사용할 수 없습니다.</p>
+                <p id="desktop-notification-description">Ari 서버가 실행되는 동안 로그인된 Windows 사용자 세션에서 알림을 표시합니다. 브라우저 페이지는 닫혀 있어도 됩니다.</p>
               </div>
               <div className="notification-channel-actions">
-                <span className="notification-capability-badge">{capabilities.desktop === "unavailable" ? "사용 불가" : "지원되지 않음"}</span>
+                <span className="notification-capability-badge">{desktopAvailable ? "소비자 실행 중" : "소비자 중지됨"}</span>
                 <label className="settings-switch">
-                  <input type="checkbox" checked={false} disabled aria-describedby="desktop-notification-description" />
+                  <input
+                    type="checkbox"
+                    checked={desktopEnabled}
+                    onChange={(event) => changeDesktopChannel(event.target.checked)}
+                    disabled={saving || (!desktopAvailable && !desktopEnabled)}
+                    aria-describedby="desktop-notification-description"
+                  />
                   <span aria-hidden="true" />
-                  <span className="sr-only">데스크톱 백그라운드 알림 (사용 불가)</span>
+                  <span className="sr-only">데스크톱 백그라운드 알림</span>
                 </label>
               </div>
             </div>
@@ -517,7 +534,7 @@ export const AssistantNotificationSettings = forwardRef<
 
           <div className="notification-settings-note">
             <MonitorSmartphone aria-hidden="true" />
-            <p><strong>현재 제공 범위</strong><span>이 설정은 loopback Agent Host에 저장됩니다. Ari가 열린 동안에만 브라우저 알림을 소비하며, 브라우저가 닫힌 상태의 Push와 native desktop 알림은 제공하지 않습니다.</span></p>
+            <p><strong>현재 제공 범위</strong><span>정책은 loopback Agent Host에 저장됩니다. 브라우저 채널은 Ari 페이지가 열린 동안, 데스크톱 채널은 Ari 서버와 사용자 세션 소비자가 실행되는 동안 동작합니다.</span></p>
             <Clock3 aria-hidden="true" />
           </div>
 

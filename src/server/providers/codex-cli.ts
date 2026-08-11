@@ -56,6 +56,10 @@ export class CodexCliProvider implements ModelProvider {
         planner: 90,
         researcher: 84,
         coder: 100,
+        tester: 96,
+        architect: 94,
+        "usage-monitor": 92,
+        deployer: 90,
         analyst: 88,
         verifier: 94,
         synthesizer: 92,
@@ -160,6 +164,11 @@ export class CodexCliProvider implements ModelProvider {
         "never",
         "--sandbox",
         "read-only",
+        // Ari owns the execution policy and supplies the complete prompt. Do
+        // not let Desktop-only plugins, MCP servers, or a user's interactive
+        // config delay or break deterministic server-side dispatch.
+        "--ignore-user-config",
+        "--ignore-rules",
         "--skip-git-repo-check",
         "-c",
         'web_search="disabled"',
@@ -202,10 +211,11 @@ export class CodexCliProvider implements ModelProvider {
       }
     }
     if (result.code !== 0) {
+      const detail = codexFailureDetail(result);
       throw new ProviderError({
         provider: this.descriptor.id,
         code: "codex_failed",
-        message: `Codex CLI exited with code ${result.code}: ${redactText(result.stderr).slice(0, 500)}`,
+        message: `Codex CLI exited with code ${result.code}: ${detail}`,
         retryable: result.code !== 2,
       });
     }
@@ -307,6 +317,29 @@ function parseCodexJsonLines(stdout: string): {
     }
   }
   return { id, text, usage };
+}
+
+function codexFailureDetail(result: ProcessResult): string {
+  const stderr = redactText(result.stderr).trim();
+  if (stderr) return stderr.slice(0, 500);
+  for (const line of result.stdout.split(/\r?\n/).reverse()) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line) as Record<string, unknown>;
+      const error = isRecord(event.error) ? event.error : undefined;
+      const message =
+        typeof error?.message === "string"
+          ? error.message
+          : typeof event.message === "string"
+            ? event.message
+            : undefined;
+      if (message) return redactText(message).trim().slice(0, 500);
+    } catch {
+      // JSONL can contain non-event diagnostics. They are intentionally not
+      // projected to the browser when the structured error is unavailable.
+    }
+  }
+  return "Codex returned no diagnostic text.";
 }
 
 function runProcess(options: {

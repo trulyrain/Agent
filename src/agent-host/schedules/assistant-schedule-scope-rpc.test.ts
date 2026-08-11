@@ -146,16 +146,149 @@ describe("AC-10G assistant Schedule scope Host RPC", () => {
       scope: { state: "archived", version: 4 },
     });
   });
+
+  it("serializes recovery across clients and fences prepare in the same DB transaction", async () => {
+    let nowMs = Date.parse(NOW);
+    const service = fixture(() => nowMs);
+    const recoveryA = "44444444-4444-4444-8444-444444444444";
+    const recoveryB = "55555555-5555-4555-8555-555555555555";
+    const beginA = {
+      idempotencyKey: "scope-recovery:begin:rpc-client-a",
+      recoveryId: recoveryA,
+    };
+    const first = await service.handle(request(
+      "assistant.schedule.scope.recovery.begin",
+      beginA,
+      beginA.idempotencyKey,
+    ));
+    expect(first).toMatchObject({ acquired: true, epoch: 1 });
+
+    // A lost begin response is safe to replay and does not extend the lease.
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.begin",
+      beginA,
+      beginA.idempotencyKey,
+    ))).resolves.toEqual(first);
+
+    const beginB = {
+      idempotencyKey: "scope-recovery:begin:rpc-client-b",
+      recoveryId: recoveryB,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.begin",
+      beginB,
+      beginB.idempotencyKey,
+    ))).resolves.toEqual({ acquired: false });
+
+    const blockedPrepare = prepareParams(
+      "schedule:scope:prepare:blocked-by-recovery",
+      "66666666-6666-4666-8666-666666666666",
+    );
+    await expect(service.handle(request(
+      "assistant.schedule.scope.prepare",
+      blockedPrepare,
+      blockedPrepare.idempotencyKey,
+    ))).rejects.toMatchObject({
+      code: "assistant_schedule_scope_recovery_active",
+      status: 503,
+    });
+    await expect(service.handle(request(
+      "assistant.schedule.scope.pending",
+      {},
+    ))).resolves.toEqual({ scopes: [] });
+
+    nowMs += 10_000;
+    const renewA = {
+      idempotencyKey: "scope-recovery:renew:rpc-client-a:1",
+      recoveryId: recoveryA,
+      epoch: 1,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.renew",
+      renewA,
+      renewA.idempotencyKey,
+    ))).resolves.toMatchObject({ acquired: true, epoch: 1 });
+
+    const endA = {
+      idempotencyKey: "scope-recovery:end:rpc-client-a:1",
+      recoveryId: recoveryA,
+      epoch: 1,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.end",
+      endA,
+      endA.idempotencyKey,
+    ))).resolves.toEqual({ acquired: false });
+    await expect(service.handle(request(
+      "assistant.schedule.scope.prepare",
+      blockedPrepare,
+      blockedPrepare.idempotencyKey,
+    ))).resolves.toMatchObject({
+      replayed: false,
+      scope: { state: "preparing", version: 1 },
+    });
+  });
+
+  it("takes over only an expired recovery fence and rejects the stale owner", async () => {
+    let nowMs = Date.parse(NOW);
+    const service = fixture(() => nowMs);
+    const recoveryA = "77777777-7777-4777-8777-777777777777";
+    const recoveryB = "88888888-8888-4888-8888-888888888888";
+    const beginA = {
+      idempotencyKey: "scope-recovery:begin:expiry-client-a",
+      recoveryId: recoveryA,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.begin",
+      beginA,
+      beginA.idempotencyKey,
+    ))).resolves.toMatchObject({ acquired: true, epoch: 1 });
+
+    nowMs += 60_001;
+    const beginB = {
+      idempotencyKey: "scope-recovery:begin:expiry-client-b",
+      recoveryId: recoveryB,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.begin",
+      beginB,
+      beginB.idempotencyKey,
+    ))).resolves.toMatchObject({ acquired: true, epoch: 2 });
+
+    const staleRenew = {
+      idempotencyKey: "scope-recovery:renew:expiry-client-a:1",
+      recoveryId: recoveryA,
+      epoch: 1,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.renew",
+      staleRenew,
+      staleRenew.idempotencyKey,
+    ))).resolves.toEqual({ acquired: false });
+    const staleEnd = {
+      idempotencyKey: "scope-recovery:end:expiry-client-a:1",
+      recoveryId: recoveryA,
+      epoch: 1,
+    };
+    await expect(service.handle(request(
+      "assistant.schedule.scope.recovery.end",
+      staleEnd,
+      staleEnd.idempotencyKey,
+    ))).rejects.toMatchObject({
+      code: "assistant_schedule_scope_recovery_fence_lost",
+      status: 503,
+    });
+  });
 });
 
-function fixture() {
+function fixture(now: () => number = () => Date.parse(NOW)) {
   const root = mkdtempSync(path.join(tmpdir(), "ari-schedule-scope-rpc-"));
   roots.push(root);
   const database = new AgentHostDatabase(path.join(root, "host.db"));
   databases.push(database);
   return new AgentHostService(database, {
     hostId: "host-schedule-scope-rpc",
-    now: () => Date.parse(NOW),
+    now,
   });
 }
 

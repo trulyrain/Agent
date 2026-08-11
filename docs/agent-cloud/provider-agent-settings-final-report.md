@@ -6,6 +6,44 @@ Orca의 Settings를 그대로 복제하지 않고, Ari가 **브라우저에서 �
 
 `공급자 및 Agent`는 사용자 등록 연결만 보여주는 master-detail 화면이다. 환경변수 호환 seed는 사용자 인증을 거쳐 등록한 연결처럼 표시하지 않는다. 공급자 행 전체를 선택해 이름, endpoint, 활성 상태, credential 교체, model catalog를 다시 점검하고 편집할 수 있다. Agent는 별도 탭에서 역할과 모델 정책을 편집한다.
 
+### 2026-08-10 specialist 역할 확장
+
+- Settings에서 `Architecture Agent`와 `Test Agent` system template을 복제해 사용자 Agent로
+  구성할 수 있다. 각 Agent는 등록된 Provider/Runtime과 모델을 auto/manual로 선택하며 선택
+  revision은 Work plan 승인 전에 고정된다.
+- interactive Work planner, clarification, revision schema는 `architect`와 `tester`를 정식
+  specialist role로 허용한다. 독립 task는 오케스트레이터 concurrency 범위에서 병렬 실행되고
+  진행 event와 Agent/provider/model provenance가 기존 task history에 보존된다.
+- Architecture Agent는 설계 검토를 담당하며 구현 변경을 주장하지 않는다. Test Agent는 테스트
+  계획 및 제공된 실행 증거를 검증한다. 직접 실행 증거가 없는 경우 테스트를 실행했다고 표현할
+  수 없다. 쓰기 및 임의 shell 권한은 이번 변경으로 확대하지 않았다.
+- 이 2026-08-10 slice 당시 `deployer`, `usage-monitor`, `synthesizer`, `custom`은 실행 준비
+  중이었다. 이후 Usage Monitoring과 Deployment Readiness는 별도 안전 계약으로 활성화됐다.
+- 승인된 production 배포 뒤 실제 Settings에서 Planning/Test/Architecture template과
+  Test/Architecture 역할의 선택 가능 상태를 확인했다. 당시 Deployer/Usage Monitor는 비활성
+  사유를 포함해 차단됐고, 검증 폼은 저장하지 않아 사용자 Agent 설정은 변경하지 않았다.
+
+### 2026-08-11 Usage Monitoring 역할 확장
+
+- Settings의 `Usage Monitoring Agent` system template을 복제해 등록된 Provider/Runtime과 모델을
+  자동 또는 수동으로 선택할 수 있다. exact revision/provider/model/reasoning은 다른 specialist와
+  같은 승인 전 고정 계약을 사용한다.
+- Agent에는 서버가 Project 소유권으로 필터링한 bounded aggregate snapshot만 전달한다. 대화 이력,
+  원래 objective, 승인 피드백, dependency 결과, 경로와 Thread/Run/Task ID는 전달하지 않는다.
+- Provider/model/Agent breakdown은 각각 50행으로 제한한다. 실제 측정 source가 없는 token/cost
+  총계는 필드를 생략하고 unavailable count를 보존한다.
+- snapshot 준비 실패는 Provider 호출 전 fail closed한다. workspace, shell, Git, browser와 외부 쓰기
+  권한은 추가하지 않았다. 이 slice 당시 Deployer/Synthesizer/custom 역할은 실행 준비 중이었다.
+- Usage Monitoring은 interactive Work와 Scheduled Work에 연결됐다. 예약 생성·재고정은 exact
+  Agent/package/provider/model/runtime/reasoning/permission binding을 캡처한다.
+- production 배포 뒤 실제 Settings에서 Usage Monitoring template과 선택 가능한 역할, 실행 연결
+  설명과 활성 등록 버튼을 확인했다. 설정을 저장하지 않아 사용자 Agent 수는 그대로 유지됐다.
+  1280×720 dialog/page 가로 overflow와 console warning/error는 모두 0이었다.
+- 당시 예약 editor는 Research/Coder/Test/Architecture/Usage/Analyst 6개 역할을 제공하며 격리
+  production Playwright desktop/768px/360px 9/9가 접근성, overflow, CRUD/rebind/conflict를 통과했다.
+  현재 코드는 Deployment Readiness를 더한 7개 역할이며 production Playwright 9/9가
+  desktop/768px/360px에서 역할 선택·payload·CRUD/rebind/conflict와 접근성·overflow를 통과했다.
+
 ## Orca 점검과 Ari에 적용한 부분
 
 Orca는 Provider API registry라기보다 다수의 터미널 Agent를 설치·감지하고 계정, host, 명령, 권한과 실행 상태를 관리하는 Desktop CLI runtime manager에 가깝다. Ari에는 다음 제품 원칙을 적용했다.
@@ -113,6 +151,9 @@ Web 안에서 설치와 대화형 로그인을 완료하려면 AC-03 Agent Host 
 - 최종 정책 보강 뒤 관련 desktop E2E 17/17 재검증, 혼합 모델 테스트를 독립 Project로 격리해 전체 E2E 순서 의존성을 제거했다.
 - 알려진 경고: 기존 Next standalone NFT workspace trace 경고. 이번 변경으로 추가된 실패는 아니다.
 
+후속 AC-10G-12 보강에서 startup initialization을 custom server의 loopback self-probe로
+옮겨 위 NFT whole-project trace 경고를 제거했다.
+
 ### Catalog qualification과 재시작 conformance 보강
 
 - OpenAI-compatible catalog에서 embedding·retrieval·reranking·media·realtime·moderation 전용 모델을 서버 공용 qualification 정책으로 분류한다. 최초 discovery와 정기 Provider probe가 같은 정책을 사용한다.
@@ -145,8 +186,14 @@ Web 안에서 설치와 대화형 로그인을 완료하려면 AC-03 Agent Host 
 
 ## 남은 경계
 
+> 이 절은 Provider Settings 기준선이 작성된 당시의 잔여 범위를 보존한다. 현재 Work orchestration,
+> 역할별 immutable binding과 Antigravity Web Search evidence는 후속 AC-05/AC-10 기준선에서
+> 구현·검증됐다. 최신 상태는 `README.md`, `acceptance-matrix.md`와 `work-breakdown.md`를 우선한다.
+
 - Gemini CLI/Claude Code의 실제 dispatch와 브라우저 내 대화형 로그인·설치·PTY는 AC-03 범위다.
 - Main Agent가 여러 하위 Agent를 깨우는 immutable Work orchestration은 AC-02D 이후 범위다.
-- 현재 Work의 단일 Composer 모델은 planner/specialist/verifier/synthesizer 전체 요구를 통과한 경우에만 선택할 수 있다. 역할별 Agent Definition을 각 호출에 immutable하게 고정하는 실행 그래프는 아직 구현하지 않았다.
+- 현재 Work는 Main, Planning, specialist, Verifier의 exact Agent/model provenance를 Run에 고정한다. 사용자가 활성화한 단일 역할 Planning Agent가 있으면 초기 계획·clarification 재계획·승인 전 계획 수정은 해당 Agent로 실행하고, 최종 종합은 대화창에서 선택한 Main Agent가 유지된다. 전용 Planning Agent가 없을 때만 기존 Main Agent가 계획을 겸하며, 등록된 전용 Agent가 모델/Runtime 정책을 충족하지 못하면 Main으로 가장하지 않고 요청을 차단한다.
+- Tester, Architect, Usage Monitor와 Deployment Readiness는 interactive Work DAG에 연결됐다. Deployer는 서버 소유 준비도 snapshot만 받고 workspace/Tool grant가 강제로 제거되는 review-only 역할이며 Scheduled Work에도 연결된다. Synthesizer와 custom 역할은 Registry schema의 확장 대상으로 보존되지만 기본 specialist DAG 실행에는 아직 연결되지 않았다.
+- Planning과 Verifier는 `chat + json`, Web Search Research는 `chat + tools` capability를 저장 시점에 검증한다. 수동 모델 목록은 역할 필수 capability가 없는 항목을 이유와 함께 비활성화해 실행 직전 실패를 줄인다.
 - remote host/WSL, account 전환, 임의 CLI/plugin marketplace는 안전한 manifest·승인·Host job 없이 추가하지 않는다.
 - CLI 토큰은 기계 판독 가능한 telemetry가 있으면 `cli_reported`, 없으면 `estimated` 또는 `unavailable`로 나눠 기록한다. 토큰 출처와 USD 비용 출처를 분리했으며, 구독 CLI가 비용을 보고하지 않으면 비용은 `측정 불가`다.

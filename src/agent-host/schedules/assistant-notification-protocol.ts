@@ -107,16 +107,26 @@ export type AssistantNotificationPolicy = z.infer<
   typeof assistantNotificationPolicySchema
 >;
 
-const assistantNotificationSourceSchema = z.object({
-  sourceKind: z.literal("scheduled-work"),
-  executionRef: opaqueReferenceSchema,
-  dispatchRef: opaqueReferenceSchema,
-  scheduleRef: opaqueReferenceSchema,
-  scheduleVersion: z.number().int().positive().safe(),
-  projectId: z.string().uuid(),
-  threadId: z.string().uuid(),
-  runId: assistantScheduledRunIdSchema,
-}).strict();
+const assistantNotificationSourceSchema = z.discriminatedUnion("sourceKind", [
+  z.object({
+    sourceKind: z.literal("scheduled-work"),
+    executionRef: opaqueReferenceSchema,
+    dispatchRef: opaqueReferenceSchema,
+    scheduleRef: opaqueReferenceSchema,
+    scheduleVersion: z.number().int().positive().safe(),
+    projectId: z.string().uuid(),
+    threadId: z.string().uuid(),
+    runId: assistantScheduledRunIdSchema,
+  }).strict(),
+  z.object({
+    sourceKind: z.literal("work-run"),
+    runRef: opaqueReferenceSchema,
+    planRevision: z.number().int().positive().safe(),
+    projectId: z.string().uuid(),
+    threadId: z.string().uuid(),
+    runId: z.string().uuid(),
+  }).strict(),
+]);
 
 export const assistantNotificationSchema = z.object({
   schemaVersion: z.literal(1),
@@ -182,6 +192,19 @@ export const assistantNotificationRecordResultSchema = z.object({
   notification: assistantNotificationSchema,
   replayed: z.boolean(),
 }).strict();
+
+export const assistantNotificationRecordApprovalParamsSchema = z.object({
+  idempotencyKey: idSchema,
+  operationId: z.string().uuid(),
+  projectId: z.string().uuid(),
+  threadId: z.string().uuid(),
+  runId: z.string().uuid(),
+}).strict();
+export type AssistantNotificationRecordApprovalParams = z.infer<
+  typeof assistantNotificationRecordApprovalParamsSchema
+>;
+export const assistantNotificationRecordApprovalResultSchema =
+  assistantNotificationRecordResultSchema;
 
 export const assistantNotificationPolicyGetParamsSchema = z.object({}).strict();
 export const assistantNotificationPolicyGetResultSchema = z.object({
@@ -321,7 +344,9 @@ export const assistantNotificationDeliveryRenewResultSchema = z.object({
 }).strict();
 
 export const assistantNotificationDeliveryAckParamsSchema =
-  assistantNotificationDeliveryClaimTupleSchema;
+  assistantNotificationDeliveryClaimTupleSchema.extend({
+    idempotencyKey: idSchema,
+  }).strict();
 export type AssistantNotificationDeliveryAckParams = z.infer<
   typeof assistantNotificationDeliveryAckParamsSchema
 >;
@@ -332,6 +357,7 @@ export const assistantNotificationDeliveryAckResultSchema = z.object({
 
 export const assistantNotificationDeliveryDeferParamsSchema =
   assistantNotificationDeliveryClaimTupleSchema.extend({
+    idempotencyKey: idSchema,
     retryDelayMs: z.number().int().min(1_000).max(60 * 60_000),
     failureCode: idSchema,
   }).strict();

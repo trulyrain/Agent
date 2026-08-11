@@ -28,8 +28,8 @@ test("notification Settings requests permission only by user gesture and stays v
       policyVersion += 1;
     }
     const channels = savedBody && typeof savedBody.channels === "object"
-      ? savedBody.channels as { browser?: boolean }
-      : { browser: false };
+      ? savedBody.channels as { browser?: boolean; desktop?: boolean }
+      : { browser: false, desktop: false };
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -38,7 +38,10 @@ test("notification Settings requests permission only by user gesture and stays v
         policy: {
           schemaVersion: 1,
           version: policyVersion,
-          channels: { browser: Boolean(channels.browser), desktop: false },
+          channels: {
+            browser: Boolean(channels.browser),
+            desktop: Boolean(channels.desktop),
+          },
           quietHours: {
             enabled: false,
             startLocalTime: "22:00",
@@ -82,9 +85,8 @@ test("notification Settings requests permission only by user gesture and stays v
   await expect.poll(() => savedBody).toBeTruthy();
   expect(savedBody).toMatchObject({
     expectedVersion: 1,
-    channels: { browser: true },
+    channels: { browser: true, desktop: false },
   });
-  expect(savedBody).not.toHaveProperty("channels.desktop");
   expect(savedBody?.operationId).toMatch(
     /^[a-f0-9]{8}-[a-f0-9-]{27}$/u,
   );

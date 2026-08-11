@@ -4,6 +4,11 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { ZodError } from "zod";
 
 import { AgentHostDatabase } from "./database";
+import {
+  acquireDatabaseLineageLease,
+  releaseDatabaseLineageLease,
+  type DatabaseLineageLease,
+} from "./database-lineage-lease";
 import { AgentHostError } from "./errors";
 import {
   AGENT_HOST_PROTOCOL_VERSION,
@@ -115,6 +120,7 @@ export interface AgentHostServerOptions {
   managedBrowserCredentialResolver?: ManagedBrowserCredentialResolver;
   managedBrowserArtifactDirectory?: string;
   assistantScheduleRequestDirectory?: string;
+  databaseLineageLeaseDirectory?: string;
   requestLauncherShutdown?: () => Promise<void>;
 }
 
@@ -127,6 +133,9 @@ export class AgentHostServer {
   private readonly gitWorkspaceRuntime?: GitWorkspaceRuntime;
   private readonly forgeRuntime?: ForgeHostRuntime;
   private readonly requestLauncherShutdown?: () => Promise<void>;
+  private readonly database: AgentHostDatabase;
+  private readonly databaseLineageLeaseDirectory?: string;
+  private databaseLineageLease?: DatabaseLineageLease;
   private requestedPort: number;
   private listeningPort?: number;
   private starting = false;
@@ -150,6 +159,9 @@ export class AgentHostServer {
       );
     }
     this.token = options.token;
+    this.database = options.database;
+    this.databaseLineageLeaseDirectory =
+      options.databaseLineageLeaseDirectory;
     const supervisorStaging = options.runtimeSupervisor?.runtimeStaging;
     if (
       options.runtimeStaging &&
@@ -265,7 +277,16 @@ export class AgentHostServer {
 
   private async startInOrder(): Promise<void> {
     this.assertStartupOpen();
+    this.database.assertDatabaseLineageExecutionAllowed();
     this.listeningPort = await this.bindBrowserSafeLoopbackPort();
+    this.assertStartupOpen();
+    if (this.databaseLineageLeaseDirectory) {
+      const binding = this.database.assistantScheduleRequestNamespaceBinding();
+      this.databaseLineageLease = acquireDatabaseLineageLease(
+        this.databaseLineageLeaseDirectory,
+        binding.namespaceId,
+      );
+    }
     this.assertStartupOpen();
     // Bind the private listener before the service can register a Host or
     // acquire a durable lease. Every ordinary route remains 503-only until
@@ -320,12 +341,19 @@ export class AgentHostServer {
       this.serviceNeedsStop = false;
     }
     if (this.server.listening) {
+      if (this.databaseLineageLease) {
+        releaseDatabaseLineageLease(this.databaseLineageLease);
+        this.databaseLineageLease = undefined;
+      }
       await new Promise<void>((resolve, reject) => {
         this.server.close((error) =>
           error ? reject(error) : resolve(),
         );
         this.server.closeIdleConnections();
       });
+    } else if (this.databaseLineageLease) {
+      releaseDatabaseLineageLease(this.databaseLineageLease);
+      this.databaseLineageLease = undefined;
     }
     this.runtimeStaging?.clear();
     this.terminalWorkspaceClaims?.clear();

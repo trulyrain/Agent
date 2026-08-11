@@ -126,6 +126,19 @@ describe("assistant Schedule startup recovery", () => {
         return registrySnapshot();
       });
       const host = {
+        beginAssistantScheduleScopeRecovery: vi.fn(async () => ({
+          acquired: true,
+          epoch: 1,
+          expiresAt: "2026-08-05T12:01:00.000Z",
+        })),
+        renewAssistantScheduleScopeRecovery: vi.fn(async () => ({
+          acquired: true,
+          epoch: 1,
+          expiresAt: "2026-08-05T12:01:00.000Z",
+        })),
+        endAssistantScheduleScopeRecovery: vi.fn(async () => ({
+          acquired: false,
+        })),
         listPendingAssistantScheduleScopes: vi.fn(async () => {
           order.push("host-recovery");
           if (hostUnavailable) throw new Error("Host unavailable");

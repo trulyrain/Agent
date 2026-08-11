@@ -133,6 +133,12 @@ async function main(): Promise<void> {
       path.dirname(databasePath),
       "assistant-schedules",
     ),
+    databaseLineageLeaseDirectory: path.join(
+      os.homedir(),
+      ".ari",
+      "agent-host",
+      "lineage-leases",
+    ),
     requestLauncherShutdown: async () => {
       const shutdown = launcherShutdown;
       if (!shutdown) {

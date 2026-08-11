@@ -17,11 +17,15 @@ import {
   forgeActionExecuteResultSchema,
   forgeActionGetParamsSchema,
   forgeActionGetResultSchema,
+  forgeActionListParamsSchema,
+  forgeActionListResultSchema,
   FORGE_HOST_PROTOCOL_VERSION,
   type ForgeActionExecuteParams,
   type ForgeActionExecuteResult,
   type ForgeActionGetParams,
   type ForgeActionGetResult,
+  type ForgeActionListParams,
+  type ForgeActionListResult,
 } from "./forge-host-protocol";
 import { GitHubWriteAdapter } from "./github-write-adapter";
 import { GitPushStageRegistry } from "./git-push-stage";
@@ -113,6 +117,15 @@ export class ForgeHostRuntime {
     return forgeActionGetResultSchema.parse({
       protocolVersion: FORGE_HOST_PROTOCOL_VERSION,
       action,
+    });
+  }
+
+  list(params: ForgeActionListParams): ForgeActionListResult {
+    const input = forgeActionListParamsSchema.parse(params);
+    return forgeActionListResultSchema.parse({
+      protocolVersion: FORGE_HOST_PROTOCOL_VERSION,
+      runId: input.runId,
+      actions: this.database.forgeJournalV8().byRun(input.runId, input.limit),
     });
   }
 

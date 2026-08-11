@@ -18,6 +18,7 @@ import {
   runtimeCapabilitySchema,
 } from "@/core/registry";
 import { providerAdapterManifest, runtimeDispatchSupported } from "@/core/provider-manifests";
+import { connectionModelIdsEqual } from "@/core/model-identity";
 import type { DiscoveredConnectionModel } from "./connection-discovery";
 import { isLikelyChatModel } from "./model-qualification";
 import { StoreConflictError, StoreNotFoundError, type AriJsonStore } from "../store";
@@ -338,10 +339,7 @@ export class RegistryService {
   }
 
   async syncConnectionModels(input: ConnectionModelSyncInput) {
-    const selected = unique([...input.selectedModelIds, ...input.manualModelIds]);
     const discovered = new Map(input.discoveredModels.map((model) => [model.modelId, model]));
-    const invalid = input.selectedModelIds.filter((modelId) => !discovered.has(modelId));
-    if (invalid.length) throw new StoreConflictError("Selected models must come from the server discovery result.");
     const sensitivityRequested = input.ownerType === "provider"
       ? input.providerCommit?.maxSensitivity !== undefined
       : input.runtimeCommit?.maxSensitivity !== undefined;
@@ -429,11 +427,23 @@ export class RegistryService {
         throw new StoreConflictError("Only an active user-managed connection can synchronize models.");
       }
 
+      const connectionKind = owner.kind;
+      const resolveDiscovered = (modelId: string) => input.discoveredModels.find((model) =>
+        connectionModelIdsEqual(connectionKind, modelId, model.modelId));
+      const invalid = input.selectedModelIds.filter((modelId) => !resolveDiscovered(modelId));
+      if (invalid.length) throw new StoreConflictError("Selected models must come from the server discovery result.");
+      const selected = unique([
+        ...input.selectedModelIds.map((modelId) => resolveDiscovered(modelId)!.modelId),
+        ...input.manualModelIds,
+      ]);
+      const selectedIncludes = (modelId: string) => selected.some((selectedId) =>
+        connectionModelIdsEqual(connectionKind, modelId, selectedId));
+
       const owned = registry.modelProfiles.filter((model) => input.ownerType === "provider"
         ? model.providerConnectionId === input.ownerId
         : model.runtimeProfileId === input.ownerId);
       const affectedModelIds = owned
-        .filter((model) => !selected.includes(model.modelId) || input.enabled === false)
+        .filter((model) => !selectedIncludes(model.modelId) || input.enabled === false)
         .map((model) => model.id);
       const dependentAgents = currentEnabledAgentsUsingModels(registry, affectedModelIds);
       if (dependentAgents.length) {
@@ -441,9 +451,10 @@ export class RegistryService {
       }
       for (const modelId of selected) {
         const metadata = discovered.get(modelId);
-        const existing = owned.find((model) => model.modelId === modelId);
+        const existing = owned.find((model) => connectionModelIdsEqual(connectionKind, model.modelId, modelId));
         if (existing) {
           const previousRevision = existing.revision;
+          existing.modelId = modelId;
           existing.displayName = metadata?.displayName ?? modelId;
           existing.capabilities = unique(metadata?.capabilities ?? ["chat"]);
           existing.reasoningEfforts = unique(metadata?.reasoningEfforts ?? []);
@@ -477,7 +488,7 @@ export class RegistryService {
         registry.modelProfiles.push(model);
         appendAudit(registry, "model", model.id, "created", undefined, 1, ["discovery-sync"], now);
       }
-      for (const existing of owned.filter((model) => !selected.includes(model.modelId))) {
+      for (const existing of owned.filter((model) => !selectedIncludes(model.modelId))) {
         if (!existing.enabled && existing.availability === "unavailable") continue;
         const previousRevision = existing.revision;
         existing.enabled = false;

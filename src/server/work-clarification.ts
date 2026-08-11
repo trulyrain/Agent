@@ -21,33 +21,46 @@ export type WorkPlanningDecision =
   | { kind: "clarify"; question: string };
 
 export const WORK_PLANNING_DECISION_SCHEMA: Record<string, unknown> = {
-  anyOf: [
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["summary", "tasks"],
-      properties: planProperties(),
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "summary", "tasks", "question"],
+  properties: {
+    kind: { type: "string", enum: ["plan", "clarify"] },
+    summary: { type: ["string", "null"] },
+    tasks: {
+      type: ["array", "null"],
+      minItems: 1,
+      maxItems: 8,
+      items: planProperties().tasks.items,
     },
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["kind", "question"],
-      properties: {
-        kind: { const: "clarify" },
-        question: { type: "string", minLength: 1, maxLength: 4_000 },
-      },
-    },
-  ],
+    question: { type: ["string", "null"], minLength: 1, maxLength: 4_000 },
+  },
 };
 
 export function parseWorkPlanningDecision(
   value: unknown,
   validatePlan: (value: unknown) => WorkPlan,
 ): WorkPlanningDecision {
-  if (isRecord(value) && value.kind === "clarify") {
+  if (isRecord(value) && value.kind === "plan") {
     if (
-      Object.keys(value).some((key) => key !== "kind" && key !== "question") ||
-      typeof value.question !== "string"
+      !hasOnlyDecisionKeys(value) ||
+      typeof value.summary !== "string" ||
+      !Array.isArray(value.tasks) ||
+      value.question !== null
+    ) {
+      throw new Error("The plan response is invalid.");
+    }
+    return {
+      kind: "plan",
+      plan: validatePlan({ summary: value.summary, tasks: value.tasks }),
+    };
+  }
+  if (isRecord(value) && value.kind === "clarify") {
+    const strictEnvelope = hasOnlyDecisionKeys(value);
+    if (
+      typeof value.question !== "string" ||
+      (strictEnvelope && (value.summary !== null || value.tasks !== null)) ||
+      (!strictEnvelope && Object.keys(value).some((key) => key !== "kind" && key !== "question"))
     ) {
       throw new Error("The clarification response is invalid.");
     }
@@ -58,6 +71,12 @@ export function parseWorkPlanningDecision(
     return { kind: "clarify", question };
   }
   return { kind: "plan", plan: validatePlan(value) };
+}
+
+function hasOnlyDecisionKeys(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(value);
+  return keys.length === 4 &&
+    keys.every((key) => key === "kind" || key === "summary" || key === "tasks" || key === "question");
 }
 
 export function createPendingWorkClarification(input: {
@@ -180,7 +199,16 @@ function planProperties() {
           description: { type: "string" },
           role: {
             type: "string",
-            enum: ["researcher", "coder", "analyst", "verifier"],
+            enum: [
+              "researcher",
+              "coder",
+              "tester",
+              "architect",
+              "usage-monitor",
+              "deployer",
+              "analyst",
+              "verifier",
+            ],
           },
           dependsOn: { type: "array", items: { type: "string" } },
         },

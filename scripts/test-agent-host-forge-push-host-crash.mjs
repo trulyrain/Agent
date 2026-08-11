@@ -24,6 +24,7 @@ const databasePath = path.join(canaryRoot, "agent-host.db");
 const ariStorePath = path.join(canaryRoot, "ari.json");
 const repositoryPath = path.join(canaryRoot, "repository");
 const remoteStatePath = path.join(canaryRoot, "remote-state.json");
+const credentialStatePath = path.join(canaryRoot, "credential-state.json");
 const connectionId = "forge:test:push-host-crash";
 const projectId = "project-push-host-crash";
 const runId = "run-push-host-crash";
@@ -31,7 +32,7 @@ const actionId = "action-push-host-crash";
 const token = "h".repeat(48);
 const timestamp = "2026-07-27T05:00:00.000Z";
 const sourceSha = "b".repeat(40);
-const expectedProtocolVersion = 6;
+const expectedProtocolVersion = 9;
 const action = {
   kind: "push",
   repositoryExternalId: "example/repository",
@@ -128,7 +129,10 @@ async function childMain() {
   const forgeRuntime = new ForgeHostRuntime(database, {
     ariStorePath,
     secretStore: {
-      get: async () => "test-only-crash-canary-token",
+      get: async () => {
+        const state = JSON.parse(await readFile(credentialStatePath, "utf8"));
+        return state.available ? "test-only-crash-canary-token" : undefined;
+      },
     },
     fetchImpl,
     gitPush: {
@@ -196,6 +200,11 @@ async function parentMain() {
     `${JSON.stringify({ branches: {}, createCalls: 0 })}\n`,
     "utf8",
   );
+  await writeFile(
+    credentialStatePath,
+    `${JSON.stringify({ available: true })}\n`,
+    "utf8",
+  );
   const { forgePayloadHash } = await import(
     "../.ari-build/agent-host/forge/forge-write-contract.js"
   );
@@ -255,6 +264,38 @@ async function parentMain() {
     assert.deepEqual(replay.action, recovered.action);
     remote = JSON.parse(await readFile(remoteStatePath, "utf8"));
     assert.equal(remote.createCalls, 1);
+
+    await writeFile(
+      credentialStatePath,
+      `${JSON.stringify({ available: false })}\n`,
+      "utf8",
+    );
+    const revokedAction = {
+      ...action,
+      branch: "ari/push-after-credential-revocation",
+    };
+    const revokedParams = {
+      ...params,
+      actionId: "action-push-after-credential-revocation",
+      action: revokedAction,
+      approval: {
+        ...params.approval,
+        approvalId: "approval-push-after-credential-revocation",
+        payloadHash: forgePayloadHash(revokedAction),
+      },
+      idempotencyKey: "run-push-host-crash:forge:push:revoked",
+    };
+    await stage(second.url, revokedParams);
+    let credentialRevocationBlocked = false;
+    try {
+      await rpc(second.url, "forge.action.execute", revokedParams);
+    } catch {
+      credentialRevocationBlocked = true;
+    }
+    assert.equal(credentialRevocationBlocked, true);
+    remote = JSON.parse(await readFile(remoteStatePath, "utf8"));
+    assert.equal(remote.createCalls, 1);
+    assert.equal(remote.branches[revokedAction.branch], undefined);
     second.child.send("shutdown");
     const secondExit = await waitForExit(second.child);
     assert.equal(secondExit.code, 0);
@@ -267,6 +308,7 @@ async function parentMain() {
         duplicateRemotePushes: 0,
         recoveredState: recovered.action.state,
         replayStable: true,
+        credentialRevocationBlocked,
         credentialInRpc: false,
         repositoryPathInRpc: false,
         syntheticOnly: true,

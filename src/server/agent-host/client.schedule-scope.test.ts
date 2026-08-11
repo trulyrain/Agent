@@ -27,7 +27,7 @@ const SCOPE = {
 };
 
 describe("AgentHostClient assistant Schedule scope helpers", () => {
-  it("sends the five typed private scope RPCs with mutation idempotency", async () => {
+  it("sends typed scope and recovery RPCs with mutation idempotency", async () => {
     const requests: CapturedRpcRequest[] = [];
     const fetchImpl = fakeRpcFetch(requests, (request) => {
       if (request.method === "assistant.schedule.scope.status") {
@@ -37,6 +37,11 @@ describe("AgentHostClient assistant Schedule scope helpers", () => {
       }
       if (request.method === "assistant.schedule.scope.pending") {
         return { scopes: [] };
+      }
+      if (request.method.startsWith("assistant.schedule.scope.recovery.")) {
+        return request.method === "assistant.schedule.scope.recovery.end"
+          ? { acquired: false }
+          : { acquired: true, epoch: 3, expiresAt: NOW };
       }
       return { scope: SCOPE, replayed: false };
     });
@@ -86,6 +91,21 @@ describe("AgentHostClient assistant Schedule scope helpers", () => {
       operationId: OPERATION_ID,
     });
     await client.listPendingAssistantScheduleScopes();
+    const recoveryId = "33333333-3333-4333-8333-333333333333";
+    await client.beginAssistantScheduleScopeRecovery({
+      idempotencyKey: "scope-recovery:begin:client-0001",
+      recoveryId,
+    });
+    await client.renewAssistantScheduleScopeRecovery({
+      idempotencyKey: "scope-recovery:renew:client-0001:3",
+      recoveryId,
+      epoch: 3,
+    });
+    await client.endAssistantScheduleScopeRecovery({
+      idempotencyKey: "scope-recovery:end:client-0001:3",
+      recoveryId,
+      epoch: 3,
+    });
 
     expect(requests.map((request) => request.method)).toEqual([
       "assistant.schedule.scope.prepare",
@@ -94,6 +114,9 @@ describe("AgentHostClient assistant Schedule scope helpers", () => {
       "assistant.schedule.scope.status",
       "assistant.schedule.scope.status",
       "assistant.schedule.scope.pending",
+      "assistant.schedule.scope.recovery.begin",
+      "assistant.schedule.scope.recovery.renew",
+      "assistant.schedule.scope.recovery.end",
     ]);
     expect(requests.slice(0, 3).map((request) => request.idempotencyKey))
       .toEqual([
@@ -103,6 +126,12 @@ describe("AgentHostClient assistant Schedule scope helpers", () => {
       ]);
     expect(requests[4]?.params).toEqual({ operationId: OPERATION_ID });
     expect(requests[5]?.params).toEqual({ limit: 100 });
+    expect(requests.slice(6).map((request) => request.idempotencyKey))
+      .toEqual([
+        "scope-recovery:begin:client-0001",
+        "scope-recovery:renew:client-0001:3",
+        "scope-recovery:end:client-0001:3",
+      ]);
   });
 
   it("rejects non-strict or unbounded client parameters before fetch", async () => {

@@ -52,6 +52,18 @@ export type ForgeActionGetParams = z.infer<
   typeof forgeActionGetParamsSchema
 >;
 
+export const forgeActionListParamsSchema = z
+  .object({
+    protocolVersion: z.literal(FORGE_HOST_PROTOCOL_VERSION),
+    runId: identifierSchema,
+    limit: z.number().int().min(1).max(100).default(50),
+  })
+  .strict();
+
+export type ForgeActionListParams = z.infer<
+  typeof forgeActionListParamsSchema
+>;
+
 export const forgeActionRecordSchema = z
   .object({
     actionId: identifierSchema,
@@ -98,4 +110,42 @@ export const forgeActionGetResultSchema = z
 
 export type ForgeActionGetResult = z.infer<
   typeof forgeActionGetResultSchema
+>;
+
+export const forgeActionAuditRecordSchema = z
+  .object({
+    actionId: identifierSchema,
+    runId: identifierSchema,
+    connectionId: identifierSchema,
+    forgeKind: z.enum(["github", "gitlab"]),
+    actionKind: forgeWriteActionKindSchema,
+    riskLevel: z.enum(["R2", "R3"]),
+    payloadHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    state: z.enum([
+      "reserved",
+      "executing",
+      "reconcile-required",
+      "applied",
+      "failed",
+    ]),
+    version: z.number().int().positive().safe(),
+    externalReceiptHash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+    externalObjectId: z.string().min(1).max(500).optional(),
+    failureCode: z.string().min(1).max(200).optional(),
+    createdAt: timestampSchema,
+    updatedAt: timestampSchema,
+    terminalAt: timestampSchema.optional(),
+  })
+  .strict();
+
+export const forgeActionListResultSchema = z
+  .object({
+    protocolVersion: z.literal(FORGE_HOST_PROTOCOL_VERSION),
+    runId: identifierSchema,
+    actions: z.array(forgeActionAuditRecordSchema).max(100),
+  })
+  .strict();
+
+export type ForgeActionListResult = z.infer<
+  typeof forgeActionListResultSchema
 >;

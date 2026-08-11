@@ -8,7 +8,7 @@ interface AnthropicResponse { id?: string; model?: string; stop_reason?: string;
 export class AnthropicNativeProvider implements ModelProvider {
   readonly descriptor: ProviderDescriptor;
   constructor(private readonly config: AnthropicConfig, private readonly identity: { id: string; label: string; models?: string[]; reasoningEfforts?: ProviderDescriptor["reasoningEfforts"] }) {
-    this.descriptor = { id: identity.id, label: identity.label, model: config.model, remote: true, costClass: 3, maxSensitivity: config.maxSensitivity ?? "public", capabilities: new Set(["text", "json", "streaming", "vision"]), roles: new Set(ALL_ROLES), qualityByRole: { main: 92, planner: 94, researcher: 88, coder: 94, analyst: 92, verifier: 94, synthesizer: 93 }, reasoningEfforts: identity.reasoningEfforts };
+    this.descriptor = { id: identity.id, label: identity.label, model: config.model, remote: true, costClass: 3, maxSensitivity: config.maxSensitivity ?? "public", capabilities: new Set(["text", "json", "streaming", "vision"]), roles: new Set(ALL_ROLES), qualityByRole: { main: 92, planner: 94, researcher: 88, coder: 94, tester: 95, architect: 97, "usage-monitor": 95, deployer: 96, analyst: 92, verifier: 94, synthesizer: 93 }, reasoningEfforts: identity.reasoningEfforts };
   }
   async readiness(): Promise<ProviderReadiness> {
     const valid = this.config.baseUrl.startsWith("https://api.anthropic.com/") || this.config.baseUrl === "https://api.anthropic.com";

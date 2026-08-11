@@ -19,6 +19,7 @@ const timeZoneSchema = z.string().trim().min(1).max(100).superRefine((value, con
 const reasoningEffortSchema = z.enum([
   "auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ]);
+const sensitivitySchema = z.enum(["public", "internal", "confidential"]);
 const safeDisplayNameSchema = z.string()
   .refine(
     (value) => !/[\u0000-\u001f\u007f-\u009f\p{Cf}]/u.test(value),
@@ -86,14 +87,26 @@ const assistantScheduleCompositionV2Schema =
     publicIdentitySnapshot: assistantSchedulePublicIdentitySnapshotSchema,
   }).strict();
 
+const assistantScheduleCompositionV3Schema =
+  z.object({
+    schemaVersion: z.literal(3),
+    ...assistantScheduleCompositionFields,
+    sensitivity: sensitivitySchema,
+    publicIdentitySnapshot: assistantSchedulePublicIdentitySnapshotSchema,
+  }).strict();
+
 export const assistantScheduleCompositionSchema = z.discriminatedUnion(
   "schemaVersion",
-  [assistantScheduleCompositionV1Schema, assistantScheduleCompositionV2Schema],
+  [
+    assistantScheduleCompositionV1Schema,
+    assistantScheduleCompositionV2Schema,
+    assistantScheduleCompositionV3Schema,
+  ],
 ).superRefine((value, context) => {
   if (new Set(value.assignments.map((item) => item.role)).size !== value.assignments.length) {
     context.addIssue({ code: "custom", message: "Scheduled Agent roles must be unique.", path: ["assignments"] });
   }
-  if (value.schemaVersion === 2) {
+  if (value.schemaVersion !== 1) {
     const publicAssignments = value.publicIdentitySnapshot.assignments;
     if (
       publicAssignments.length !== value.assignments.length ||
@@ -124,6 +137,15 @@ export const assistantScheduleCompositionSchema = z.discriminatedUnion(
 });
 
 export type AssistantScheduleComposition = z.infer<typeof assistantScheduleCompositionSchema>;
+
+/** Legacy v1/v2 compositions were valid only for internal Projects. */
+export function assistantScheduleSensitivity(
+  composition: AssistantScheduleComposition,
+) {
+  return composition.schemaVersion === 3
+    ? composition.sensitivity
+    : "internal" as const;
+}
 
 export const assistantScheduleTriggerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("once"), at: timestampSchema }).strict(),
@@ -247,6 +269,7 @@ export const assistantScheduleCompositionSummarySchema = z.object({
   schemaVersion: z.literal(1),
   capturedAt: timestampSchema,
   routingPolicy: z.enum(["economy", "balanced", "quality", "fast"]),
+  sensitivity: sensitivitySchema.optional(),
   assignments: z.array(assistantScheduleCompositionSummaryAssignmentSchema)
     .min(1)
     .max(30),

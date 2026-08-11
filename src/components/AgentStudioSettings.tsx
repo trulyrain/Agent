@@ -85,6 +85,8 @@ const roles = [
   ["planner", "기획"],
   ["architect", "아키텍처"],
   ["tester", "테스트"],
+  ["usage-monitor", "사용량 모니터링"],
+  ["deployer", "배포 준비"],
   ["custom", "사용자 정의"],
 ] as const;
 
@@ -105,7 +107,7 @@ export function AgentStudioSettings({
   const [notice, setNotice] = useState<string>();
   const [prepared, setPrepared] = useState<PreparedPackage>();
   const [publisherDraft, setPublisherDraft] = useState({ keyId: "publisher-key:", displayName: "", publicKeyBase64: "" });
-  const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", transport: "stdio" as "stdio" | "http", commandRef: "server-command:mcp:", endpointOrigin: "" });
+  const [toolDraft, setToolDraft] = useState({ toolId: "mcp:", displayName: "", transport: "stdio" as "stdio" | "http", commandRef: "server-command:mcp:", endpointOrigin: "", risk: "R1" as "R0" | "R1" | "R2" | "R3" });
   const [runtimeDraft, setRuntimeDraft] = useState({ toolId: "", adapterKind: "mcp-stdio" as "mcp-stdio" | "mcp-http", endpointOrigin: "", credentialSlots: "", operations: "", workspaceAccess: "none" as "none" | "read", approvalPolicy: "risk-gated" as "always" | "risk-gated", credential: "" });
   const [browserCredentialDraft, setBrowserCredentialDraft] = useState({ packageDigestSha256: "", origin: "", cookieName: "ari_session", credential: "" });
   const [browserCredentialConfigured, setBrowserCredentialConfigured] = useState<boolean>();
@@ -390,14 +392,14 @@ export function AgentStudioSettings({
             kind: "mcp",
             ...(toolDraft.transport === "stdio" ? { commandRef: toolDraft.commandRef } : {}),
             networkOrigins: toolDraft.transport === "http" ? [toolDraft.endpointOrigin.trim()] : [],
-            risk: "R1",
+            risk: toolDraft.risk,
             enabled: true,
             createdAt: capabilities?.tools.find((item) => item.toolId === toolDraft.toolId)?.createdAt ?? now,
             updatedAt: now,
           },
         }),
       });
-      setToolDraft({ toolId: "mcp:", displayName: "", transport: "stdio", commandRef: "server-command:mcp:", endpointOrigin: "" });
+      setToolDraft({ toolId: "mcp:", displayName: "", transport: "stdio", commandRef: "server-command:mcp:", endpointOrigin: "", risk: "R1" });
       setNotice("MCP Tool capability와 고정 transport를 등록했습니다. 실행 권한은 package review에서 별도로 제한됩니다.");
       await load();
     } catch (cause) {
@@ -405,6 +407,21 @@ export function AgentStudioSettings({
     } finally {
       setBusy(undefined);
     }
+  }
+
+  function selectToolRuntime(toolId: string) {
+    const tool = capabilities?.tools.find((item) => item.toolId === toolId);
+    const runtime = toolRuntimes?.runtimes.find((item) => item.toolId === toolId);
+    setRuntimeDraft((value) => ({
+      ...value,
+      toolId,
+      adapterKind: tool?.commandRef ? "mcp-stdio" : "mcp-http",
+      endpointOrigin: tool?.networkOrigins[0] ?? "",
+      operations: runtime?.operationAllowlist.join(", ") ?? "",
+      workspaceAccess: runtime?.workspaceAccess ?? "none",
+      approvalPolicy: runtime?.approvalPolicy ??
+        (tool?.risk === "R2" ? "always" : "risk-gated"),
+    }));
   }
 
   async function configureToolRuntime() {
@@ -661,8 +678,8 @@ export function AgentStudioSettings({
         </section>
         <section>
           <div className="agent-studio-heading"><PackageCheck /><div><h4>Tool / MCP Registry</h4><p>허용 ID와 서버 command reference만 등록</p></div></div>
-          <div className="agent-capability-list">{capabilities?.tools.map((item) => <span key={item.toolId}><strong>{item.displayName}</strong><small>{item.toolId} · {item.risk}</small></span>) ?? null}</div>
-          <div className="agent-capability-form"><input aria-label="Tool ID" placeholder="mcp:docs" value={toolDraft.toolId} onChange={(event) => setToolDraft({ ...toolDraft, toolId: event.target.value })} /><input aria-label="Tool 이름" placeholder="표시 이름" value={toolDraft.displayName} onChange={(event) => setToolDraft({ ...toolDraft, displayName: event.target.value })} /><select aria-label="MCP transport" value={toolDraft.transport} onChange={(event) => setToolDraft({ ...toolDraft, transport: event.target.value as "stdio" | "http" })}><option value="stdio">서버 stdio</option><option value="http">고정 HTTPS origin</option></select>{toolDraft.transport === "stdio" ? <input aria-label="서버 command reference" placeholder="server-command:mcp:docs" value={toolDraft.commandRef} onChange={(event) => setToolDraft({ ...toolDraft, commandRef: event.target.value })} /> : <input aria-label="MCP HTTPS origin" type="url" placeholder="https://mcp.example" value={toolDraft.endpointOrigin} onChange={(event) => setToolDraft({ ...toolDraft, endpointOrigin: event.target.value })} />}<button type="button" disabled={Boolean(busy) || (toolDraft.transport === "http" ? !toolDraft.endpointOrigin.trim() : !toolDraft.commandRef.trim())} onClick={() => void registerTool()}>MCP 등록</button></div>
+          <div className="agent-capability-list">{capabilities?.tools.map((item) => <button type="button" key={item.toolId} onClick={() => setToolDraft({ toolId: item.toolId, displayName: item.displayName, transport: item.commandRef ? "stdio" : "http", commandRef: item.commandRef ?? "server-command:mcp:", endpointOrigin: item.networkOrigins[0] ?? "", risk: item.risk })}><strong>{item.displayName}</strong><small>{item.toolId} · {item.risk}</small></button>) ?? null}</div>
+          <div className="agent-capability-form"><input aria-label="Tool ID" placeholder="mcp:docs" value={toolDraft.toolId} onChange={(event) => setToolDraft({ ...toolDraft, toolId: event.target.value })} /><input aria-label="Tool 이름" placeholder="표시 이름" value={toolDraft.displayName} onChange={(event) => setToolDraft({ ...toolDraft, displayName: event.target.value })} /><select aria-label="Tool 위험도" value={toolDraft.risk} onChange={(event) => setToolDraft({ ...toolDraft, risk: event.target.value as "R0" | "R1" | "R2" | "R3" })}><option value="R0">R0 · 읽기 전용</option><option value="R1">R1 · 제한된 영향</option><option value="R2">R2 · 매 실행 승인</option><option value="R3">R3 · 실행 불가</option></select><select aria-label="MCP transport" value={toolDraft.transport} onChange={(event) => setToolDraft({ ...toolDraft, transport: event.target.value as "stdio" | "http" })}><option value="stdio">서버 stdio</option><option value="http">고정 HTTPS origin</option></select>{toolDraft.transport === "stdio" ? <input aria-label="서버 command reference" placeholder="server-command:mcp:docs" value={toolDraft.commandRef} onChange={(event) => setToolDraft({ ...toolDraft, commandRef: event.target.value })} /> : <input aria-label="MCP HTTPS origin" type="url" placeholder="https://mcp.example" value={toolDraft.endpointOrigin} onChange={(event) => setToolDraft({ ...toolDraft, endpointOrigin: event.target.value })} />}<button type="button" disabled={Boolean(busy) || (toolDraft.transport === "http" ? !toolDraft.endpointOrigin.trim() : !toolDraft.commandRef.trim())} onClick={() => void registerTool()}>MCP 등록</button></div>
         </section>
       </div>
 
@@ -672,11 +689,11 @@ export function AgentStudioSettings({
           <div className="agent-capability-list">
             {capabilities?.tools.map((tool) => {
               const runtime = toolRuntimes?.runtimes.find((item) => item.toolId === tool.toolId);
-              return <button type="button" className={runtimeDraft.toolId === tool.toolId ? "selected" : undefined} key={tool.toolId} onClick={() => setRuntimeDraft((value) => ({ ...value, toolId: tool.toolId, adapterKind: tool.commandRef ? "mcp-stdio" : "mcp-http", endpointOrigin: tool.networkOrigins[0] ?? "", operations: runtime?.operationAllowlist.join(", ") ?? "", workspaceAccess: runtime?.workspaceAccess ?? "none", approvalPolicy: runtime?.approvalPolicy ?? "risk-gated" }))}><strong>{tool.displayName}</strong><small>{runtime ? `${runtime.stateCode} · operation ${runtime.operationAllowlist.length} · credential ${runtime.configuredCredentialSlotCount}/${runtime.credentialSlotCount}` : "runtime 미구성"}</small><em className={runtime?.dispatchReady ? "ready" : "blocked"}>{runtime?.dispatchReady ? "사용 가능" : "실행 차단"}</em></button>;
+              return <button type="button" className={runtimeDraft.toolId === tool.toolId ? "selected" : undefined} key={tool.toolId} onClick={() => selectToolRuntime(tool.toolId)}><strong>{tool.displayName}</strong><small>{runtime ? `${runtime.stateCode} · operation ${runtime.operationAllowlist.length} · credential ${runtime.configuredCredentialSlotCount}/${runtime.credentialSlotCount}` : "runtime 미구성"}</small><em className={runtime?.dispatchReady ? "ready" : "blocked"}>{runtime?.dispatchReady ? "사용 가능" : "실행 차단"}</em></button>;
             })}
           </div>
           <div className="agent-capability-form">
-            <select aria-label="Managed Tool" value={runtimeDraft.toolId} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, toolId: event.target.value })}><option value="">Tool 선택</option>{capabilities?.tools.map((item) => <option key={item.toolId} value={item.toolId}>{item.displayName}</option>)}</select>
+            <select aria-label="Managed Tool" value={runtimeDraft.toolId} onChange={(event) => selectToolRuntime(event.target.value)}><option value="">Tool 선택</option>{capabilities?.tools.map((item) => <option key={item.toolId} value={item.toolId}>{item.displayName}</option>)}</select>
             <select aria-label="Tool adapter" value={runtimeDraft.adapterKind} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, adapterKind: event.target.value as "mcp-stdio" | "mcp-http" })}><option value="mcp-stdio">MCP stdio</option><option value="mcp-http">MCP HTTPS</option></select>
             {runtimeDraft.adapterKind === "mcp-http" && <input aria-label="MCP HTTPS origin" placeholder="https://mcp.example" value={runtimeDraft.endpointOrigin} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, endpointOrigin: event.target.value })} />}
             <input aria-label="Credential slot IDs" placeholder="credential-slot:bearer" value={runtimeDraft.credentialSlots} onChange={(event) => setRuntimeDraft({ ...runtimeDraft, credentialSlots: event.target.value })} />

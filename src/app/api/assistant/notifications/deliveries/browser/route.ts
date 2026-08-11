@@ -23,11 +23,13 @@ const requestSchema = z.discriminatedUnion("action", [
   }).strict(),
   z.object({
     action: z.literal("ack"),
+    operationId: z.string().uuid().toLowerCase(),
     jobId: z.string().trim().min(2).max(200),
     attemptCount: z.number().int().positive().safe(),
   }).strict(),
   z.object({
     action: z.literal("defer"),
+    operationId: z.string().uuid().toLowerCase(),
     jobId: z.string().trim().min(2).max(200),
     attemptCount: z.number().int().positive().safe(),
     reason: z.literal("display-failed"),
@@ -53,6 +55,8 @@ export async function POST(request: Request) {
     }
     if (input.action === "ack") {
       const result = await client.acknowledgeAssistantNotificationDelivery({
+        idempotencyKey:
+          `assistant-notification-delivery-ack:web:${input.operationId}`,
         consumerId: ASSISTANT_NOTIFICATION_BROWSER_CONSUMER_ID,
         channel: "browser",
         jobId: input.jobId,
@@ -64,6 +68,8 @@ export async function POST(request: Request) {
       });
     }
     const result = await client.deferAssistantNotificationDelivery({
+      idempotencyKey:
+        `assistant-notification-delivery-defer:web:${input.operationId}`,
       consumerId: ASSISTANT_NOTIFICATION_BROWSER_CONSUMER_ID,
       channel: "browser",
       jobId: input.jobId,

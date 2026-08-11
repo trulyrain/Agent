@@ -32,18 +32,23 @@ import {
   commitOfflineMaintenanceReplacement,
   isOfflineMaintenanceLocked,
   OfflineMaintenanceLockError,
+  recoverStaleOfflineMaintenanceLock,
   recoverStaleOnlineWriterMarkers,
+  registerOfflineMaintenanceReplacementAlias,
   releaseOfflineMaintenanceLock,
   releaseOnlineWriterLease,
   type OfflineMaintenanceReplacementClaim,
   __testOnlyAcquireOnlineWriterLeaseWithGateReleaseFailure,
+  __testOnlyAbandonOfflineMaintenanceReplacement,
   __testOnlyCloseAndUnlinkOwnedDescriptor,
   __testOnlyOpenExclusiveLockFile,
+  __testOnlySetWindowsProcessIdentityClient,
 } from "./offline-maintenance-lock";
 
 const temporaryRoots: string[] = [];
 
 afterEach(async () => {
+  __testOnlySetWindowsProcessIdentityClient(undefined);
   await Promise.all(
     temporaryRoots.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true }),
@@ -72,6 +77,212 @@ describe("offline maintenance lock", () => {
     const next = acquireOfflineMaintenanceLock(resource);
     releaseOfflineMaintenanceLock(next);
     expect(await identity(resource)).toEqual(before);
+  });
+
+  it("automatically recovers an exact maintenance lock after its owner is hard-killed", async () => {
+    const root = await temporaryRoot();
+    const resource = path.join(root, "host.sqlite");
+    await writeFile(resource, "hard-kill-canary", "utf8");
+    const lockPath = `${resource}.offline-maintenance.lock`;
+    const child = spawn(process.execPath, [
+      "-e",
+      [
+        "const fs=require('node:fs')",
+        "const crypto=require('node:crypto')",
+        "const lockPath=process.argv[1]",
+        "fs.writeFileSync(lockPath, JSON.stringify({schemaVersion:1,kind:'offline-maintenance',pid:process.pid,ownerToken:crypto.randomUUID(),createdAt:new Date().toISOString()})+'\\n',{flag:'wx',mode:0o600})",
+        "process.stdout.write('ready\\n')",
+        "setInterval(()=>undefined,1000)",
+      ].join(";"),
+      lockPath,
+    ]);
+    if (!child.stdout) throw new Error("child stdout is unavailable");
+    await once(child.stdout, "data");
+
+    expect(() => acquireOfflineMaintenanceLock(resource)).toThrowError(
+      expect.objectContaining<Partial<OfflineMaintenanceLockError>>({
+        code: "offline_maintenance_locked",
+      }),
+    );
+
+    child.kill();
+    await once(child, "exit");
+
+    const lock = acquireOfflineMaintenanceLock(resource);
+    releaseOfflineMaintenanceLock(lock);
+    expect(recoverStaleOfflineMaintenanceLock(resource)).toEqual({
+      recovered: 0,
+    });
+    expect((await readdir(root)).sort()).toEqual(["host.sqlite"]);
+    expect(await readFile(resource, "utf8")).toBe("hard-kill-canary");
+  });
+
+  it.each(["before-replace", "after-replace"] as const)(
+    "recovers an exact crash-left replacement %s without deleting the canonical path",
+    async (stage) => {
+      const root = await temporaryRoot();
+      const resource = path.join(root, "host.sqlite");
+      const candidate = path.join(root, "host.sqlite.restore");
+      const alias = path.join(root, "host.sqlite.displaced");
+      await writeFile(resource, "original-image", "utf8");
+      await writeFile(candidate, "replacement-image", "utf8");
+      const deadPid = await exitedChildPid();
+      const lock = acquireOfflineMaintenanceLock(resource);
+      const claim = authorizeOfflineMaintenanceReplacement(
+        lock,
+        resource,
+        candidate,
+      );
+      registerOfflineMaintenanceReplacementAlias(claim, alias);
+      await link(resource, alias);
+      if (stage === "after-replace") await rename(candidate, resource);
+      __testOnlyAbandonOfflineMaintenanceReplacement(claim, deadPid);
+
+      const recovered = acquireOfflineMaintenanceLock(resource);
+      expect(await readFile(resource, "utf8")).toBe(
+        stage === "after-replace" ? "replacement-image" : "original-image",
+      );
+      expect((await readdir(root)).sort()).toEqual([
+        "host.sqlite",
+        "host.sqlite.offline-maintenance.lock",
+      ]);
+      releaseOfflineMaintenanceLock(recovered);
+      expect((await readdir(root)).sort()).toEqual(["host.sqlite"]);
+    },
+  );
+
+  it("recovers a crash-left replacement when the numeric PID was reused", async () => {
+    const root = await temporaryRoot();
+    const resource = path.join(root, "host.sqlite");
+    const candidate = path.join(root, "host.sqlite.restore");
+    const alias = path.join(root, "host.sqlite.displaced");
+    await writeFile(resource, "original-image", "utf8");
+    await writeFile(candidate, "replacement-image", "utf8");
+    const currentCreationFileTime = "200";
+    __testOnlySetWindowsProcessIdentityClient({
+      current: () => ({
+        processId: process.pid,
+        creationFileTime: currentCreationFileTime,
+      }),
+      isAlive: (identity) =>
+        identity.processId === process.pid &&
+        identity.creationFileTime === currentCreationFileTime,
+    });
+    const lock = acquireOfflineMaintenanceLock(resource);
+    const claim = authorizeOfflineMaintenanceReplacement(
+      lock,
+      resource,
+      candidate,
+    );
+    registerOfflineMaintenanceReplacementAlias(claim, alias);
+    await link(resource, alias);
+    __testOnlyAbandonOfflineMaintenanceReplacement(
+      claim,
+      process.pid,
+      "199",
+    );
+
+    const recovered = acquireOfflineMaintenanceLock(resource);
+    expect(await readFile(resource, "utf8")).toBe("original-image");
+    expect((await readdir(root)).sort()).toEqual([
+      "host.sqlite",
+      "host.sqlite.offline-maintenance.lock",
+    ]);
+    releaseOfflineMaintenanceLock(recovered);
+  });
+
+  it("preserves crash-left evidence for the exact live PID identity", async () => {
+    const root = await temporaryRoot();
+    const resource = path.join(root, "host.sqlite");
+    const candidate = path.join(root, "host.sqlite.restore");
+    const alias = path.join(root, "host.sqlite.displaced");
+    await writeFile(resource, "original-image", "utf8");
+    await writeFile(candidate, "replacement-image", "utf8");
+    const currentCreationFileTime = "200";
+    __testOnlySetWindowsProcessIdentityClient({
+      current: () => ({
+        processId: process.pid,
+        creationFileTime: currentCreationFileTime,
+      }),
+      isAlive: (identity) =>
+        identity.processId === process.pid &&
+        identity.creationFileTime === currentCreationFileTime,
+    });
+    const lock = acquireOfflineMaintenanceLock(resource);
+    const claim = authorizeOfflineMaintenanceReplacement(
+      lock,
+      resource,
+      candidate,
+    );
+    registerOfflineMaintenanceReplacementAlias(claim, alias);
+    await link(resource, alias);
+    __testOnlyAbandonOfflineMaintenanceReplacement(
+      claim,
+      process.pid,
+      currentCreationFileTime,
+    );
+    const namesBefore = (await readdir(root)).sort();
+
+    expect(() => acquireOfflineMaintenanceLock(resource)).toThrowError(
+      expect.objectContaining<Partial<OfflineMaintenanceLockError>>({
+        code: "offline_maintenance_locked",
+      }),
+    );
+    expect((await readdir(root)).sort()).toEqual(namesBefore);
+  });
+
+  it("preserves every file when crash-left replacement evidence is tampered", async () => {
+    const root = await temporaryRoot();
+    const resource = path.join(root, "host.sqlite");
+    const candidate = path.join(root, "host.sqlite.restore");
+    const alias = path.join(root, "host.sqlite.displaced");
+    await writeFile(resource, "original-image", "utf8");
+    await writeFile(candidate, "replacement-image", "utf8");
+    const deadPid = await exitedChildPid();
+    const lock = acquireOfflineMaintenanceLock(resource);
+    const claim = authorizeOfflineMaintenanceReplacement(
+      lock,
+      resource,
+      candidate,
+    );
+    registerOfflineMaintenanceReplacementAlias(claim, alias);
+    await link(resource, alias);
+    __testOnlyAbandonOfflineMaintenanceReplacement(claim, deadPid);
+    const markerPath =
+      `${resource}.offline-maintenance.lock.replacement`;
+    const marker = JSON.parse(await readFile(markerPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    marker.aliasBasename = "foreign.displaced";
+    await writeFile(markerPath, `${JSON.stringify(marker)}\n`, "utf8");
+    const namesBefore = (await readdir(root)).sort();
+
+    expect(() => acquireOfflineMaintenanceLock(resource)).toThrowError(
+      expect.objectContaining<Partial<OfflineMaintenanceLockError>>({
+        code: "offline_maintenance_lock_changed",
+      }),
+    );
+    expect((await readdir(root)).sort()).toEqual(namesBefore);
+    expect(await readFile(resource, "utf8")).toBe("original-image");
+    expect(await readFile(alias, "utf8")).toBe("original-image");
+    expect(await readFile(candidate, "utf8")).toBe("replacement-image");
+  });
+
+  it("fails closed and preserves malformed maintenance evidence", async () => {
+    const root = await temporaryRoot();
+    const resource = path.join(root, "host.sqlite");
+    await writeFile(resource, "malformed-lock-canary", "utf8");
+    const lockPath = `${resource}.offline-maintenance.lock`;
+    await writeFile(lockPath, "not-json\n", "utf8");
+
+    expect(() => acquireOfflineMaintenanceLock(resource)).toThrowError(
+      expect.objectContaining<Partial<OfflineMaintenanceLockError>>({
+        code: "offline_maintenance_lock_changed",
+      }),
+    );
+    expect(await readFile(lockPath, "utf8")).toBe("not-json\n");
+    expect(await readFile(resource, "utf8")).toBe("malformed-lock-canary");
   });
 
   it("retries only bounded EPERM failures from a delete-pending lock name", () => {
@@ -569,4 +780,12 @@ async function createHardLinkOrSkip(
     }
     throw error;
   }
+}
+
+async function exitedChildPid(): Promise<number> {
+  const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
+  if (!child.pid) throw new Error("child pid was not assigned");
+  const pid = child.pid;
+  await once(child, "exit");
+  return pid;
 }
