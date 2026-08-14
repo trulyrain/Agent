@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "kind": "rollback-plan",
+  "owner": "Deployment Readiness owner",
+  "triggers": [
+    "Approved deployment review identifies a release regression.",
+    "An approved Trusted Health Runner R2 result indicates rollback is required.",
+    "The designated deployment owner directs a rollback."
+  ],
+  "steps": [
+    "Pause further deployment progression and preserve the available incident context.",
+    "Obtain the required authorization before any environment-changing rollback action.",
+    "Use the approved deployment system and its documented rollback procedure to select the prior known-good release.",
+    "Record the rollback decision and resulting evidence through the authorized operational process."
+  ],
+  "verification": [
+    "After an authorized rollback, run only the separately approved verification procedure.",
+    "Confirm the resulting release identity and health evidence through trusted operational records.",
+    "Do not mark rollback successful until authorized verification provides evidence."
+  ]
+}
